@@ -512,7 +512,19 @@ impl Default for SelfModel {
     }
 }
 
+const WORKING_MEMORY_SLOTS: usize = 5;
+const PREDICTION_MAX_AGE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
+
 impl SelfModel {
+    pub(crate) fn prepare_for_restart(&mut self, now: f64) {
+        self.started_at = now;
+        self.uptime = 0.0;
+        self.predictions
+            .retain(|_, prediction| prediction.predicted_at >= now - PREDICTION_MAX_AGE_SECONDS);
+        let excess = self.working_memory.len().saturating_sub(WORKING_MEMORY_SLOTS);
+        self.working_memory.drain(..excess);
+    }
+
     pub fn new() -> Self {
         let now = now();
         Self {
@@ -891,7 +903,7 @@ pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<No
         self_model.working_memory.push_back(slot);
 
         // Cap working memory at 5 slots (PFC capacity)
-        while self_model.working_memory.len() > 5 {
+        while self_model.working_memory.len() > WORKING_MEMORY_SLOTS {
             self_model.working_memory.pop_front();
         }
 

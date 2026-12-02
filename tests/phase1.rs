@@ -6,12 +6,19 @@ async fn restart_restores_saved_state_and_rejects_corruption() -> anyhow::Result
     let mut model = rgw::core::SelfModel::new();
     model.total_signals_processed = 123;
     model.current_focus = "restart regression".into();
+    model.started_at = 1.0;
+    model.uptime = 500.0;
     rgw::db::save_self_model(&pool, &model).await?;
     let restored = rgw::db::restore_self_model(&pool).await?;
-    assert_eq!(serde_json::to_value(&model)?, serde_json::to_value(&restored)?);
+    assert_eq!(restored.status, rgw::db::RestoreStatus::Restored);
+    assert!(restored.model.started_at > model.started_at);
+    assert_eq!(restored.model.uptime, 0.0);
+    model.started_at = restored.model.started_at;
+    model.uptime = 0.0;
+    assert_eq!(serde_json::to_value(&model)?, serde_json::to_value(&restored.model)?);
     sqlx::query("UPDATE runtime_settings SET value = 'invalid json' WHERE key = 'rgw_self_model'")
         .execute(&pool).await?;
-    assert!(rgw::db::restore_self_model(&pool).await.is_err());
+    assert!(matches!(rgw::db::restore_self_model(&pool).await, Err(sqlx::Error::Decode(_))));
     let saved: String = sqlx::query_scalar("SELECT value FROM runtime_settings WHERE key = 'rgw_self_model'")
         .fetch_one(&pool).await?;
     assert_eq!(saved, "invalid json");

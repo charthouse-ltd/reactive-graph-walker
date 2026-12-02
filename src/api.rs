@@ -10,7 +10,7 @@ use axum::{
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -76,24 +76,70 @@ pub struct HealthResponse {
     pub motor_mode: String,
 }
 
+type SharedSelfModel = Arc<tokio::sync::Mutex<SelfModel>>;
+
+/// Boot metadata and save serialization shared by the server's three save triggers.
+#[derive(Clone, Default)]
+pub struct SelfModelPersistence {
+    restore_status: db::RestoreStatus,
+    restored_signals: u64,
+    save_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl SelfModelPersistence {
+    pub fn start(
+        restored: db::RestoredSelfModel,
+        configured_mode: Option<&str>,
+    ) -> anyhow::Result<(SharedSelfModel, Self)> {
+        let mut model = restored.model;
+        model.mode = CognitiveMode::from_env_value(configured_mode)?;
+        let persistence = Self {
+            restore_status: restored.status,
+            restored_signals: model.total_signals_processed,
+            ..Self::default()
+        };
+        Ok((Arc::new(tokio::sync::Mutex::new(model)), persistence))
+    }
+
+    pub async fn save(
+        &self,
+        pool: &PgPool,
+        model: &tokio::sync::Mutex<SelfModel>,
+        periodic: bool,
+    ) -> Result<Option<u64>, sqlx::Error> {
+        // Capture snapshots in write order without holding the model lock during I/O.
+        let _save = self.save_lock.lock().await;
+        let model = {
+            let model = model.lock().await;
+            if periodic && model.total_signals_processed == 0 {
+                return Ok(None);
+            }
+            model.clone()
+        };
+        db::save_self_model_with_floor(pool, &model, self.restored_signals).await?;
+        Ok(Some(model.total_signals_processed))
+    }
+}
+
 /// Start the HTTP server with the Diverger engine
 pub async fn serve(
     pool: PgPool,
-    mut restored_model: SelfModel,
+    restored_model: db::RestoredSelfModel,
     addr: &str,
     ollama_url: &str,
     expression_model: &str,
     julian_url: &str,
 ) -> anyhow::Result<()> {
     let admission = Arc::new(crate::admission::Admission::new(crate::admission::Limits::from_env()?));
-    restored_model.mode = CognitiveMode::from_env_value(std::env::var("RGW_COGNITIVE_MODE").ok().as_deref())?;
+    let (self_model, persistence) = SelfModelPersistence::start(
+        restored_model,
+        std::env::var("RGW_COGNITIVE_MODE").ok().as_deref(),
+    )?;
     let dream_enabled = enabled(std::env::var("RGW_DREAM_ENABLED").ok().as_deref())?;
     let critic_apply = enabled(std::env::var("RGW_CRITIC_APPLY").ok().as_deref())?;
     crate::metacog::configure_critic(critic_apply);
-    tracing::info!(mode = ?restored_model.mode, dream_enabled, critic_apply, "Effective cognitive configuration");
-    // Create the self-model FIRST — the continuous state of self-awareness
-    let self_model = std::sync::Arc::new(tokio::sync::Mutex::new(restored_model));
-    tracing::info!("[rgw] Self-model initialized. Consciousness online.");
+    let mode = self_model.lock().await.mode.clone();
+    tracing::info!(?mode, dream_enabled, critic_apply, "Effective cognitive configuration");
 
     // Motor gate FIRST: every outbound action goes through it. Default shadow.
     let motor_mode = crate::motor::MotorMode::from_env_value(std::env::var("RGW_MOTOR_MODE").ok().as_deref());
@@ -159,39 +205,40 @@ pub async fn serve(
     // RGW_API_KEY is validated in main() before startup (refuse to start without
     // it); require_auth additionally rejects every request if it is missing.
 
-    let app = app_router(state.clone());
+    let app = app_router_with_persistence(state.clone(), persistence.clone());
+    let listener = tokio::net::TcpListener::bind(addr).await?;
 
     // Auto-save self-model every 60 seconds (consciousness persistence)
-    {
+    let periodic_save = {
         let save_state = state.clone();
+        let persistence = persistence.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 interval.tick().await;
-                let sm = save_state.self_model.lock().await.clone();
-                if sm.total_signals_processed > 0 {
-                    match db::save_self_model(&save_state.pool, &sm).await {
-                        Ok(_) => tracing::debug!("[rgw] Self-model saved ({} signals)", sm.total_signals_processed),
-                        Err(e) => tracing::debug!("[rgw] Self-model save failed: {}", e),
-                    }
+                match persistence.save(&save_state.pool, &save_state.self_model, true).await {
+                    Ok(Some(signals)) => tracing::debug!(signals, "Periodic self-model save completed"),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(%e, "Periodic self-model save failed"),
                 }
             }
-        });
-    }
+        })
+    };
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+    let result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .await;
+    periodic_save.abort();
+    let _ = periodic_save.await;
+    result?;
 
     // Final persistence: without this, every container recreate threw away up
     // to 60 s of self-model evolution (the periodic save is the only other
     // writer). Pending edge deltas live in per-walk caches that flush at the
     // end of each walk, so the self-model is the state that needs saving here.
-    let sm = state.self_model.lock().await.clone();
-    match db::save_self_model(&state.pool, &sm).await {
-        Ok(_) => tracing::info!("[rgw] shutdown: self-model saved ({} signals)", sm.total_signals_processed),
-        Err(e) => tracing::error!("[rgw] shutdown: self-model save FAILED: {}", e),
+    match persistence.save(&state.pool, &state.self_model, false).await {
+        Ok(signals) => tracing::info!(signals, "Shutdown self-model save completed"),
+        Err(e) => tracing::error!(%e, "Shutdown self-model save failed"),
     }
     Ok(())
 }
@@ -462,9 +509,16 @@ async fn walk(
 }
 
 /// GET /self — current self-model state (consciousness introspection)
-async fn self_state(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+async fn self_state(
+    State(state): State<Arc<AppState>>,
+    Extension(persistence): Extension<SelfModelPersistence>,
+) -> Json<serde_json::Value> {
     let sm = state.self_model.lock().await;
-    Json(serde_json::to_value(&*sm).unwrap_or_default())
+    let mut body = serde_json::to_value(&*sm).unwrap_or_default();
+    if let Some(fields) = body.as_object_mut() {
+        fields.insert("restore_status".into(), persistence.restore_status.as_str().into());
+    }
+    Json(body)
 }
 
 /// GET /metacog/config — runtime metacognitive configuration.
@@ -710,9 +764,11 @@ fn metacog_config_json(sm: &SelfModel) -> serde_json::Value {
 }
 
 /// POST /self/save — persist self-model to database
-async fn save_self_model_endpoint(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, StatusCode> {
-    let sm = state.self_model.lock().await.clone();
-    db::save_self_model(&state.pool, &sm).await.map_err(|e| {
+async fn save_self_model_endpoint(
+    State(state): State<Arc<AppState>>,
+    Extension(persistence): Extension<SelfModelPersistence>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    persistence.save(&state.pool, &state.self_model, false).await.map_err(|e| {
         tracing::error!(%e, "self-model save failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
@@ -1412,6 +1468,59 @@ mod tests {
             .header("X-RGW-Key", "test-admin-key")
             .body(axum::body::Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    fn assert_json_approx_eq(actual: &serde_json::Value, expected: &serde_json::Value, path: &str) {
+        use serde_json::Value;
+        const EPSILON: f64 = 1e-6;
+        match (actual, expected) {
+            (Value::Number(a), Value::Number(e)) => {
+                let (a, e) = (a.as_f64().unwrap(), e.as_f64().unwrap());
+                assert!((a - e).abs() <= EPSILON, "{path}: {a} differs from {e} by more than {EPSILON}");
+            }
+            (Value::Array(a), Value::Array(e)) => {
+                assert_eq!(a.len(), e.len(), "{path}: array length");
+                for (i, (a, e)) in a.iter().zip(e).enumerate() {
+                    assert_json_approx_eq(a, e, &format!("{path}[{i}]"));
+                }
+            }
+            (Value::Object(a), Value::Object(e)) => {
+                assert_eq!(a.keys().collect::<Vec<_>>(), e.keys().collect::<Vec<_>>(), "{path}: object keys");
+                for (key, a) in a {
+                    assert_json_approx_eq(a, &e[key], &format!("{path}.{key}"));
+                }
+            }
+            _ => assert_eq!(actual, expected, "{path}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn self_reports_boot_restore_status() {
+        use tower::ServiceExt;
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let state = super::failure_status_tests::state().await;
+        for (status, expected) in [
+            (db::RestoreStatus::Restored, "restored"),
+            (db::RestoreStatus::FreshEmpty, "fresh_empty"),
+        ] {
+            let persistence = SelfModelPersistence { restore_status: status, ..Default::default() };
+            let response = app_router_with_persistence(state.clone(), persistence)
+                .oneshot(Request::get("/self")
+                    .header("X-RGW-Key", "test-admin-key")
+                    .body(axum::body::Body::empty()).unwrap())
+                .await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 100_000).await.unwrap();
+            let mut body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body.as_object_mut().unwrap().remove("restore_status").unwrap(), expected);
+            let model = state.self_model.lock().await;
+            // /self widens f32 fields to f64 (0.3f32 -> 0.30000001192...), so compare numbers
+            // within a tolerance and everything else exactly.
+            let expected = serde_json::from_str::<serde_json::Value>(
+                &serde_json::to_string(&*model).unwrap()
+            ).unwrap();
+            assert_json_approx_eq(&body, &expected, "$");
+        }
     }
 
     #[tokio::test]
@@ -2155,7 +2264,11 @@ mod failure_status_tests {
     async fn failed_mutations_have_error_statuses_and_invalid_patch_is_atomic() {
         use axum::response::IntoResponse;
         let state = state().await;
-        assert_eq!(save_self_model_endpoint(State(state.clone())).await.into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            save_self_model_endpoint(State(state.clone()), Extension(SelfModelPersistence::default()))
+                .await.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
         assert_eq!(prune(State(state.clone())).await.into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
         let recall = recall(State(state.clone()), Query(RecallParams { from: None, to: None, place: None, limit: None })).await;
         assert_eq!(recall.into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -2195,6 +2308,10 @@ fn database_status(error: sqlx::Error) -> StatusCode {
 }
 
 pub fn app_router(state: Arc<AppState>) -> Router {
+    app_router_with_persistence(state, SelfModelPersistence::default())
+}
+
+fn app_router_with_persistence(state: Arc<AppState>, persistence: SelfModelPersistence) -> Router {
     // Public probes expose no database errors or connection details.
     let public = Router::new()
         .route("/health", get(health))
@@ -2248,6 +2365,7 @@ pub fn app_router(state: Arc<AppState>) -> Router {
     public
         .merge(protected)
         .with_state(state.clone())
+        .layer(Extension(persistence))
         // Closed CORS. Callers are server-side and do not send Origin.
         // A permissive layer echoed any Origin.
         .layer(CorsLayer::new())

@@ -124,7 +124,12 @@ async fn main() -> anyhow::Result<()> {
 
     // Fail closed before starting writers if restoration is uncertain.
     let self_model = db::restore_self_model(&pool).await?;
-    tracing::info!(signals = self_model.total_signals_processed, "Self-model restored (or confirmed empty)");
+    tracing::info!(
+        restore_status = self_model.status.as_str(),
+        total_signals_processed = self_model.model.total_signals_processed,
+        snapshot_updated_at = self_model.updated_at.as_deref(),
+        "Self-model startup state"
+    );
 
     // Start HTTP server
     let addr = format!("{}:{}", args.host, args.port);

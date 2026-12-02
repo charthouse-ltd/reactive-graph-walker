@@ -15,7 +15,7 @@ cargo run --locked --bin rgw
 
 The default bind address is `127.0.0.1:11435`. Send credentials in `X-RGW-Key`. Only `/health` and `/ready` are public. CORS is closed.
 
-Startup restores the saved self-model before starting writers. A database or snapshot decoding error stops startup; it never substitutes a fresh model for an unreadable saved row. An absent row permits a fresh model. The configured cognitive mode overrides the saved mode at startup. Self-state is saved periodically and on graceful shutdown.
+Startup restores the self-model from the `rgw_self_model` row before starting writers. A database or snapshot decoding error stops startup and leaves the saved rows intact. An absent row starts a fresh model. `GET /self` reports the boot outcome as `restore_status` (`restored` or `fresh_empty`). Startup resets process uptime, drops predictions older than 24 hours, keeps the newest five working-memory slots, and applies `RGW_COGNITIVE_MODE` (default `compliant`). The 60-second saver, graceful shutdown, and `POST /self/save` share a signal-count regression guard. Each overwrite copies the prior snapshot into `rgw_self_model_prev` in the same transaction.
 
 Production defaults are **compliant cognition**, **dream loop disabled**, **critic application disabled**, **motor shadow**, and **tension observe**. These prevent autonomous background graph writes. Explicit requests such as walks, edge creation and pruning can still mutate graph dynamics; compliant mode is not a database read-only role. Walk edge deltas are flushed at the end of that walk.
 

@@ -478,27 +478,80 @@ pub async fn prune_nodes(pool: &PgPool, min_importance: f32, days_untouched: i32
 
 /// Save self-model state to database (persistence across restarts)
 pub async fn save_self_model(pool: &PgPool, model: &crate::core::SelfModel) -> Result<(), sqlx::Error> {
+    save_self_model_with_floor(pool, model, 0).await
+}
+
+pub(crate) async fn save_self_model_with_floor(
+    pool: &PgPool,
+    model: &crate::core::SelfModel,
+    restored_signals: u64,
+) -> Result<(), sqlx::Error> {
+    let signals = model.total_signals_processed;
+    check_self_model_signal_count(signals, restored_signals)?;
     let json_str = serde_json::to_string(model).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
-    sqlx::query(
-        "INSERT INTO runtime_settings (key, value, description, category, updated_at) \
-         VALUES ('rgw_self_model', $1, 'RGW self-model snapshot', 'rgw', NOW()) \
-         ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()"
-    )
-    .bind(&json_str)
-    .execute(pool)
-    .await?;
+    let mut tx = pool.begin().await?;
+    loop {
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM runtime_settings WHERE key = 'rgw_self_model' FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(current) = decode_self_model(current)? {
+            check_self_model_signal_count(signals, current.total_signals_processed)?;
+            sqlx::query(
+                "INSERT INTO runtime_settings (key, value, description, category, updated_at) \
+                 SELECT 'rgw_self_model_prev', value, 'Previous RGW self-model snapshot', 'rgw', updated_at \
+                 FROM runtime_settings WHERE key = 'rgw_self_model' \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE runtime_settings SET value = $1, updated_at = statement_timestamp() \
+                 WHERE key = 'rgw_self_model'",
+            )
+            .bind(&json_str)
+            .execute(&mut *tx)
+            .await?;
+            return tx.commit().await;
+        }
+
+        let inserted = sqlx::query(
+            "INSERT INTO runtime_settings (key, value, description, category, updated_at) \
+             VALUES ('rgw_self_model', $1, 'RGW self-model snapshot', 'rgw', statement_timestamp()) \
+             ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(&json_str)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 1 {
+            return tx.commit().await;
+        }
+        // A concurrent first save won the insert. Lock and check its snapshot.
+    }
+}
+
+fn check_self_model_signal_count(signals: u64, minimum: u64) -> Result<(), sqlx::Error> {
+    if signals < minimum {
+        return Err(sqlx::Error::Protocol(format!(
+            "self-model save refused: {signals} signals is below the snapshot floor of {minimum}"
+        )));
+    }
     Ok(())
 }
 
 /// Load self-model state from database (restore on startup)
 pub async fn load_self_model(pool: &PgPool) -> Result<Option<crate::core::SelfModel>, sqlx::Error> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT value FROM runtime_settings WHERE key = 'rgw_self_model'"
+    let row = self_model_snapshot(pool).await?;
+    decode_self_model(row.map(|(value, _)| value))
+}
+
+async fn self_model_snapshot(pool: &PgPool) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT value, updated_at::text FROM runtime_settings WHERE key = 'rgw_self_model'",
     )
     .fetch_optional(pool)
-    .await?;
-
-    decode_self_model(row.map(|(s,)| s))
+    .await
 }
 
 /// Get detailed graph stats for API
@@ -794,6 +847,9 @@ mod tests {
 
 #[cfg(test)]
 mod restore_tests {
+    use super::*;
+    use crate::core::{AudienceBeliefs, Belief, ExpectedOutcome, Noticing, SelfModel, WorkingMemorySlot};
+
     #[tokio::test]
     async fn outcome_schema_and_writer_propagate_unavailable_storage() {
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -819,6 +875,103 @@ mod restore_tests {
         let restored = super::decode_self_model(Some(serde_json::to_string(&model).unwrap())).unwrap().unwrap();
         assert_eq!(restored.total_signals_processed, 42);
     }
+
+    #[test]
+    fn snapshot_round_trip_preserves_learned_state() {
+        let mut model = SelfModel::new();
+        model.valence = 0.4;
+        model.arousal = 0.6;
+        model.energy = 0.8;
+        model.started_at = 1.0;
+        model.beliefs.push(Belief {
+            first_formed: 1.0,
+            last_reinforced: 2.0,
+            ..Belief::new("evidence matters", "science")
+        });
+        model.noticings.push(Noticing {
+            kind: "pattern".into(),
+            observation: "similar results".into(),
+            domain: "science".into(),
+            significance: 0.5,
+            valence: 0.4,
+            timestamp: 10.0,
+        });
+        model.learned_biases.push(crate::graph::LearnedBias {
+            sessions_learned: 3,
+            ..Default::default()
+        });
+        model.attention_patterns.insert("science".into(), 5.0);
+        model.audience_model.insert("reader".into(), AudienceBeliefs {
+            last_interaction: 2.0,
+            first_seen: 1.0,
+            ..AudienceBeliefs::new("reader")
+        });
+
+        let encoded = serde_json::to_string(&model).unwrap();
+        let decoded = decode_self_model(Some(encoded)).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), serde_json::to_value(&model).unwrap());
+    }
+
+    #[test]
+    fn older_snapshot_defaults_missing_field_and_ignores_unknown_field() {
+        let mut snapshot = serde_json::to_value(SelfModel::new()).unwrap();
+        let fields = snapshot.as_object_mut().unwrap();
+        assert!(fields.remove("predictions_resolved_total").is_some());
+        fields.insert("rule_rollback_ring".into(), serde_json::json!([{"old": true}]));
+        let decoded = decode_self_model(Some(snapshot.to_string())).unwrap().unwrap();
+        assert_eq!(decoded.predictions_resolved_total, 0);
+    }
+
+    #[test]
+    fn wrong_type_is_a_decode_error() {
+        let mut snapshot = serde_json::to_value(SelfModel::new()).unwrap();
+        snapshot["valence"] = serde_json::json!("unreadable");
+        assert!(matches!(decode_self_model(Some(snapshot.to_string())), Err(sqlx::Error::Decode(_))));
+    }
+
+    #[test]
+    fn restart_keeps_predictions_at_cutoff_and_newest_working_memory() {
+        let mut model = SelfModel::new();
+        let now = 100_000.0;
+        for (domain, age) in [("stale", 86_401.0), ("cutoff", 86_400.0), ("recent", 1.0)] {
+            model.predictions.insert(domain.into(), ExpectedOutcome {
+                domain: domain.into(),
+                predicted: "result".into(),
+                predicted_at: now - age,
+                confidence: 0.5,
+            });
+        }
+        model.predictions_made_total = 10;
+        model.predictions_resolved_total = 5;
+        model.last_prediction_error = 50.0;
+        for i in 0..7 {
+            model.working_memory.push_back(WorkingMemorySlot {
+                content: i.to_string(),
+                domain: "science".into(),
+                activation: 0.5,
+                since: f64::from(i),
+            });
+        }
+        model.uptime = 99.0;
+        model.prepare_for_restart(now);
+        assert_eq!(model.started_at, now);
+        assert_eq!(model.uptime, 0.0);
+        assert_eq!(model.predictions.len(), 2);
+        assert!(model.predictions.contains_key("cutoff"));
+        assert!(model.predictions.contains_key("recent"));
+        assert_eq!(model.predictions_made_total, 10);
+        assert_eq!(model.predictions_resolved_total, 5);
+        assert_eq!(model.last_prediction_error, 50.0);
+        let kept: Vec<_> = model.working_memory.iter().map(|slot| slot.content.as_str()).collect();
+        assert_eq!(kept, ["2", "3", "4", "5", "6"]);
+    }
+
+    #[tokio::test]
+    async fn restore_propagates_database_failure() {
+        let pool = PgPoolOptions::new().connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        pool.close().await;
+        assert!(matches!(restore_self_model(&pool).await, Err(sqlx::Error::PoolClosed)));
+    }
 }
 
 /// Decode errors must never masquerade as an empty database.
@@ -826,9 +979,46 @@ fn decode_self_model(saved: Option<String>) -> Result<Option<crate::core::SelfMo
     saved.map(|json| serde_json::from_str(&json).map_err(|e| sqlx::Error::Decode(Box::new(e)))).transpose()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestoreStatus {
+    Restored,
+    #[default]
+    FreshEmpty,
+}
+
+impl RestoreStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Restored => "restored",
+            Self::FreshEmpty => "fresh_empty",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RestoredSelfModel {
+    pub model: crate::core::SelfModel,
+    pub status: RestoreStatus,
+    pub updated_at: Option<String>,
+}
+
 /// Startup fails closed on database or decoding errors, before any writer starts.
-pub async fn restore_self_model(pool: &PgPool) -> Result<crate::core::SelfModel, sqlx::Error> {
-    Ok(load_self_model(pool).await?.unwrap_or_default())
+pub async fn restore_self_model(pool: &PgPool) -> Result<RestoredSelfModel, sqlx::Error> {
+    let (value, updated_at) = match self_model_snapshot(pool).await? {
+        Some((value, updated_at)) => (Some(value), Some(updated_at)),
+        None => (None, None),
+    };
+    match decode_self_model(value)? {
+        Some(mut model) => {
+            model.prepare_for_restart(crate::core::now());
+            Ok(RestoredSelfModel { model, status: RestoreStatus::Restored, updated_at })
+        }
+        None => Ok(RestoredSelfModel {
+            model: crate::core::SelfModel::new(),
+            status: RestoreStatus::FreshEmpty,
+            updated_at: None,
+        }),
+    }
 }
 
 /// Version of the columns/types RGW consumes, not Julian's entire Alembic head.
