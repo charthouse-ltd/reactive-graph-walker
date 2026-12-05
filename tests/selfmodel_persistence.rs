@@ -49,7 +49,7 @@ async fn restart_preserves_the_model_and_applies_server_defaults() -> anyhow::Re
     let before_boot = now();
     let restored = db::restore_self_model(&pool).await?;
     assert_eq!(restored.status, RestoreStatus::Restored);
-    let (_, saved_at) = snapshot(&pool, "rgw_self_model").await?.unwrap();
+    let (_, saved_at) = snapshot(&pool, "rgw_self_model:default").await?.unwrap();
     assert_eq!(restored.updated_at.as_deref(), Some(saved_at.as_str()));
     assert!((before_boot..=now()).contains(&restored.model.started_at));
     assert_eq!(restored.model.uptime, 0.0);
@@ -76,10 +76,10 @@ async fn empty_start_and_scheduled_saves_keep_the_previous_snapshot() -> anyhow:
     );
     let (active, persistence) = SelfModelPersistence::start(restored, None)?;
     assert_eq!(persistence.save(&pool, &active, true).await?, None);
-    assert!(snapshot(&pool, "rgw_self_model").await?.is_none());
+    assert!(snapshot(&pool, "rgw_self_model:default").await?.is_none());
     assert_eq!(persistence.save(&pool, &active, false).await?, Some(0));
-    let first = snapshot(&pool, "rgw_self_model").await?.unwrap();
-    assert!(snapshot(&pool, "rgw_self_model_prev").await?.is_none());
+    let first = snapshot(&pool, "rgw_self_model:default").await?.unwrap();
+    assert!(snapshot(&pool, "rgw_self_model:default:prev").await?.is_none());
 
     drop(active);
     drop(persistence);
@@ -88,8 +88,8 @@ async fn empty_start_and_scheduled_saves_keep_the_previous_snapshot() -> anyhow:
     let (active, persistence) = SelfModelPersistence::start(restored, None)?;
     active.lock().await.total_signals_processed = 200;
     assert_eq!(persistence.save(&pool, &active, true).await?, Some(200));
-    let periodic = snapshot(&pool, "rgw_self_model").await?.unwrap();
-    assert_eq!(snapshot(&pool, "rgw_self_model_prev").await?, Some(first));
+    let periodic = snapshot(&pool, "rgw_self_model:default").await?.unwrap();
+    assert_eq!(snapshot(&pool, "rgw_self_model:default:prev").await?, Some(first));
     {
         let mut model = active.lock().await;
         model.total_signals_processed += 1;
@@ -102,7 +102,7 @@ async fn empty_start_and_scheduled_saves_keep_the_previous_snapshot() -> anyhow:
     assert_eq!(restored.model.total_signals_processed, 201);
     assert_eq!(restored.model.current_focus, "last change before shutdown");
     assert_eq!(
-        snapshot(&pool, "rgw_self_model_prev").await?,
+        snapshot(&pool, "rgw_self_model:default:prev").await?,
         Some(periodic)
     );
     Ok(())
@@ -116,24 +116,24 @@ async fn save_rejects_counts_below_boot_or_latest_snapshot() -> anyhow::Result<(
     db::save_self_model(&pool, &model).await?;
     let restored = db::restore_self_model(&pool).await?;
     let (active, persistence) = SelfModelPersistence::start(restored, None)?;
-    let initial = snapshot(&pool, "rgw_self_model").await?;
+    let initial = snapshot(&pool, "rgw_self_model:default").await?;
     active.lock().await.total_signals_processed = 3;
     assert!(matches!(
         persistence.save(&pool, &active, false).await,
         Err(sqlx::Error::Protocol(_))
     ));
-    assert_eq!(snapshot(&pool, "rgw_self_model").await?, initial);
-    assert!(snapshot(&pool, "rgw_self_model_prev").await?.is_none());
+    assert_eq!(snapshot(&pool, "rgw_self_model:default").await?, initial);
+    assert!(snapshot(&pool, "rgw_self_model:default:prev").await?.is_none());
 
     active.lock().await.total_signals_processed = 600;
     assert_eq!(persistence.save(&pool, &active, false).await?, Some(600));
-    let latest = snapshot(&pool, "rgw_self_model").await?;
+    let latest = snapshot(&pool, "rgw_self_model:default").await?;
     assert!(matches!(
         db::save_self_model(&pool, &model).await,
         Err(sqlx::Error::Protocol(_))
     ));
-    assert_eq!(snapshot(&pool, "rgw_self_model").await?, latest);
-    assert_eq!(snapshot(&pool, "rgw_self_model_prev").await?, initial);
+    assert_eq!(snapshot(&pool, "rgw_self_model:default").await?, latest);
+    assert_eq!(snapshot(&pool, "rgw_self_model:default:prev").await?, initial);
     Ok(())
 }
 
@@ -144,12 +144,12 @@ async fn failed_overwrite_rolls_back_the_previous_snapshot_write() -> anyhow::Re
     db::save_self_model(&pool, &model).await?;
     model.total_signals_processed = 1;
     db::save_self_model(&pool, &model).await?;
-    let current = snapshot(&pool, "rgw_self_model").await?;
-    let previous = snapshot(&pool, "rgw_self_model_prev").await?;
+    let current = snapshot(&pool, "rgw_self_model:default").await?;
+    let previous = snapshot(&pool, "rgw_self_model:default:prev").await?;
 
     sqlx::query(
         "ALTER TABLE runtime_settings ADD CONSTRAINT reject_snapshot_update
-         CHECK (key <> 'rgw_self_model' OR (value::json ->> 'total_signals_processed') <> '2')",
+         CHECK (key <> 'rgw_self_model:default' OR (value::json ->> 'total_signals_processed') <> '2')",
     )
     .execute(&pool)
     .await?;
@@ -158,8 +158,8 @@ async fn failed_overwrite_rolls_back_the_previous_snapshot_write() -> anyhow::Re
         db::save_self_model(&pool, &model).await,
         Err(sqlx::Error::Database(_))
     ));
-    assert_eq!(snapshot(&pool, "rgw_self_model").await?, current);
-    assert_eq!(snapshot(&pool, "rgw_self_model_prev").await?, previous);
+    assert_eq!(snapshot(&pool, "rgw_self_model:default").await?, current);
+    assert_eq!(snapshot(&pool, "rgw_self_model:default:prev").await?, previous);
     Ok(())
 }
 
@@ -178,7 +178,7 @@ async fn concurrent_first_saves_cannot_overwrite_a_higher_count() -> anyhow::Res
     high_result?;
     let current = db::restore_self_model(&pool).await?;
     assert_eq!(current.model.total_signals_processed, 500);
-    let previous = snapshot(&pool, "rgw_self_model_prev").await?;
+    let previous = snapshot(&pool, "rgw_self_model:default:prev").await?;
     match low_result {
         Ok(()) => {
             let previous: SelfModel = serde_json::from_str(&previous.unwrap().0)?;
@@ -222,16 +222,16 @@ async fn save_restore_and_corruption_leave_graph_untouched() -> anyhow::Result<(
         db::restore_self_model(&pool).await?.status,
         RestoreStatus::Restored
     );
-    let previous = snapshot(&pool, "rgw_self_model_prev").await?;
+    let previous = snapshot(&pool, "rgw_self_model:default:prev").await?;
 
     let mut wrong_type = serde_json::to_value(&model)?;
     wrong_type["valence"] = serde_json::json!("unreadable");
     for bad_value in ["invalid json".to_owned(), wrong_type.to_string()] {
-        sqlx::query("UPDATE runtime_settings SET value = $1 WHERE key = 'rgw_self_model'")
+        sqlx::query("UPDATE runtime_settings SET value = $1 WHERE key = 'rgw_self_model:default'")
             .bind(&bad_value)
             .execute(&pool)
             .await?;
-        let corrupt = snapshot(&pool, "rgw_self_model").await?.unwrap();
+        let corrupt = snapshot(&pool, "rgw_self_model:default").await?.unwrap();
         assert!(matches!(
             db::restore_self_model(&pool).await,
             Err(sqlx::Error::Decode(_))
@@ -241,8 +241,8 @@ async fn save_restore_and_corruption_leave_graph_untouched() -> anyhow::Result<(
             Err(sqlx::Error::Decode(_))
         ));
         assert_eq!(corrupt.0, bad_value);
-        assert_eq!(snapshot(&pool, "rgw_self_model").await?, Some(corrupt));
-        assert_eq!(snapshot(&pool, "rgw_self_model_prev").await?, previous);
+        assert_eq!(snapshot(&pool, "rgw_self_model:default").await?, Some(corrupt));
+        assert_eq!(snapshot(&pool, "rgw_self_model:default:prev").await?, previous);
     }
     assert_eq!(graph_rows(&pool).await?, graph_before);
     Ok(())

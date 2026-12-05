@@ -111,7 +111,7 @@ impl SelfModelPersistence {
         let _save = self.save_lock.lock().await;
         let model = {
             let model = model.lock().await;
-            if periodic && model.total_signals_processed == 0 {
+            if periodic && model.total_signals_processed == 0 && model.dream_residues.is_empty() {
                 return Ok(None);
             }
             model.clone()
@@ -431,10 +431,17 @@ async fn motor_reject(
 }
 
 /// POST /walk — main cognitive endpoint
+#[derive(Debug, serde::Serialize)]
+struct WalkResponse {
+    #[serde(flatten)]
+    output: WalkOutput,
+    eligibility_trace_id: uuid::Uuid,
+}
+
 async fn walk(
     State(state): State<Arc<AppState>>,
     Json(req): Json<WalkRequest>,
-) -> Result<Json<WalkOutput>, ModeError> {
+) -> Result<Json<WalkResponse>, ModeError> {
     let (n, steps) = state.admission.limits.walk(req.n_walkers, req.steps);
 
     // Rejected before any walk and before the self-model is touched.
@@ -458,9 +465,8 @@ async fn walk(
         arm,
         seed_mode: None,
     };
-    let (mut output, walker_results) = walker::try_walk_parallel_with(
+    let (mut output, walker_results, session) = walker::try_walk_with_session(
         &state.pool,
-        &req.emotional_state,
         n,
         steps,
         &self_model,
@@ -472,6 +478,23 @@ async fn walk(
     // Julian graph: injecting this beat no-context (61% vs 50%) while the old
     // one-liner callers synthesised from action/novelty did not (45%).
     output.walker_context = walker::format_walk_narrative(&output, &state.pool).await;
+
+    let mut residues = self_model.lock().await.dream_residues.clone();
+    if session.is_some() && !residues.is_empty() {
+        let ids: Vec<_> = residues.iter().flat_map(|residue| residue.node_ids.iter().copied()).collect();
+        let visible = crate::db::graph_nodes(&state.pool, &ids, &crate::db::GraphScope::from_env())
+            .await.unwrap_or_default().into_iter().map(|node| node.id).collect::<std::collections::HashSet<_>>();
+        let now = crate::core::now();
+        residues.retain(|residue| residue.expires_at > now
+            && residue.node_ids.len() == 2 && residue.node_ids.iter().all(|id| visible.contains(id)));
+        residues.truncate(2);
+        crate::walker::append_dream_residues(&mut output.walker_context, &residues);
+    } else {
+        residues.clear();
+    }
+    let eligibility_trace_id = uuid::Uuid::new_v4();
+    state.motor_gate.eligibility.lock().unwrap_or_else(|error| error.into_inner())
+        .register(eligibility_trace_id, session.as_ref(), &residues);
 
     // ── Metacognitive Critic: run after walk session ──
     // Algorithmic diagnosis always runs. LLM escalates only when warranted.
@@ -492,7 +515,7 @@ async fn walk(
             .unwrap_or(50);
         let periodic = sm.critic_sessions_since_llm > interval
             && diagnosis.primary_diagnosis != crate::metacog::DiagnosisLabel::Rest;
-        if crate::metacog::critic_enabled(&sm) && (escalate || periodic)
+        if session.is_none() && crate::metacog::critic_enabled(&sm) && (escalate || periodic)
             && let Some(ref provider) = state.provider {
                 let summary = crate::metacog::build_session_summary(&output, &walker_results, &sm);
                 let (system, user) = crate::metacog::build_critic_llm_prompt(&diagnosis, &summary);
@@ -505,7 +528,7 @@ async fn walk(
             }
     }
 
-    Ok(Json(output))
+    Ok(Json(WalkResponse { output, eligibility_trace_id }))
 }
 
 /// GET /self — current self-model state (consciousness introspection)
@@ -1949,7 +1972,7 @@ mod mode_ceiling_tests {
                     let sm = state.self_model.lock().await;
                     assert_eq!(sm.mode, configured);
                     // A lowered mode walks a request-local snapshot; the shared mind learns
-                    // only from walks at its own mode (absent or same, e.g. Renu's walks).
+                    // only from walks at its own mode (absent or the same mode).
                     let lowered = requested == Some("compliant") && configured == CognitiveMode::Autonomous;
                     assert_eq!(sm.total_signals_processed > 0, !lowered, "{configured:?} {requested:?} chat={chat}");
                 }
@@ -2199,7 +2222,7 @@ mod outcome_tests {
         assert_eq!(outcome_endpoint(State(state.clone()), Json(request)).await.0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(serde_json::from_value::<OutcomeRequest>(serde_json::json!({"correlation_id":"invalid", "outcome":"ok"})).is_err());
         for (outcome, lesson) in [("".to_string(), "".to_string()), ("ok".into(), "x".repeat(501)), ("x".repeat(501), "".into())] {
-            let req = OutcomeRequest { correlation_id: id, outcome, lesson: Some(lesson), success: None };
+            let req = OutcomeRequest { correlation_id: Some(id), trace_id: None, outcome, lesson: Some(lesson), success: None, error_kind: None, offending_node_ids: vec![] };
             assert_eq!(outcome_endpoint(State(state.clone()), Json(req)).await.0, StatusCode::BAD_REQUEST);
         }
         assert_eq!(gate.snapshot()["outcomes"].as_array().unwrap().len(), 0);
@@ -2208,30 +2231,76 @@ mod outcome_tests {
 
 #[derive(Deserialize)]
 struct OutcomeRequest {
-    correlation_id: uuid::Uuid,
+    correlation_id: Option<uuid::Uuid>,
+    trace_id: Option<uuid::Uuid>,
+    #[serde(default)]
     outcome: String,
     success: Option<bool>,
     lesson: Option<String>,
+    error_kind: Option<crate::consolidation::ErrorKind>,
+    #[serde(default)]
+    offending_node_ids: Vec<i32>,
 }
 
 async fn outcome_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<OutcomeRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    if req.correlation_id.is_nil() || req.outcome.trim().is_empty() || req.outcome.chars().count() > 500
-        || req.lesson.as_ref().is_some_and(|s| s.chars().count() > 500) {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":
-            "non-nil correlation_id and outcome (1..500 characters) required; lesson limit is 500"})));
+    let bad = |error| (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": error})));
+    if req.correlation_id.zip(req.trace_id).is_some_and(|(a, b)| a != b) {
+        return bad("trace_id and correlation_id must agree");
+    }
+    let Some(id) = req.trace_id.or(req.correlation_id).filter(|id| !id.is_nil()) else {
+        return bad("a non-nil trace_id or correlation_id is required");
+    };
+    let explicit = req.trace_id.is_some() || req.error_kind.is_some() || !req.offending_node_ids.is_empty();
+    let known = state.motor_gate.eligibility.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some();
+    let walk_outcome = explicit || known;
+    if req.outcome.chars().count() > 500 || req.lesson.as_ref().is_some_and(|s| s.chars().count() > 500)
+        || req.offending_node_ids.len() > 600 || req.offending_node_ids.iter().any(|&id| id <= 0)
+    {
+        return bad("outcome and lesson must be at most 500 characters; offending nodes must be positive IDs");
+    }
+    let accepted = || (StatusCode::ACCEPTED, Json(serde_json::json!({"status":"accepted", "correlation_id":id})));
+    let unavailable = || (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"outcome persistence unavailable"})));
+    if walk_outcome {
+        let Some(success) = req.success else { return bad("walk outcomes require success"); };
+        if !success && req.error_kind.is_none() {
+            return bad("failed walk outcomes require error_kind");
+        }
+        if success && (req.error_kind.is_some() || !req.offending_node_ids.is_empty()) {
+            return bad("error_kind and offending_node_ids apply to failed walk outcomes");
+        }
+        let outcome = if req.outcome.trim().is_empty() {
+            if success { "Verified wake outcome".into() } else { "Rejected wake outcome".into() }
+        } else { req.outcome };
+        let callback = crate::consolidation::WalkCallback {
+            id, success, outcome, error_kind: req.error_kind, offending: req.offending_node_ids,
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2),
+            state.motor_gate.record_walk_outcome(&state.pool, &state.self_model, callback)).await;
+        return match result {
+            Ok(Ok(true)) => accepted(),
+            Ok(Ok(false)) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"eligibility trace is missing or expired"}))),
+            _ => unavailable(),
+        };
+    }
+    if req.outcome.trim().is_empty() {
+        return bad("outcome is required");
     }
     let result = state.motor_gate.record_outcome(&state.pool, &state.self_model,
-        crate::motor::MotorOutcome { correlation_id: req.correlation_id,
+        crate::motor::MotorOutcome { correlation_id: id,
             outcome: req.outcome, success: req.success, lesson: req.lesson }).await;
     match result {
-        Ok(()) => (StatusCode::ACCEPTED, Json(serde_json::json!({"status":"accepted", "correlation_id":req.correlation_id}))),
-        Err(crate::motor::OutcomeError::Unmatched) => (StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error":"no sent command matches correlation_id"}))),
-        Err(crate::motor::OutcomeError::Storage(_)) => (StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error":"outcome persistence unavailable"}))),
+        Ok(()) => accepted(),
+        Err(crate::motor::OutcomeError::Unmatched) => {
+            if crate::db::wake_feedback_exists(&state.pool, id).await.unwrap_or(false) {
+                accepted()
+            } else {
+                (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"no sent command matches correlation_id"})))
+            }
+        }
+        Err(crate::motor::OutcomeError::Storage(_)) => unavailable(),
     }
 }
 

@@ -16,10 +16,10 @@ async fn restart_restores_saved_state_and_rejects_corruption() -> anyhow::Result
     model.started_at = restored.model.started_at;
     model.uptime = 0.0;
     assert_eq!(serde_json::to_value(&model)?, serde_json::to_value(&restored.model)?);
-    sqlx::query("UPDATE runtime_settings SET value = 'invalid json' WHERE key = 'rgw_self_model'")
+    sqlx::query("UPDATE runtime_settings SET value = 'invalid json' WHERE key = 'rgw_self_model:default'")
         .execute(&pool).await?;
     assert!(matches!(rgw::db::restore_self_model(&pool).await, Err(sqlx::Error::Decode(_))));
-    let saved: String = sqlx::query_scalar("SELECT value FROM runtime_settings WHERE key = 'rgw_self_model'")
+    let saved: String = sqlx::query_scalar("SELECT value FROM runtime_settings WHERE key = 'rgw_self_model:default'")
         .fetch_one(&pool).await?;
     assert_eq!(saved, "invalid json");
     Ok(())

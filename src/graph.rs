@@ -29,27 +29,26 @@ impl Default for EmotionalState {
 // Like ants with pheromones — no explicit message passing.
 // Uses try_lock() — non-blocking, advisory.
 
-/// Shared context for parallel walker coordination during traversal.
-/// Walkers write discoveries, read each other's trails, and
-/// modulate edge scoring based on what the collective knows.
+#[derive(Debug, Clone)]
+pub struct BridgeBeacon {
+    pub node_id: i32,
+    pub from_domain: String,
+    pub to_domain: String,
+    pub edge_type: String,
+    pub salience: f32,
+    pub claims: HashSet<usize>,
+    pub(crate) publisher: usize,
+}
+
+/// Session-local signals shared by all walkers.
 #[derive(Debug, Clone)]
 pub struct WalkerCollective {
-    /// Nodes visited by any walker (node_id → visit_count)
     pub visited_nodes: HashMap<i32, u32>,
-
-    /// Dead ends discovered by any walker
     pub dead_end_nodes: HashSet<i32>,
-
-    /// Domains where surprises were found (cross-domain transitions)
-    /// Walkers converge toward these
-    pub surprise_domains: HashSet<String>,
-
-    /// Domains actively being explored (domain → walker_count)
     pub active_domains: HashMap<String, u32>,
-
-    /// Collective emotional drift — running average across walkers
-    pub drift_valence: f32,
-    pub drift_arousal: f32,
+    pub beacons: HashMap<i32, BridgeBeacon>,
+    pub vetoed_nodes: HashSet<i32>,
+    pub vetoed_edges: HashSet<i32>,
 }
 
 impl WalkerCollective {
@@ -57,11 +56,55 @@ impl WalkerCollective {
         Self {
             visited_nodes: HashMap::new(),
             dead_end_nodes: HashSet::new(),
-            surprise_domains: HashSet::new(),
             active_domains: HashMap::new(),
-            drift_valence: 0.0,
-            drift_arousal: 0.3,
+            beacons: HashMap::new(),
+            vetoed_nodes: HashSet::new(),
+            vetoed_edges: HashSet::new(),
         }
+    }
+
+    pub(crate) fn transition(&mut self, previous: &str, next: &str) {
+        if previous == next {
+            return;
+        }
+        if let Some(count) = self.active_domains.get_mut(previous) {
+            *count -= 1;
+            if *count == 0 {
+                self.active_domains.remove(previous);
+            }
+        }
+        if !next.is_empty() {
+            *self.active_domains.entry(next.to_owned()).or_default() += 1;
+        }
+    }
+
+    pub(crate) fn arrive(&mut self, node: i32, walker: usize) {
+        *self.visited_nodes.entry(node).or_default() += 1;
+        if let Some(beacon) = self.beacons.get_mut(&node)
+            && beacon.publisher != walker && beacon.claims.len() < 2
+        {
+            beacon.claims.insert(walker);
+        }
+    }
+
+    pub(crate) fn beacon_multiplier(&self, node: i32, walker: usize) -> f32 {
+        self.beacons.get(&node).filter(|beacon| {
+            beacon.publisher != walker && beacon.claims.len() < 2 && !beacon.claims.contains(&walker)
+        }).map_or(1.0, |beacon| 1.0 + beacon.salience.clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn multiplier(&self, node: i32, domain: &str) -> f32 {
+        if self.dead_end_nodes.contains(&node) {
+            return 0.0;
+        }
+        let mut factor = 1.0 / (1.0 + self.visited_nodes.get(&node).copied().unwrap_or(0) as f32);
+        if self.active_domains.get(domain).is_some_and(|&count| count >= 3) {
+            factor *= 0.5;
+        }
+        if self.vetoed_nodes.contains(&node) {
+            factor *= 0.1;
+        }
+        factor
     }
 }
 
@@ -188,16 +231,8 @@ impl WalkerBias {
         let mut w = edge_weight;
 
         match self {
-            WalkerBias::Experience => {
-                if edge_type == "reinforces" || edge_type == "similar" {
-                    w *= 2.0;
-                }
-            }
-            WalkerBias::Analytical => {
-                if edge_type == "caused" || edge_type == "reinforces" {
-                    w *= 2.0;
-                }
-            }
+            WalkerBias::Experience if matches!(edge_type, "reinforces" | "similar") => w *= 2.0,
+            WalkerBias::Analytical if matches!(edge_type, "caused" | "reinforces") => w *= 2.0,
             // Other biases shouldn't reach here in compliant mode,
             // but handle gracefully — pure weight, no modification
             _ => {}
@@ -250,30 +285,7 @@ impl WalkerBias {
         // Start with base emotional scoring
         let mut w = self.score_edge(edge_type, edge_weight, emotional_charge, traversal_count, emotion);
 
-        // ── Stigmergic modulation (inter-walker collective) ──
-
-        if let Some(c) = collective {
-            // Dead end avoidance: another walker already hit a wall here
-            if c.dead_end_nodes.contains(&next_node_id) {
-                return 0.0;
-            }
-
-            // Visited node penalty: more walkers = less interesting
-            if let Some(&visit_count) = c.visited_nodes.get(&next_node_id) {
-                w *= 1.0 / (1.0 + visit_count as f32);
-            }
-
-            // Surprise convergence: another walker found a cross-domain leap
-            if c.surprise_domains.contains(next_domain) && edge_type != "contradicts" {
-                w *= 2.0;
-            }
-
-            // Domain diversification: too many walkers in same domain → explore elsewhere
-            if let Some(&active_count) = c.active_domains.get(next_domain)
-                && active_count >= 2 {
-                    w *= 0.5;
-                }
-        }
+        let multiplier = collective.map_or(1.0, |c| c.multiplier(next_node_id, next_domain));
 
         // ── Self-model modulation (accumulated knowledge) ──
 
@@ -326,7 +338,7 @@ impl WalkerBias {
                 }
             }
 
-        w.max(0.001)
+        w.max(0.001) * multiplier
     }
 }
 
@@ -633,6 +645,7 @@ impl LearnedBias {
     #[allow(clippy::too_many_arguments)] // Preserve the existing caller-facing API.
     pub fn score_edge(&self, edge_type: &str, edge_weight: f32, emotional_charge: f32,
                        traversal_count: i32, emotion: &EmotionalState,
+                       collective: Option<&WalkerCollective>, next_node_id: i32,
                        next_domain: &str, current_domain: &str,
                        goal_domain: Option<&str>, goal_strength: f32,
                        audience_model: Option<&HashMap<String, crate::core::AudienceBeliefs>>,
@@ -679,7 +692,7 @@ impl LearnedBias {
                 }
             }
 
-        w.max(0.01)
+        w.max(0.01) * collective.map_or(1.0, |c| c.multiplier(next_node_id, next_domain))
     }
 }
 
@@ -803,6 +816,33 @@ pub struct WalkTelemetry {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn collective_tracks_occupancy_beacon_claims_and_vetoes() {
+        let mut collective = WalkerCollective::new();
+        for _ in 0..3 {
+            collective.transition("", "example");
+        }
+        assert_eq!(collective.multiplier(7, "example"), 0.5);
+        collective.transition("example", "other");
+        assert_eq!(collective.multiplier(7, "example"), 1.0);
+
+        collective.beacons.insert(7, BridgeBeacon {
+            node_id: 7, from_domain: "example".into(), to_domain: "other".into(),
+            edge_type: "related".into(), salience: 0.5, claims: HashSet::new(), publisher: 0,
+        });
+        assert_eq!(collective.beacon_multiplier(7, 0), 1.0);
+        assert_eq!(collective.beacon_multiplier(7, 1), 1.5);
+        collective.arrive(7, 1);
+        assert_eq!(collective.beacon_multiplier(7, 1), 1.0);
+        collective.arrive(7, 2);
+        assert_eq!(collective.beacon_multiplier(7, 3), 1.0);
+        assert_eq!(collective.multiplier(7, "other"), 1.0 / 3.0);
+        collective.vetoed_nodes.insert(7);
+        assert_eq!(collective.multiplier(7, "other"), (1.0 / 3.0) * 0.1);
+        collective.dead_end_nodes.insert(7);
+        assert_eq!(collective.multiplier(7, "other"), 0.0);
+    }
     use super::*;
 
     #[test]
@@ -821,11 +861,11 @@ mod tests {
         let lb = LearnedBias::default();
         let emotion = EmotionalState::default();
         let base = lb.score_edge(
-            "similar", 0.5, 0.0, 5, &emotion, "markets", "markets",
+            "similar", 0.5, 0.0, 5, &emotion, None, 0, "markets", "markets",
             None, 0.0, None, None,
         );
         let pursued = lb.score_edge(
-            "similar", 0.5, 0.0, 5, &emotion, "markets", "markets",
+            "similar", 0.5, 0.0, 5, &emotion, None, 0, "markets", "markets",
             Some("markets"), 0.8, None, None,
         );
         assert!(
@@ -841,11 +881,11 @@ mod tests {
         let lb = LearnedBias::default();
         let emotion = EmotionalState::default();
         let with_zero = lb.score_edge(
-            "similar", 0.5, 0.0, 5, &emotion, "markets", "markets",
+            "similar", 0.5, 0.0, 5, &emotion, None, 0, "markets", "markets",
             Some("markets"), 0.0, None, None,
         );
         let without = lb.score_edge(
-            "similar", 0.5, 0.0, 5, &emotion, "markets", "markets",
+            "similar", 0.5, 0.0, 5, &emotion, None, 0, "markets", "markets",
             None, 0.0, None, None,
         );
         assert_eq!(

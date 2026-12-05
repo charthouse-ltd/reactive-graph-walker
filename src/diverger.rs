@@ -595,11 +595,6 @@ impl Diverger {
                                 crate::walker::integrate_background_walk(&mut shared, &base, &walked);
                             }
 
-                            // Hebbian: reinforce the edges this walk traversed.
-                            if !result.edges_traversed.is_empty() {
-                                cache.strengthen_edges(&result.edges_traversed, 0.02);
-                            }
-
                             // Tension release after this spontaneous walk (spec §5.1):
                             // activity feeds activity, no clock.
                             let _ = crate::tension::spawn_after_walk(pool.clone(), sm_walk.clone());

@@ -4,6 +4,8 @@ pub mod core;
 pub mod embed;
 pub mod db;
 pub mod edge_cache;
+mod branching;
+mod consolidation;
 pub mod graph;
 pub mod walker;
 pub mod diverger;

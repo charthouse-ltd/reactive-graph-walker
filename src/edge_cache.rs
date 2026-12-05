@@ -6,7 +6,7 @@
 //!
 //! This is the difference between 20 hops/second and 2000+.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -28,7 +28,9 @@ pub struct EdgeCache {
     loaded_nodes: Arc<DashMap<i32, bool>>,
 
     /// Node domains cached for scoring (node_id → domain)
-    node_domains: Arc<DashMap<i32, String>>,
+    nodes: DashMap<i32, crate::db::GraphNode>,
+    scope: crate::db::GraphScope,
+    lazy_remaining: tokio::sync::Mutex<usize>,
 
     /// DB pool for cache misses
     pool: PgPool,
@@ -50,11 +52,17 @@ pub struct CacheStats {
 impl EdgeCache {
     /// Create a new edge cache backed by the given DB pool.
     pub fn new(pool: PgPool) -> Self {
+        Self::with_lazy_budget(pool, 0)
+    }
+
+    pub(crate) fn with_lazy_budget(pool: PgPool, max_lazy_loads: usize) -> Self {
         Self {
             edges: Arc::new(DashMap::new()),
             pending_write: Arc::new(DashMap::new()),
             loaded_nodes: Arc::new(DashMap::new()),
-            node_domains: Arc::new(DashMap::new()),
+            nodes: DashMap::new(),
+            scope: crate::db::GraphScope::from_env(),
+            lazy_remaining: tokio::sync::Mutex::new(max_lazy_loads),
             pool,
             hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -81,78 +89,69 @@ impl EdgeCache {
 
     /// Get a node's domain synchronously from cache.
     pub fn get_domain(&self, node_id: i32) -> Option<String> {
-        self.node_domains.get(&node_id).map(|d| d.clone())
+        self.nodes.get(&node_id).map(|node| node.domain.clone())
     }
 
-    /// Preload edges for a batch of node IDs.
-    /// Called before a walk session to warm the cache.
+    pub(crate) fn node(&self, id: i32) -> Option<crate::db::GraphNode> {
+        self.nodes.get(&id).map(|node| node.clone())
+    }
+
+    pub(crate) fn adjacency(&self) -> HashMap<i32, HashSet<i32>> {
+        let mut adjacency: HashMap<i32, HashSet<i32>> = HashMap::new();
+        for entry in self.edges.iter() {
+            for edge in entry.value() {
+                adjacency.entry(edge.source_id).or_default().insert(edge.target_id);
+                adjacency.entry(edge.target_id).or_default().insert(edge.source_id);
+            }
+        }
+        adjacency
+    }
+
+    pub(crate) async fn load_lazy(&self, id: i32) -> Result<bool, sqlx::Error> {
+        let mut remaining = self.lazy_remaining.lock().await;
+        if self.is_loaded(id) {
+            return Ok(true);
+        }
+        if *remaining == 0 {
+            return Ok(false);
+        }
+        *remaining -= 1;
+        self.preload_batch(&[id]).await?;
+        Ok(true)
+    }
+
+    /// Preload edges and endpoint metadata in batches.
     pub async fn preload_batch(&self, node_ids: &[i32]) -> Result<usize, sqlx::Error> {
-        let mut loaded = 0;
-
-        for &nid in node_ids {
-            if self.loaded_nodes.contains_key(&nid) {
-                continue;
+        let ids: Vec<_> = node_ids.iter().copied().filter(|id| !self.is_loaded(*id))
+            .collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut edges = crate::db::edge_neighborhoods(&self.pool, &ids, &self.scope).await?;
+        let mut metadata: HashSet<_> = ids.iter().copied().collect();
+        metadata.extend(edges.values().flatten().flat_map(|edge| [edge.source_id, edge.target_id]));
+        let metadata: Vec<_> = metadata.into_iter().filter(|id| !self.nodes.contains_key(id)).collect();
+        if !metadata.is_empty() {
+            for node in crate::db::graph_nodes(&self.pool, &metadata, &self.scope).await? {
+                self.nodes.insert(node.id, node);
             }
-
-            let edges = crate::db::edges_from(&self.pool, nid).await?;
-            self.edges.insert(nid, edges);
-            self.loaded_nodes.insert(nid, true);
-            loaded += 1;
         }
-
-        if loaded > 0 {
-            tracing::debug!("[cache] Preloaded {} node neighborhoods", loaded);
+        for &id in &ids {
+            self.edges.insert(id, edges.remove(&id).unwrap_or_default());
+            self.loaded_nodes.insert(id, true);
         }
-
-        Ok(loaded)
+        Ok(ids.len())
     }
 
-    /// Preload edges for seed nodes plus their 1-hop neighbors.
-    /// This covers most walker steps in a session.
+    /// Preload seed neighborhoods and their immediate neighbors.
     pub async fn preload_radius(&self, seed_ids: &[i32]) -> Result<usize, sqlx::Error> {
-        let mut to_load: HashSet<i32> = seed_ids.iter().copied().collect();
-        let mut loaded = 0;
-
-        // First pass: load seeds
-        for &nid in seed_ids {
-            if !self.loaded_nodes.contains_key(&nid) {
-                let edges = crate::db::edges_from(&self.pool, nid).await?;
-                // Also cache node domain
-                if let Ok(Some(node)) = crate::db::get_node(&self.pool, nid).await
-                    && !node.domain.is_empty() {
-                        self.node_domains.insert(nid, node.domain);
-                    }
-                // Add neighbors to the load set
-                for e in &edges {
-                    let neighbor = if e.source_id == nid { e.target_id } else { e.source_id };
-                    to_load.insert(neighbor);
-                }
-                self.edges.insert(nid, edges);
-                self.loaded_nodes.insert(nid, true);
-                loaded += 1;
-            }
-        }
-
-        // Second pass: load 1-hop neighbors
-        for nid in to_load {
-            if nid == 0 || self.loaded_nodes.contains_key(&nid) {
-                continue;
-            }
-            // Skip if it was a seed (already loaded)
-            if seed_ids.contains(&nid) {
-                continue;
-            }
-            let edges = crate::db::edges_from(&self.pool, nid).await?;
-            self.edges.insert(nid, edges);
-            self.loaded_nodes.insert(nid, true);
-            loaded += 1;
-        }
-
-        if loaded > 0 {
-            tracing::info!("[cache] Preloaded {} node neighborhoods (radius=1)", loaded);
-        }
-
-        Ok(loaded)
+        let loaded = self.preload_batch(seed_ids).await?;
+        let neighbors: Vec<_> = seed_ids.iter().flat_map(|&seed| {
+            self.try_get(seed).into_iter().map(move |edge| {
+                if edge.source_id == seed { edge.target_id } else { edge.source_id }
+            })
+        }).collect();
+        Ok(loaded + self.preload_batch(&neighbors).await?)
     }
 
     /// Queue an edge strengthening for batch flush.
@@ -245,6 +244,7 @@ impl EdgeCache {
 
     /// Clear the entire cache.
     pub fn clear(&self) {
+        self.nodes.clear();
         self.edges.clear();
         self.loaded_nodes.clear();
         self.pending_write.clear();

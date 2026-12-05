@@ -790,13 +790,27 @@ pub fn run_critic(
     walker_results: &[WalkerResult],
     sm: &mut SelfModel,
 ) -> CriticDiagnosis {
-    if !critic_enabled(sm) {
-        return diagnose_session(&build_session_summary(output, walker_results, sm), sm);
-    }
-    sm.last_critic_run = crate::core::now();
-
+    let now = crate::core::now();
     let summary = build_session_summary(output, walker_results, sm);
-    let diagnosis = diagnose_session(&summary, sm);
+    let mut diagnosis = diagnose_session(&summary, sm);
+    let recent_mistake = sm.mode == CognitiveMode::Autonomous && sm.mistake_lessons.iter().any(|lesson| {
+        lesson.expires_at > now && walker_results.iter().any(|result| {
+            result.path.iter().any(|id| lesson.node_ids.contains(id))
+        })
+    });
+    if recent_mistake {
+        diagnosis.primary_diagnosis = DiagnosisLabel::Caution;
+        diagnosis.explanation = "This traversal revisits a recently rejected memory.".into();
+        diagnosis.algorithmic_adjustments = CriticAdjustment {
+            plasticity_delta: -0.10,
+            verdict: "Recent mistake lesson applies to this traversal".into(),
+            ..Default::default()
+        };
+    }
+    if !recent_mistake && !critic_enabled(sm) {
+        return diagnosis;
+    }
+    sm.last_critic_run = now;
     sm.critic_diagnosis = diagnosis.explanation.clone();
 
     tracing::info!("[metacog] Diagnosis: {:?} — {}", diagnosis.primary_diagnosis, diagnosis.explanation);

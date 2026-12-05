@@ -1,0 +1,547 @@
+//! Bounded, round-robin traversal for autonomous wake and REM sessions.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+use rand::{Rng, SeedableRng, rngs::StdRng};
+
+use crate::{
+    core::{self, SelfModel, Signal},
+    db::MemoryEdge,
+    edge_cache::EdgeCache,
+    graph::{BridgeBeacon, EmotionalState, WalkerBias, WalkerCollective, WalkerResult},
+    seeding::SeedPlan,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Phase {
+    Wake,
+    Rem { noise: f32 },
+}
+
+impl Phase {
+    pub fn limits(self) -> (usize, usize, u8) {
+        match self {
+            Self::Wake => (12, 48, 2),
+            Self::Rem { .. } => (128, 600, 3),
+        }
+    }
+
+    pub fn lazy_loads(self) -> usize {
+        match self {
+            Self::Wake => 12,
+            Self::Rem { .. } => 64,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Hop {
+    pub edge_id: i32,
+    pub from: i32,
+    pub to: i32,
+    pub domain: String,
+    pub cross_domain: bool,
+    pub grounded: bool,
+    pub edge_type: String,
+    pub profile: Option<usize>,
+}
+
+pub(crate) struct Trail {
+    pub root_lineage_id: usize,
+    pub hops: Vec<Hop>,
+    pub result: WalkerResult,
+    pub model: SelfModel,
+}
+
+pub(crate) struct Session {
+    pub pool_generation: u64,
+    pub trails: Vec<Trail>,
+    pub collective: WalkerCollective,
+}
+
+impl Session {
+    pub fn grounded_consensus_edges(&self) -> Vec<i32> {
+        let mut support: BTreeMap<i32, HashSet<usize>> = BTreeMap::new();
+        for trail in &self.trails {
+            for hop in &trail.hops {
+                if hop.grounded
+                    && !self.collective.vetoed_edges.contains(&hop.edge_id)
+                    && !self.collective.vetoed_nodes.contains(&hop.from)
+                    && !self.collective.vetoed_nodes.contains(&hop.to)
+                {
+                    support
+                        .entry(hop.edge_id)
+                        .or_default()
+                        .insert(trail.root_lineage_id);
+                }
+            }
+        }
+        support
+            .into_iter()
+            .filter_map(|(id, roots)| (roots.len() >= 2).then_some(id))
+            .collect()
+    }
+}
+
+struct Scout {
+    id: usize,
+    root_lineage_id: usize,
+    generation: u8,
+    seed: u64,
+    rng: StdRng,
+    profile: Option<usize>,
+    champion_profile: Option<usize>,
+    remaining: usize,
+    step: usize,
+    domain: String,
+    hops: Vec<Hop>,
+    result: WalkerResult,
+    model: SelfModel,
+}
+
+impl Scout {
+    fn new(
+        id: usize,
+        start: (i32, WalkerBias, Option<usize>),
+        seed: u64,
+        remaining: usize,
+        domain: String,
+        model: &SelfModel,
+    ) -> Self {
+        let (node, bias, profile) = start;
+        Self {
+            id,
+            root_lineage_id: id,
+            generation: 0,
+            seed,
+            rng: StdRng::seed_from_u64(seed),
+            profile,
+            champion_profile: profile,
+            remaining,
+            step: 0,
+            domain,
+            hops: Vec::new(),
+            model: model.clone(),
+            result: WalkerResult {
+                bias,
+                path: vec![node],
+                domains_visited: Vec::new(),
+                edge_types_used: Vec::new(),
+                total_weight: 0.0,
+                surprises: 0,
+                dead_ends: 0,
+                edges_traversed: Vec::new(),
+                depths: vec![0],
+                segment_starts: vec![0],
+                step_stats: Default::default(),
+            },
+        }
+    }
+
+    fn finish(self, collective: &mut WalkerCollective) -> Trail {
+        collective.transition(&self.domain, "");
+        Trail {
+            root_lineage_id: self.root_lineage_id,
+            hops: self.hops,
+            result: self.result,
+            model: self.model,
+        }
+    }
+}
+
+pub(crate) fn child_seed(parent: u64, step: usize, slot: usize) -> u64 {
+    crate::walker::walker_rng_seed(crate::walker::walker_rng_seed(parent, step), slot)
+}
+
+fn destination(edge: &MemoryEdge, current: i32) -> i32 {
+    if edge.source_id == current {
+        edge.target_id
+    } else {
+        edge.source_id
+    }
+}
+
+pub(crate) fn temporal_conflict(
+    edge: &MemoryEdge,
+    from: Option<&crate::db::GraphNode>,
+    to: &crate::db::GraphNode,
+) -> bool {
+    edge.edge_type == "happened_before"
+        && from
+            .and_then(|node| node.occurred_at())
+            .zip(to.occurred_at())
+            .is_some_and(|(a, b)| {
+                if to.id == edge.target_id {
+                    a > b
+                } else {
+                    a < b
+                }
+            })
+}
+
+pub(crate) async fn traverse(
+    cache: &EdgeCache,
+    roots: &[(i32, WalkerBias, Option<usize>)],
+    steps: usize,
+    base: &SelfModel,
+    phase: Phase,
+    base_seed: u64,
+    plan: Option<&SeedPlan>,
+) -> Result<Session, sqlx::Error> {
+    let (max_walkers, max_steps, max_generation) = phase.limits();
+    let mut collective = WalkerCollective::new();
+    let mut queue = VecDeque::new();
+    let mut finished = BTreeMap::new();
+    for (id, &start) in roots.iter().take(max_walkers).enumerate() {
+        let node = start.0;
+        let domain = cache.get_domain(node).unwrap_or_default();
+        collective.transition("", &domain);
+        collective.arrive(node, id);
+        queue.push_back(Scout::new(
+            id,
+            start,
+            crate::walker::walker_rng_seed(base_seed, id),
+            steps,
+            domain,
+            base,
+        ));
+    }
+    let mut next_id = queue.len();
+    let mut budget = max_steps;
+    let now = chrono::Utc::now();
+    let timestamp = now.timestamp() as f64;
+    let refractory_nodes: HashSet<_> = base
+        .mistake_lessons
+        .iter()
+        .filter(|lesson| lesson.expires_at > timestamp)
+        .flat_map(|lesson| lesson.node_ids.iter().copied())
+        .collect();
+    let approach_domains: HashSet<_> = base
+        .working_memory
+        .iter()
+        .map(|slot| slot.domain.clone())
+        .collect();
+
+    while let Some(mut scout) = queue.pop_front() {
+        if scout.remaining == 0 || budget == 0 {
+            finished.insert(scout.id, scout.finish(&mut collective));
+            continue;
+        }
+        scout.remaining -= 1;
+        scout.step += 1;
+        budget -= 1;
+        let current = *scout.result.path.last().expect("scout has a start node");
+        let restart = plan
+            .filter(|_| scout.step > 1 && scout.rng.random::<f32>() < crate::seeding::RESTART_PROB);
+        if let Some(plan) = restart {
+            let node = crate::walker::restart_at_seed(&mut scout.result, plan, &mut scout.rng);
+            let domain = cache.get_domain(node).unwrap_or_default();
+            collective.transition(&scout.domain, &domain);
+            collective.arrive(node, scout.id);
+            scout.domain = domain;
+            if scout.remaining == 0 {
+                finished.insert(scout.id, scout.finish(&mut collective));
+            } else {
+                queue.push_back(scout);
+            }
+            continue;
+        }
+        if !cache.load_lazy(current).await? {
+            scout.result.step_stats.cache_miss_stops += 1;
+            finished.insert(scout.id, scout.finish(&mut collective));
+            continue;
+        }
+        let edges = cache.try_get(current);
+        if edges.is_empty() {
+            collective.dead_end_nodes.insert(current);
+            scout.result.dead_ends += 1;
+            finished.insert(scout.id, scout.finish(&mut collective));
+            continue;
+        }
+
+        let emotion = EmotionalState {
+            valence: scout.model.valence,
+            arousal: scout.model.arousal,
+            energy: scout.model.energy,
+        };
+        let bias = scout.result.bias;
+        let learned = scout.profile.and_then(|idx| base.learned_biases.get(idx));
+        let mut scores = Vec::with_capacity(edges.len());
+        let heaviest = edges.iter().map(|edge| edge.weight).fold(0.0, f32::max);
+        scout.result.step_stats.steps += 1;
+        scout.result.step_stats.branching_sum += edges
+            .iter()
+            .filter(|edge| edge.weight >= 0.1 * heaviest)
+            .count() as u32;
+
+        let from = cache.node(current);
+        let mut evaluated_analogy = None;
+        for edge in &edges {
+            let node = destination(edge, current);
+            let Some(to) = cache.node(node) else {
+                scores.push((edge.edge_type.as_str(), 0.0));
+                continue;
+            };
+            if phase == Phase::Wake
+                && matches!(edge.edge_type.as_str(), "analogous_to" | "dream_residue")
+            {
+                evaluated_analogy.get_or_insert_with(|| (node, to.domain.clone()));
+            }
+            if phase == Phase::Wake
+                && bias == WalkerBias::Contrarian
+                && (edge.edge_type == "contradicts"
+                    || temporal_conflict(edge, from.as_ref(), &to)
+                    || refractory_nodes.contains(&node))
+            {
+                collective.vetoed_edges.insert(edge.id);
+                collective.vetoed_nodes.insert(node);
+            }
+            let model = &scout.model;
+            let mut score = if matches!(phase, Phase::Rem { .. }) {
+                let base_weight = if bias == WalkerBias::Random {
+                    1.0
+                } else {
+                    bias.score_edge_compliant(&edge.edge_type, edge.weight, edge.traversal_count)
+                };
+                base_weight * collective.multiplier(node, &to.domain)
+            } else if let Some(learned) = learned {
+                learned.score_edge(
+                    &edge.edge_type,
+                    edge.weight,
+                    edge.emotional_charge,
+                    edge.traversal_count,
+                    &emotion,
+                    Some(&collective),
+                    node,
+                    &to.domain,
+                    &scout.domain,
+                    model.active_goal_domain.as_deref(),
+                    model.active_goal_strength,
+                    Some(&model.audience_model),
+                    model.active_audience_id.as_deref(),
+                )
+            } else if bias == WalkerBias::Random {
+                scout.rng.random::<f32>() * collective.multiplier(node, &to.domain)
+            } else {
+                bias.score_edge_with_context(
+                    &edge.edge_type,
+                    edge.weight,
+                    edge.emotional_charge,
+                    edge.traversal_count,
+                    &emotion,
+                    Some(&collective),
+                    node,
+                    &to.domain,
+                    &model.beliefs,
+                    &model.wounds,
+                    &model.competencies,
+                    &approach_domains,
+                    model.active_goal_domain.as_deref(),
+                    model.active_goal_strength,
+                    Some(&model.audience_model),
+                    model.active_audience_id.as_deref(),
+                )
+            };
+            score *= collective.beacon_multiplier(node, scout.id);
+            if collective.vetoed_edges.contains(&edge.id)
+                && !collective.vetoed_nodes.contains(&node)
+            {
+                score *= 0.1;
+            }
+            if let Phase::Rem { noise } = phase {
+                score *= 1.0 + noise * (2.0 * scout.rng.random::<f32>() - 1.0);
+                if edge.weight < 0.30 {
+                    score *= 2.0;
+                }
+            }
+            scores.push((edge.edge_type.as_str(), score));
+        }
+        if plan.is_some() {
+            crate::walker::fan_divide(&mut scores);
+        }
+        let total: f32 = scores.iter().map(|(_, score)| score).sum();
+        let mut draw = scout.rng.random::<f32>() * total;
+        let Some(edge) = edges.iter().zip(scores).find_map(|(edge, (_, score))| {
+            draw -= score;
+            (score > 0.0 && draw <= 0.0).then_some(edge)
+        }) else {
+            scout.result.dead_ends += 1;
+            finished.insert(scout.id, scout.finish(&mut collective));
+            continue;
+        };
+        let node = destination(edge, current);
+        let to = cache
+            .node(node)
+            .expect("only visible nodes receive a score");
+        let cross_domain =
+            !scout.domain.is_empty() && !to.domain.is_empty() && scout.domain != to.domain;
+        let depth = scout
+            .result
+            .depths
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        scout.result.path.push(node);
+        scout.result.depths.push(depth);
+        scout.result.edges_traversed.push(edge.id);
+        scout.result.edge_types_used.push(edge.edge_type.clone());
+        scout.result.total_weight += edge.weight;
+        scout.result.surprises += usize::from(cross_domain);
+        if !to.domain.is_empty() && !scout.result.domains_visited.contains(&to.domain) {
+            scout.result.domains_visited.push(to.domain.clone());
+        }
+        scout.hops.push(Hop {
+            edge_id: edge.id,
+            from: current,
+            to: node,
+            domain: to.domain.clone(),
+            cross_domain,
+            grounded: to.grounded() || from.as_ref().is_some_and(|node| node.grounded()),
+            edge_type: edge.edge_type.clone(),
+            profile: scout.champion_profile,
+        });
+
+        if cross_domain || edge.edge_type == "contradicts" {
+            collective
+                .beacons
+                .entry(node)
+                .or_insert_with(|| BridgeBeacon {
+                    node_id: node,
+                    from_domain: scout.domain.clone(),
+                    to_domain: to.domain.clone(),
+                    edge_type: edge.edge_type.clone(),
+                    salience: edge.weight.max(edge.emotional_charge.abs()),
+                    claims: HashSet::new(),
+                    publisher: scout.id,
+                });
+        }
+        collective.transition(&scout.domain, &to.domain);
+        collective.arrive(node, scout.id);
+        scout.domain = to.domain.clone();
+        if phase == Phase::Wake && !scout.domain.is_empty() {
+            core::process(
+                Signal::new(
+                    if cross_domain {
+                        "surprise"
+                    } else {
+                        "walk_step"
+                    },
+                    &format!("{} → {} via {}", current, node, edge.edge_type),
+                )
+                .with_domain(&scout.domain)
+                .with_intensity(if cross_domain { 0.6 } else { 0.2 }),
+                &mut scout.model,
+            );
+        }
+
+        let spawn_at = match phase {
+            Phase::Wake
+                if matches!(bias, WalkerBias::Curiosity | WalkerBias::Experience)
+                    || scout.generation > 0 =>
+            {
+                if cross_domain && edge.weight >= 0.45 {
+                    Some((node, to.domain.clone()))
+                } else {
+                    evaluated_analogy
+                }
+            }
+            Phase::Rem { .. }
+                if to.access_count <= 2
+                    || to.age_days(now).is_some_and(|days| days > 30)
+                    || edge.emotional_charge.abs() >= 0.65 =>
+            {
+                Some((node, to.domain.clone()))
+            }
+            _ => None,
+        };
+        if let Some((child_node, domain)) = spawn_at
+            && scout.remaining > 0
+            && scout.generation < max_generation
+        {
+            let biases: &[_] = match phase {
+                Phase::Wake => &[WalkerBias::Analytical, WalkerBias::Contrarian],
+                Phase::Rem { .. } if child_seed(scout.seed, scout.step, 0).is_multiple_of(2) => {
+                    &[WalkerBias::Curiosity]
+                }
+                Phase::Rem { .. } => &[WalkerBias::Random],
+            };
+            let child_steps = scout.remaining.div_ceil(2);
+            let slots = if next_id + biases.len() <= max_walkers && budget >= biases.len() {
+                biases
+            } else {
+                &[]
+            };
+            for (slot, &bias) in slots.iter().enumerate() {
+                let mut child = Scout::new(
+                    next_id,
+                    (child_node, bias, None),
+                    child_seed(scout.seed, scout.step, slot),
+                    child_steps,
+                    domain.clone(),
+                    &scout.model,
+                );
+                child.generation = scout.generation + 1;
+                child.root_lineage_id = scout.root_lineage_id;
+                child.champion_profile = scout.champion_profile;
+                collective.transition("", &domain);
+                collective.arrive(child_node, next_id);
+                queue.push_back(child);
+                next_id += 1;
+            }
+        }
+        if scout.remaining == 0 {
+            finished.insert(scout.id, scout.finish(&mut collective));
+        } else {
+            queue.push_back(scout);
+        }
+    }
+    Ok(Session {
+        pool_generation: base.pool_generation,
+        trails: finished.into_values().collect(),
+        collective,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn children_share_their_roots_consensus_vote() {
+        let model = SelfModel::new();
+        let hop = Hop {
+            edge_id: 7,
+            from: 1,
+            to: 2,
+            domain: "example".into(),
+            cross_domain: true,
+            grounded: true,
+            edge_type: "related".into(),
+            profile: None,
+        };
+        let trail = |id, lineage| {
+            let mut scout = Scout::new(
+                id,
+                (1, WalkerBias::Curiosity, None),
+                0,
+                0,
+                String::new(),
+                &model,
+            );
+            scout.root_lineage_id = lineage;
+            scout.hops.push(hop.clone());
+            scout.finish(&mut WalkerCollective::new())
+        };
+        let mut session = Session {
+            pool_generation: 0,
+            collective: WalkerCollective::new(),
+            trails: vec![trail(0, 0), trail(2, 0)],
+        };
+        assert!(session.grounded_consensus_edges().is_empty());
+        session.trails.push(trail(1, 1));
+        assert_eq!(session.grounded_consensus_edges(), vec![7]);
+        session.collective.vetoed_nodes.insert(2);
+        assert!(session.grounded_consensus_edges().is_empty());
+    }
+}

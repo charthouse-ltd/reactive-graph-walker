@@ -12,6 +12,8 @@ mod core;
 mod embed;
 mod db;
 mod edge_cache;
+mod branching;
+mod consolidation;
 mod graph;
 mod walker;
 mod diverger;
@@ -123,8 +125,14 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Fail closed before starting writers if restoration is uncertain.
-    let self_model = db::restore_self_model(&pool).await?;
+    let persona = core::persona_id();
+    anyhow::ensure!(persona.chars().count() <= 80 && !persona.contains(':'),
+        "RGW_PERSONA_ID must be at most 80 characters and cannot contain a colon");
+    let mut self_model = db::restore_self_model(&pool).await?;
+    self_model.model.mistake_lessons = db::active_mistake_lessons(&pool).await?;
+
     tracing::info!(
+        persona = %persona,
         restore_status = self_model.status.as_str(),
         total_signals_processed = self_model.model.total_signals_processed,
         snapshot_updated_at = self_model.updated_at.as_deref(),

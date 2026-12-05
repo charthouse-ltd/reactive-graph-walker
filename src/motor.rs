@@ -215,6 +215,8 @@ pub struct MotorGate {
     origins: Mutex<VecDeque<(uuid::Uuid, MotorOrigin)>>,
     // Serialize callback read/update/learning, without holding a std mutex across I/O.
     outcome_writer: tokio::sync::Mutex<()>,
+    pub(crate) eligibility: Mutex<crate::consolidation::TraceRing>,
+    pub(crate) sleep_cycle: tokio::sync::Mutex<()>,
 }
 
 fn now_secs() -> u64 {
@@ -236,6 +238,8 @@ impl MotorGate {
             episodic: Mutex::new(crate::episodic::EpisodicMemory::new()),
             origins: Mutex::new(VecDeque::new()),
             outcome_writer: tokio::sync::Mutex::new(()),
+            eligibility: Mutex::default(),
+            sleep_cycle: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1115,6 +1119,32 @@ impl MotorGate {
                 "[motor] Recent outcomes unavailable; starting with in-memory inspection"
             ),
         }
+    }
+
+    pub(crate) async fn record_walk_outcome(
+        &self,
+        pool: &sqlx::PgPool,
+        model: &tokio::sync::Mutex<crate::core::SelfModel>,
+        callback: crate::consolidation::WalkCallback,
+    ) -> Result<bool, OutcomeError> {
+        let _writer = self.outcome_writer.lock().await;
+        let trace = self.eligibility.lock().unwrap_or_else(|e| e.into_inner()).get(callback.id);
+        let Some(trace) = trace else {
+            return crate::db::wake_feedback_exists(pool, callback.id).await
+                .map_err(|error| OutcomeError::Storage(error.into()));
+        };
+        let mut model = model.lock().await;
+        if !trace.eligible() || model.mode == crate::core::CognitiveMode::Compliant {
+            return Ok(true);
+        }
+        let now = crate::core::now();
+        let feedback = trace.feedback(callback.success, callback.outcome, callback.error_kind, &callback.offending, now);
+        let inserted = crate::db::persist_wake_feedback(pool, callback.id, &feedback).await
+            .map_err(|error| OutcomeError::Storage(error.into()))?;
+        if inserted {
+            trace.apply(feedback, &mut model, now);
+        }
+        Ok(true)
     }
 
     /// Acknowledge only matched, durably saved callbacks; failures change no learning state.

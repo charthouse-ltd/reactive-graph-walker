@@ -102,9 +102,31 @@ The latest 100 outcome rows are reloaded at startup into the bounded `/motor/pro
 
 Matched outcomes with explicit `success` feed the existing metacognitive `reflect` hook, including the action and domain. This requires **autonomous cognition and the existing critic-application gate**; compliant mode always records observations only. Missing success is unknown, never inferred from outcome text. Supplied lessons are retained in the outcome record, not installed as executable rules. Failed persistence prevents reflection; learning is deferred if a walk holds the self-model lock, but a busy self-model does not prevent storing the outcome. The first eligible callback records a learning receipt; retries and corrected callbacks update the episode without repeatedly training the self-model. Startup reload never replays learning.
 
-Database writes and startup reads have a 750 ms budget. Missing tables, database errors and timeouts are logged without connection details; failed or timed-out callback writes return 503 without retaining the new outcome in memory or reflecting it. There is no background writer or automatic retry: Julian must retry to recover an unpersisted callback. `schema_ready` (used by `/ready`) verifies `rgw_episodes.source_type`, `source_ref`, and a valid non-partial unique index on exactly `(source_type, source_ref)` that supports `ON CONFLICT`; a missing or incompatible schema causes 503.
+Database writes and startup reads have a 750 ms budget. Missing tables, database errors and timeouts are logged without connection details; failed or timed-out callback writes return 503 without retaining the new outcome in memory or reflecting it. There is no background writer or automatic retry: The caller can retry an unpersisted callback. `schema_ready` (used by `/ready`) verifies `rgw_episodes.source_type`, `source_ref`, and a valid non-partial unique index on exactly `(source_type, source_ref)` that supports `ON CONFLICT`; a missing or incompatible schema causes 503.
 
-The learning receipt is committed before reflection, while self-state retains its existing periodic/shutdown persistence. A crash between these operations can lose a learning update; durable outcomes remain available, but are not replayed automatically. This favors avoiding duplicate learning over exactly-once learning. Chris should confirm the new `motor_outcome` episode kind/source and permanent timeline retention with Julian before promotion.
+The learning receipt is committed before reflection, while self-state retains its existing periodic/shutdown persistence. A crash between these operations can lose a learning update; durable outcomes remain available, but are not replayed automatically. This favors avoiding duplicate learning over exactly-once learning.
+
+## Wake and sleep consolidation
+
+Autonomous `POST /walk` uses four root walkers by default. Exploratory walkers can launch Analytical and Contrarian children at a bridge or analogy. The session shares node pheromones, live domain occupancy, bridge beacons, and inhibitory vetoes. Wake caps at 12 walkers, 48 steps, two child generations, and 12 lazy neighborhood loads. Two independent root lineages can reinforce an existing grounded edge by 0.015 when no Contrarian veto applies.
+
+Each walk returns an `eligibility_trace_id`. Send an explicit verification result to `POST /outcomes` or `POST /diverger/outcome` within two hours. Both routes accept `trace_id` and `correlation_id`. Traces live in a bounded in-memory ring and expire on restart. Successful callbacks add 0.05 to traced edges and can establish a `verified_bridge` at 0.35. Failed callbacks with an `error_kind` apply targeted LTD of 0.06 with a 0.05 floor. An omitted `offending_node_ids` list targets the entire trace. The first accepted result is recorded once. Recent mistake lessons inhibit Contrarian traversal for 72 hours and stay out of recall.
+
+```json
+{"trace_id":"00000000-0000-0000-0000-000000000001","success":false,"error_kind":"temporal_place_bleed","offending_node_ids":[42]}
+```
+
+Other failure kinds are `wrong_eta`, `unsupported_claim`, `cliche_loop`, and `operator_reject`.
+
+Autonomous sleep runs via `POST /dream` or an enabled daily schedule at 03:30 in the server's local timezone.
+
+1. NREM downscales stale associative edges by 1.5%, prunes exhausted edges, protects chronological and verified edges, and settles arousal.
+2. REM explores read-only with 24 roots, up to 128 walkers, 600 steps, and 64 lazy loads. Seeded noise and a weak-edge boost encourage exploration. It ranks up to ten candidate bridges using distance, dormancy, tension, and node degree.
+3. Cortical verification checks local contradictions, grounded text, and stored embedding cosine. It can write four `analogous_to` edges at 0.22 and retain two thematic residues for 24 hours. Successful publication feedback using an outcome of the form `published:<id>` consumes the residues supplied with the walk.
+
+Walker context labels lived episodes, archival flashbacks, reading notes, and metaphors. Excluded sources and disallowed personas are filtered before graph traversal. Each `RGW_PERSONA_ID` stores its own self-model row and can bootstrap from the legacy unscoped row. Compliant walks use deterministic traversal with frozen consolidation, and Compliant sleep is disabled. A seed or `RGW_DETERMINISTIC=1` also disables automatic Wake reinforcement so repeated traversal can use the same graph snapshot.
+
+See [the legacy dream edge migration](docs/migrate-dream-insights.sql) for optional cleanup of existing installations.
 
 ## Configuration
 
@@ -116,7 +138,7 @@ The learning receipt is committed before reflection, while self-state retains it
 | `RGW_INGEST_KEY` | unset | Signal, event, audience and outcome writes |
 | `RGW_APPROVE_KEY` | unset | Motor approve/reject |
 | `RGW_COGNITIVE_MODE` | `compliant` | `compliant` or `autonomous`; invalid values stop startup |
-| `RGW_DREAM_ENABLED` | `false` | Start background dream loop; also requires autonomous mode to act |
+| `RGW_DREAM_ENABLED` | `false` | Schedule autonomous sleep at 03:30 local time |
 | `RGW_CRITIC_APPLY` | `false` | Allow critic mutations; autonomous selection-live/rule-trials-live stages also enable application |
 | `RGW_CRITIC_LLM_INTERVAL` | `50` | Periodic LLM critic calibration interval |
 | `RGW_MOTOR_MODE` | `shadow` | `off`, `shadow`, `propose`, `live` |
@@ -125,11 +147,12 @@ The learning receipt is committed before reflection, while self-state retains it
 | `RGW_JULIAN_BEARER` | unset | Outgoing Bearer credential, for both motor targets |
 | `RGW_JULIAN_KEY` | unset | Outgoing X-RGW-Key credential, for both motor targets |
 | `RGW_TENSION_MODE` | `observe` | `off`, `observe`, `brakes`, `live` |
-| `RGW_SEED_MODE` | `shadow` | `fixed`, `shadow`, `query` |
-| `RGW_ENABLE_AUTO_PRUNE` | off | Opt-in destructive node pruning in the dream loop |
+| `RGW_SEED_MODE` | `query` | `fixed`, `shadow`, `query` |
 | `RGW_EVAL` | off | `1` enables per-request evaluation arms |
 | `RGW_DETERMINISTIC` | off | `1` enables deterministic walker execution |
-| `RGW_NARRATIVE_EXCLUDE_SOURCE_TYPES` | built-in private-source exclusions | Comma-separated narrative source filters |
+| `RGW_NARRATIVE_EXCLUDE_SOURCE_TYPES` | built-in private-source exclusions | Comma-separated source types excluded from graph reads |
+| `RGW_ALLOWED_PERSONAS` | unset | Optional comma-separated allowlist of graph personas |
+| `RGW_PERSONA_ID` | `default` | Self-model persistence namespace |
 | `WALKER_HOST` / `WALKER_PORT` | `127.0.0.1` / `11435` | Bind address |
 | `WALKER_THREADS` | `0` | Auto-detect CPU threads |
 | `OLLAMA_URL` / `EXPRESSION_MODEL` | `http://localhost:11434` / `qwen3:14b` | Local expression fallback |

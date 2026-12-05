@@ -195,8 +195,44 @@ impl AgreementMetric {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DreamResidue {
+    #[serde(default)]
+    pub node_ids: Vec<i32>,
+    pub anchor_a: String,
+    pub anchor_b: String,
+    pub bridge_tension: f32,
+    pub wake_mood_shift: f32,
+    pub expires_at: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MistakeLesson {
+    pub node_ids: Vec<i32>,
+    pub domains: Vec<String>,
+    pub error_kind: String,
+    pub expires_at: f64,
+}
+
+pub(crate) fn persona_id() -> String {
+    std::env::var("RGW_PERSONA_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map_or_else(|| "default".into(), |value| value.trim().to_owned())
+}
+
+fn cognitive_domain(domain: &str) -> bool {
+    !domain.trim().is_empty() && !matches!(domain.trim(),
+        "edge_event" | "external" | "walk_start" | "walk_end" | "dead_end" |
+        "dream_start" | "dream_end")
+}
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct SelfModel {
+    #[serde(default)]
+    pub dream_residues: Vec<DreamResidue>,
+    #[serde(default)]
+    pub mistake_lessons: Vec<MistakeLesson>,
     // ── How I operate ──
     /// Cognitive mode: Autonomous (full emotional agency) or Compliant (deterministic)
     pub mode: CognitiveMode,
@@ -517,6 +553,10 @@ const PREDICTION_MAX_AGE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
 impl SelfModel {
     pub(crate) fn prepare_for_restart(&mut self, now: f64) {
+        self.prune_consolidation_memory(now);
+        self.attention_patterns.retain(|domain, _| cognitive_domain(domain));
+        self.beliefs.retain(|belief| cognitive_domain(&belief.domain));
+        self.emergent_patterns.retain(|pattern| cognitive_domain(&pattern.domain));
         self.started_at = now;
         self.uptime = 0.0;
         self.predictions
@@ -545,6 +585,8 @@ impl SelfModel {
             mind_centroid: None,
             latest_insight: None,
             beliefs: Vec::new(),
+            dream_residues: Vec::new(),
+            mistake_lessons: Vec::new(),
             recent_interactions: Vec::new(),
             open_questions: Vec::new(),
             active_goal_domain: None,
@@ -594,6 +636,11 @@ impl SelfModel {
     /// Make a prediction about what will happen next in a domain.
     /// When the next signal in this domain arrives, it will be compared
     /// to this prediction. Mismatch = prediction error = learning signal.
+    pub(crate) fn prune_consolidation_memory(&mut self, now: f64) {
+        self.dream_residues.retain(|residue| residue.expires_at > now);
+        self.mistake_lessons.retain(|lesson| lesson.expires_at > now);
+    }
+
     pub fn predict(&mut self, domain: &str, predicted: &str, confidence: f32) {
         self.predictions_made_total += 1;
         self.predictions.insert(domain.to_string(), ExpectedOutcome {
@@ -655,6 +702,7 @@ impl SelfModel {
 /// This function IS cognition. Not a step in cognition. The whole thing.
 pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<Noticing>) {
     let before = snapshot(self_model);
+    let belief_evidence = cognitive_domain(&signal.kind) && cognitive_domain(&signal.domain);
 
     // ── 1. The self-model OBSERVES the incoming signal ──
     self_model.total_signals_processed += 1;
@@ -662,9 +710,9 @@ pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<No
     self_model.uptime = now() - self_model.started_at;
 
     // Track attention patterns (what do I keep thinking about?)
-    if !signal.domain.is_empty() {
+    if belief_evidence {
         let count = self_model.attention_patterns
-            .entry(signal.domain.clone())
+            .entry(signal.domain.trim().to_owned())
             .or_insert(0.0);
         *count += signal.intensity;
     }
@@ -923,7 +971,9 @@ pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<No
 
         if self_model.mode == CognitiveMode::Autonomous {
             // Autonomous: noticings accumulate → patterns → beliefs
-            self_model.noticings.push(n.clone());
+            let mut evidence = n.clone();
+            evidence.domain = if belief_evidence { signal.domain.trim().to_owned() } else { String::new() };
+            self_model.noticings.push(evidence);
 
             // Cap noticings (keep recent + significant)
             if self_model.noticings.len() > 100 {
@@ -934,7 +984,7 @@ pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<No
             }
 
             // Check for emergent patterns
-            detect_patterns(self_model);
+            if belief_evidence { detect_patterns(self_model); }
         }
         // Compliant: I notice, but noticings don't accumulate into
         // patterns or beliefs. No opinion formation. No drift.
@@ -1171,7 +1221,7 @@ fn detect_patterns(sm: &mut SelfModel) {
     let recent_cutoff = now - 3600.0; // Last hour
 
     for n in &sm.noticings {
-        if n.timestamp > recent_cutoff && !n.domain.is_empty() {
+        if n.timestamp > recent_cutoff && cognitive_domain(&n.domain) {
             domain_noticings
                 .entry(n.domain.clone())
                 .or_default()
@@ -1263,7 +1313,7 @@ fn form_beliefs(sm: &mut SelfModel) {
     let now = now();
 
     for pattern in &sm.emergent_patterns {
-        if pattern.strength < 0.5 || pattern.evidence_count < 5 {
+        if !cognitive_domain(&pattern.domain) || pattern.strength < 0.5 || pattern.evidence_count < 5 {
             continue;
         }
 
@@ -1369,6 +1419,24 @@ pub fn safe_truncate(s: &str, max_chars: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn plumbing_and_blank_domains_do_not_supply_belief_evidence() {
+        let mut model = SelfModel::new();
+        for kind in ["edge_event", "external", "walk_start", "walk_end", "dead_end",
+                     "dream_start", "dream_end"] {
+            for _ in 0..6 {
+                process(Signal::new(kind, "test").with_domain("example"), &mut model);
+            }
+        }
+        for domain in ["", "  ", "\t"] {
+            process(Signal::new("observation", "test").with_domain(domain), &mut model);
+        }
+        assert!(model.beliefs.is_empty());
+        assert!(model.attention_patterns.is_empty());
+        process(Signal::new("observation", "test").with_domain(" example "), &mut model);
+        assert!(model.attention_patterns["example"] > 0.0);
+    }
     use super::*;
 
     #[test]
