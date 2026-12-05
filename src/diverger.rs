@@ -132,11 +132,12 @@ pub struct Diverger {
     cascades_total: Arc<AtomicU64>,
     edges_changed: Arc<AtomicU64>,
 
-    /// Host backend URL (for motor commands)
-    julian_url: String,
+    /// Execution backend URL (for motor commands)
+    motor_url: String,
 
     /// Threshold/decay the reactor runs with, for `energy_view()`.
     config: DivergerConfig,
+    vetoed_seeds: Arc<std::sync::Mutex<HashMap<i32, std::time::Instant>>>,
 }
 
 /// Notification that an edge was modified
@@ -290,12 +291,12 @@ pub struct DivergerStats {
 
 impl Diverger {
     /// Create a new Diverger engine with shared self-model.
-    pub fn new(pool: PgPool, self_model: std::sync::Arc<tokio::sync::Mutex<crate::core::SelfModel>>, julian_url: &str) -> Self {
-        Self::with_energy_limit(pool, self_model, julian_url, crate::admission::Limits::default().energy_nodes)
+    pub fn new(pool: PgPool, self_model: std::sync::Arc<tokio::sync::Mutex<crate::core::SelfModel>>, motor_url: &str) -> Self {
+        Self::with_energy_limit(pool, self_model, motor_url, crate::admission::Limits::default().energy_nodes)
     }
 
     pub fn with_energy_limit(pool: PgPool, self_model: std::sync::Arc<tokio::sync::Mutex<crate::core::SelfModel>>,
-        julian_url: &str, max_energy_nodes: usize) -> Self {
+        motor_url: &str, max_energy_nodes: usize) -> Self {
         // Bounded: a burst of edge changes must apply backpressure (drop + count),
         // not grow the heap without limit while the reactor awaits the DB.
         let (edge_tx, edge_rx) = mpsc::channel(EDGE_QUEUE_CAPACITY);
@@ -312,14 +313,27 @@ impl Diverger {
             walks_fired: Arc::new(AtomicU64::new(0)),
             cascades_total: Arc::new(AtomicU64::new(0)),
             edges_changed: Arc::new(AtomicU64::new(0)),
-            julian_url: julian_url.to_string(),
+            motor_url: motor_url.to_string(),
             config: config.clone(),
+            vetoed_seeds: Arc::default(),
         };
 
         // Start the reactor (consumes edge_rx) with shared self-model
         diverger.start_reactor(edge_rx, config, sm);
 
         diverger
+    }
+
+    pub(crate) fn suppress_walk_seeds(&self, session: &crate::branching::Session) {
+        let now = std::time::Instant::now();
+        let mut seeds = self.vetoed_seeds.lock().unwrap_or_else(|error| error.into_inner());
+        seeds.retain(|_, expiry| *expiry > now);
+        for &node in &session.collective.vetoed_nodes {
+            if seeds.len() == EDGE_QUEUE_CAPACITY {
+                break;
+            }
+            seeds.insert(node, now + std::time::Duration::from_secs(60));
+        }
     }
 
     /// Start the reactive core. This is the ONLY "loop" — and it's an
@@ -337,7 +351,8 @@ impl Diverger {
         let walks_fired = self.walks_fired.clone();
         let cascades_total = self.cascades_total.clone();
         let edges_changed = self.edges_changed.clone();
-        let julian_url_outer = self.julian_url.clone();
+        let motor_url_outer = self.motor_url.clone();
+        let vetoed_seeds = self.vetoed_seeds.clone();
         let feedback_tx_outer = self.edge_tx.clone();
         let max_cascade_depth = config.max_cascade_depth;
 
@@ -389,7 +404,7 @@ impl Diverger {
                 // ran on constant defaults forever (audit A2). Now it tracks the
                 // real mood. Energy is still propagated in Compliant mode (below);
                 // only spontaneous firing is suppressed.
-                let (is_autonomous, emo, goal_domain, goal_strength, active_audience_id, consecutive_repetitions) = {
+                let (is_autonomous, emo, goal_domain, goal_strength, active_audience_id, consecutive_repetitions, refractory) = {
                     let sm = self_model.lock().await;
                     (
                         sm.mode == crate::core::CognitiveMode::Autonomous,
@@ -402,6 +417,7 @@ impl Diverger {
                         sm.active_goal_strength,
                         sm.active_audience_id.clone(),
                         sm.consecutive_repetitions,
+                        sm.refractory_nodes(crate::core::now()),
                     )
                 };
                 // Keep the stats cache live so GET /diverger reflects real mood.
@@ -428,6 +444,11 @@ impl Diverger {
                 let enforce_brakes = crate::tension::mode().enforces_brakes();
 
                 let mut nodes_to_fire: Vec<i32> = Vec::new();
+                let seed_suppressed = |id| {
+                    refractory.contains(&id) || vetoed_seeds.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .get(&id).is_some_and(|expiry| *expiry > now_instant)
+                };
 
                 {
                     let mut nodes_lock = nodes.write().await;
@@ -464,7 +485,7 @@ impl Diverger {
                         }
                         if crosses {
                             // Refractory period check
-                            if now - node.last_fired >= config.refractory_period {
+                            if now - node.last_fired >= config.refractory_period && !seed_suppressed(nid) {
                                 nodes_to_fire.push(nid);
                                 node.energy = 0.0;  // Reset after firing
                                 node.last_fired = now;
@@ -527,6 +548,9 @@ impl Diverger {
 
                 // Fire spontaneous walks from nodes that crossed threshold
                 for node_id in nodes_to_fire {
+                    if seed_suppressed(node_id) {
+                        continue;
+                    }
                     // Walk budget check (circuit breaker)
                     if walks_this_minute >= config.max_walks_per_minute {
                         tracing::debug!("[diverger] Walk budget exhausted ({}/min) — throttling", config.max_walks_per_minute);
@@ -549,11 +573,12 @@ impl Diverger {
                     walks_this_minute += 1;
 
                     let sm_walk = self_model.clone();
-                    let julian_url = julian_url_outer.clone();
+                    let motor_url = motor_url_outer.clone();
                     let audience_id_for_walk = active_audience_id.clone();
                         let kd = knowledge_domains.clone();
                         let stim_meta = stim.clone();
                         let feedback_tx = feedback_tx_outer.clone();
+                        let vetoed = vetoed_seeds.clone();
                         tokio::spawn(async move {
                         // Preload the seed's neighborhood (radius 1) before walking:
                         // walk_single is cache-only with NO DB fallback, so without a
@@ -573,6 +598,13 @@ impl Diverger {
                         let sm_blocking = sm_walk.clone();
                         let walk_out = tokio::task::spawn_blocking(move || {
                             let base = sm_blocking.blocking_lock().clone();
+                            if base.mode != crate::core::CognitiveMode::Autonomous
+                                || base.refractory_nodes(crate::core::now()).contains(&node_id)
+                                || vetoed.lock().unwrap_or_else(|error| error.into_inner())
+                                    .get(&node_id).is_some_and(|expiry| *expiry > std::time::Instant::now())
+                            {
+                                return None;
+                            }
                             let mut walked = base.clone();
                             let collective = std::sync::Arc::new(std::sync::Mutex::new(
                                 crate::graph::WalkerCollective::new()
@@ -583,21 +615,16 @@ impl Diverger {
                                 &emo, steps, &mut walked, &collective, None, &kd,
                                 None, None,
                             );
-                            (result, base, walked)
+                            Some((result, base, walked))
                         })
                         .await;
 
-                        if let Ok((result, base, walked)) = walk_out {
+                        if let Ok(Some((result, base, walked))) = walk_out {
                             // Fold the spontaneous walk's deltas into the shared
                             // self-model (mood, noticings, attention, counters).
                             {
                                 let mut shared = sm_walk.lock().await;
                                 crate::walker::integrate_background_walk(&mut shared, &base, &walked);
-                            }
-
-                            // Hebbian: reinforce the edges this walk traversed.
-                            if !result.edges_traversed.is_empty() {
-                                cache.strengthen_edges(&result.edges_traversed, 0.02);
                             }
 
                             // Tension release after this spontaneous walk (spec §5.1):
@@ -693,7 +720,7 @@ impl Diverger {
                                 node_id, hops, surprises, domains,
                             );
 
-                            // ── MOTOR CORTEX: if walk produced actionable result, dispatch motor command ──
+                            // ── MOTOR CORTEX: if walk produced actionable result, send a command ──
                             // Only act on walks with enough substance (3+ hops, has domains)
                             if hops >= 3 && !domains.is_empty() {
                                 let dead_ends = result.dead_ends;
@@ -713,7 +740,7 @@ impl Diverger {
                                     None
                                 };
 
-                                if action != "nothing" && !julian_url.is_empty() {
+                                if action != "nothing" && !motor_url.is_empty() {
                                     let cmd = crate::motor::MotorCommand {
         correlation_id: uuid::Uuid::new_v4(),
                                         action: action.to_string(),
@@ -729,7 +756,7 @@ impl Diverger {
                                         params: None,
                                         audience_id: audience_id_for_walk.clone(),
                                     };
-                                    crate::motor::gate().dispatch("diverger", &julian_url, cmd).await;
+                                    crate::motor::gate().dispatch("diverger", &motor_url, cmd).await;
                                 }
                             }
                         }

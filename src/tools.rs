@@ -3,7 +3,7 @@
 //! Tools:
 //!   - web_search: search the internet, results become graph nodes
 //!   - web_fetch: scrape a URL, content becomes a graph node
-//!   - memory_store: disabled (host application owns node content)
+//!   - memory_store: disabled (node content is managed by the ingestion backend)
 //!   - edge_create: connect two nodes
 //!   - code_exec: REMOVED — was an unauthenticated RCE (python3 -c). Needs a real sandbox before it can return.
 //!   - speech_say: speak text via TTS (future)
@@ -123,7 +123,7 @@ pub fn available_tools() -> Vec<Tool> {
         },
         Tool {
             name: "memory_store".into(),
-            description: "Disabled: host application owns memory node content and embeddings.".into(),
+            description: "Memory content and embeddings are managed by the ingestion backend.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -143,7 +143,8 @@ pub fn available_tools() -> Vec<Tool> {
                     "source_id": {"type": "integer"},
                     "target_id": {"type": "integer"},
                     "edge_type": {"type": "string"},
-                    "weight": {"type": "number"}
+                    "weight": {"type": "number"},
+                    "emotional_charge": {"type": "number"}
                 },
                 "required": ["source_id", "target_id", "edge_type"]
             }),
@@ -232,7 +233,7 @@ pub async fn execute_tool(
 /// forwarding) — trusting it would let LLM/tool input point our outbound POST
 /// at arbitrary internal services (SSRF). See the security audit (C2).
 async fn motor_tool(action: &str, params: serde_json::Value) -> ToolResult {
-    let motor_url = std::env::var("RGW_MOTOR_URL").unwrap_or_default();
+    let motor_url = crate::motor::motor_url();
     motor_tool_via(crate::motor::gate(), &motor_url, action, params).await
 }
 
@@ -341,7 +342,9 @@ async fn web_search(params: serde_json::Value) -> ToolResult {
         .await
     {
         Ok(resp) => {
-            if let Ok(data) = resp.json::<serde_json::Value>().await {
+            if let Ok(body) = read_response_body(resp).await
+                && let Ok(data) = serde_json::from_slice::<serde_json::Value>(&body)
+            {
                 let abstract_text = data["AbstractText"].as_str().unwrap_or("");
                 let heading = data["Heading"].as_str().unwrap_or("");
                 let source = data["AbstractSource"].as_str().unwrap_or("");
@@ -426,10 +429,10 @@ async fn web_fetch(params: serde_json::Value) -> ToolResult {
     };
 
     let status = resp.status().as_u16();
-    match resp.text().await {
+    match read_response_body(resp).await {
         Ok(body) => {
             // Extract readable text from HTML
-            let content = extract_readable_text(&body);
+            let content = extract_readable_text(&String::from_utf8_lossy(&body));
             let content = if content.chars().count() > 3000 {
                 format!("{}...", crate::core::safe_truncate(&content, 3000))
             } else {
@@ -618,69 +621,101 @@ fn ip_is_internal(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Simple HTML → readable text extraction.
-/// Strips tags, scripts, styles, and collapses whitespace.
+const HTTP_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+pub(crate) async fn read_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    let too_large = || "response body exceeds 2 MiB".to_owned();
+    if response.content_length().is_some_and(|len| len > HTTP_BODY_LIMIT as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
+        if chunk.len() > HTTP_BODY_LIMIT - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Strip markup and raw script/style blocks in one scan.
 fn extract_readable_text(html: &str) -> String {
-    let mut text = html.to_string();
-
-    // Remove script and style blocks entirely
-    while let Some(start) = text.find("<script") {
-        if let Some(end) = text[start..].find("</script>") {
-            text = format!("{}{}", &text[..start], &text[start + end + 9..]);
-        } else {
+    let mut result = String::new();
+    let mut rest = html;
+    let mut raw = None::<&str>;
+    while let Some((text, tag)) = rest.split_once('<') {
+        if raw.is_none() {
+            result.push_str(text);
+            if let Some(comment) = tag.strip_prefix("!--") {
+                rest = comment.split_once("-->").map_or("", |(_, after)| after);
+                continue;
+            }
+        }
+        let closing = tag.starts_with('/');
+        let name = tag.strip_prefix('/').unwrap_or(tag);
+        if let Some(expected) = raw {
+            let at_close = closing
+                && name.get(..expected.len()).is_some_and(|start| start.eq_ignore_ascii_case(expected))
+                && name.as_bytes().get(expected.len()).is_some_and(|c| c.is_ascii_whitespace() || *c == b'>');
+            if !at_close {
+                rest = tag;
+                continue;
+            }
+        }
+        if !matches!(name.as_bytes().first(), Some(c) if c.is_ascii_alphabetic() || *c == b'!') {
+            if raw.is_none() {
+                result.push('<');
+            }
+            rest = tag;
+            continue;
+        }
+        let mut quote = None;
+        let end = tag.bytes().position(|byte| match (quote, byte) {
+            (Some(open), close) if open == close => { quote = None; false }
+            (None, b'\'' | b'"') => { quote = Some(byte); false }
+            (None, b'>') => true,
+            _ => false,
+        });
+        let Some(end) = end else {
+            rest = "";
             break;
-        }
-    }
-    while let Some(start) = text.find("<style") {
-        if let Some(end) = text[start..].find("</style>") {
-            text = format!("{}{}", &text[..start], &text[start + end + 8..]);
+        };
+        let name = name.split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>')).next().unwrap_or("");
+        if closing {
+            raw = None;
         } else {
-            break;
+            raw = ["script", "style"].into_iter().find(|raw| name.eq_ignore_ascii_case(raw));
         }
-    }
-
-    // Replace block elements with newlines
-    for tag in &["</p>", "</div>", "</h1>", "</h2>", "</h3>", "</h4>", "</li>", "<br", "</tr>"] {
-        text = text.replace(tag, &format!("\n{}", tag));
-    }
-
-    // Strip all remaining HTML tags
-    let mut result = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for ch in text.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => result.push(ch),
-            _ => {}
+        if name.eq_ignore_ascii_case("br")
+            || (closing && ["p", "div", "h1", "h2", "h3", "h4", "li", "tr"]
+                .iter().any(|block| name.eq_ignore_ascii_case(block)))
+        {
+            result.push('\n');
         }
+        rest = &tag[end + 1..];
     }
-
-    // Decode common HTML entities
-    let result = result
-        .replace("&amp;", "&")
+    if raw.is_none() {
+        result.push_str(rest);
+    }
+    result.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
-
-    // Collapse whitespace
-    let lines: Vec<String> = result
+        .replace("&nbsp;", " ")
         .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    lines.join("\n")
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-/// Node content is owned by the host application and must go through its ingestion pipeline.
+/// The ingestion pipeline manages node content.
 async fn memory_store(_params: serde_json::Value, _pool: &sqlx::PgPool) -> ToolResult {
     ToolResult {
         tool: "memory_store".into(),
         success: false,
-        content: "memory_store is disabled; host application owns memory node content and embeddings".into(),
+        content: "Send memory content and embeddings through the ingestion backend".into(),
         metadata: serde_json::json!({"disabled": true}),
     }
 }
@@ -690,9 +725,12 @@ async fn edge_create(params: serde_json::Value, pool: &sqlx::PgPool) -> ToolResu
     let source = params["source_id"].as_i64().unwrap_or(0) as i32;
     let target = params["target_id"].as_i64().unwrap_or(0) as i32;
     let edge_type = params["edge_type"].as_str().unwrap_or("related");
-    let weight = params["weight"].as_f64().unwrap_or(0.5) as f32;
+    let weight = params["weight"].as_f64().filter(|n| n.is_finite())
+        .map_or(0.5, |n| n.clamp(0.01, 1.0) as f32);
+    let emotional_charge = params["emotional_charge"].as_f64().filter(|n| n.is_finite())
+        .map_or(0.0, |n| n.clamp(-1.0, 1.0) as f32);
 
-    match crate::db::create_edge(pool, source, target, edge_type, weight, 0.0).await {
+    match crate::db::create_edge(pool, source, target, edge_type, weight, emotional_charge).await {
         Ok(edge_id) => ToolResult {
             tool: "edge_create".into(),
             success: true,
@@ -711,11 +749,11 @@ async fn edge_create(params: serde_json::Value, pool: &sqlx::PgPool) -> ToolResu
 // Need urlencoding for search queries
 mod urlencoding {
     pub fn encode(s: &str) -> String {
-        s.chars()
-            .map(|c| match c {
-                'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
-                ' ' => "+".to_string(),
-                _ => format!("%{:02X}", c as u8),
+        s.bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(byte).to_string(),
+                b' ' => "+".to_string(),
+                _ => format!("%{byte:02X}"),
             })
             .collect()
     }
@@ -884,5 +922,32 @@ mod tests {
             let result = guarded_get(&format!("http://hop.test:{port}/start"), resolve, |addr| ip_is_internal(addr.ip()) && addr.port() != port).await;
             assert!(matches!(result, Err(FetchError::Blocked(_))), "{target}");
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_http_tests {
+    use super::*;
+    use axum::http::Response;
+
+    #[tokio::test]
+    async fn response_reader_accepts_bounded_bodies_and_stops_at_the_stream_limit() {
+        let small = Response::new("ok");
+        assert_eq!(read_response_body(small.into()).await.unwrap(), b"ok");
+        let chunks = tokio_stream::iter([
+            Ok::<_, std::io::Error>(vec![b'a'; HTTP_BODY_LIMIT]),
+            Ok(vec![b'b']),
+        ]);
+        let large = Response::new(reqwest::Body::wrap_stream(chunks));
+        assert_eq!(read_response_body(large.into()).await.unwrap_err(), "response body exceeds 2 MiB");
+    }
+
+    #[test]
+    fn page_scanner_handles_case_quotes_and_raw_text() {
+        let html = "<DIV data-label='a>b'>Café &amp; tea<BR>Next</dIv>\
+                    <!-- hidden --> <ScRiPt>if (a < 2) { alert('skip') }</sCrIpT>\
+                    <STYLE>p{color:#abc}</style><P>Last</P>";
+        assert_eq!(extract_readable_text(html), "Café & tea\nNext\nLast");
+        assert_eq!(urlencoding::encode("Café & tea"), "Caf%C3%A9+%26+tea");
     }
 }

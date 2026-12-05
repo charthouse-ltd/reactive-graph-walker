@@ -31,7 +31,7 @@ use std::time::Duration;
 ///   - tweet:          {"text": "...", "reply_to": "...", "media_ids": [...]}
 ///   - email:          {"to": "...", "subject": "...", "body": "..."}
 ///
-/// The `audience_id` field enables theory of mind: the agent records
+/// The `audience_id` field enables theory of mind: the cognitive engine records
 /// what was said and to whom, building an audience model over time.
 #[derive(Debug, Clone, Serialize)]
 pub struct MotorCommand {
@@ -135,7 +135,7 @@ pub struct Proposal {
     pub created_at: u64,
     /// "diverger" | "tool:<name>"
     pub source: String,
-    /// Server-side target base URL (JULIAN_URL / RGW_MOTOR_URL), never request input.
+    /// Server-side target base URL (RGW_MOTOR_URL), never request input.
     pub target: String,
     pub command: MotorCommand,
     pub status: ProposalStatus,
@@ -215,6 +215,8 @@ pub struct MotorGate {
     origins: Mutex<VecDeque<(uuid::Uuid, MotorOrigin)>>,
     // Serialize callback read/update/learning, without holding a std mutex across I/O.
     outcome_writer: tokio::sync::Mutex<()>,
+    pub(crate) eligibility: Mutex<crate::consolidation::TraceRing>,
+    pub(crate) sleep_cycle: tokio::sync::Mutex<()>,
 }
 
 fn now_secs() -> u64 {
@@ -236,6 +238,8 @@ impl MotorGate {
             episodic: Mutex::new(crate::episodic::EpisodicMemory::new()),
             origins: Mutex::new(VecDeque::new()),
             outcome_writer: tokio::sync::Mutex::new(()),
+            eligibility: Mutex::default(),
+            sleep_cycle: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -516,7 +520,7 @@ pub fn gate() -> &'static MotorGate {
 /// Whether a backend response means the action was taken on.
 ///
 /// A non-2xx is a failure. A 2xx is a failure only when its JSON body carries an
-/// explicit `"status"` of `"error"` or `"unknown"`: the host router answers
+/// explicit `"status"` of `"error"` or `"unknown"`: the backend answers
 /// HTTP 200 with `"unknown"` for an action it has no handler for and `"error"`
 /// when the handler raised. Every other body (no JSON, no `status`, or any
 /// other value such as `"ok"` or `"skipped"`) keeps the plain 2xx meaning.
@@ -539,6 +543,18 @@ fn delivery(status: u16, body: &str) -> Result<(), String> {
     ))
 }
 
+pub(crate) fn motor_url() -> String {
+    std::env::var("RGW_MOTOR_URL").or_else(|_| std::env::var("JULIAN_URL")).unwrap_or_default()
+}
+
+pub(crate) fn motor_bearer() -> Option<String> {
+    std::env::var("RGW_MOTOR_BEARER").or_else(|_| std::env::var("RGW_JULIAN_BEARER")).ok()
+}
+
+pub(crate) fn motor_key() -> Option<String> {
+    std::env::var("RGW_MOTOR_KEY").or_else(|_| std::env::var("RGW_JULIAN_KEY")).ok()
+}
+
 /// POST a motor command. Crate-private: only MotorGate calls this.
 /// Returns the HTTP status and body for any HTTP response, or an error string.
 pub(crate) async fn send(
@@ -549,14 +565,14 @@ pub(crate) async fn send(
     if base_url.is_empty() {
         return Err("no motor backend URL configured".into());
     }
-    let bearer = std::env::var("RGW_JULIAN_BEARER").ok();
-    let key = std::env::var("RGW_JULIAN_KEY").ok();
+    let bearer = motor_bearer();
+    let key = motor_key();
     let resp = motor_request(base_url, cmd, timeout, bearer.as_deref(), key.as_deref())
         .send()
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
+    let body = String::from_utf8_lossy(&crate::tools::read_response_body(resp).await?).into_owned();
     Ok((status, body))
 }
 
@@ -938,9 +954,9 @@ mod correlation_tests {
         assert_eq!(gate.snapshot()["pending"][0]["command"]["correlation_id"], correlation.to_string());
         assert_eq!(gate.snapshot()["pending"][0]["correlation_id"], correlation.to_string());
         let request = motor_request("http://127.0.0.1:9", &command, Duration::from_secs(1),
-            Some("test-bearer"), Some("test-julian-key")).build().unwrap();
+            Some("test-bearer"), Some("test-backend-key")).build().unwrap();
         assert_eq!(request.headers()["Authorization"], "Bearer test-bearer");
-        assert_eq!(request.headers()["X-RGW-Key"], "test-julian-key");
+        assert_eq!(request.headers()["X-RGW-Key"], "test-backend-key");
         let body: serde_json::Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
         assert_eq!(body["correlation_id"], correlation.to_string());
     }
@@ -1115,6 +1131,32 @@ impl MotorGate {
                 "[motor] Recent outcomes unavailable; starting with in-memory inspection"
             ),
         }
+    }
+
+    pub(crate) async fn record_walk_outcome(
+        &self,
+        pool: &sqlx::PgPool,
+        model: &tokio::sync::Mutex<crate::core::SelfModel>,
+        callback: crate::consolidation::WalkCallback,
+    ) -> Result<bool, OutcomeError> {
+        let _writer = self.outcome_writer.lock().await;
+        let trace = self.eligibility.lock().unwrap_or_else(|e| e.into_inner()).get(callback.id);
+        let Some(trace) = trace else {
+            return crate::db::wake_feedback_exists(pool, callback.id).await
+                .map_err(|error| OutcomeError::Storage(error.into()));
+        };
+        let mut model = model.lock().await;
+        if !trace.eligible() || model.mode == crate::core::CognitiveMode::Compliant {
+            return Ok(true);
+        }
+        let now = crate::core::now();
+        let feedback = trace.feedback(callback.success, callback.outcome, callback.error_kind, &callback.offending, now);
+        let inserted = crate::db::persist_wake_feedback(pool, callback.id, &feedback).await
+            .map_err(|error| OutcomeError::Storage(error.into()))?;
+        if inserted {
+            trace.apply(feedback, &mut model, now);
+        }
+        Ok(true)
     }
 
     /// Acknowledge only matched, durably saved callbacks; failures change no learning state.

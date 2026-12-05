@@ -54,7 +54,7 @@ impl SeedMode {
 pub fn seed_mode() -> SeedMode {
     static MODE: OnceLock<SeedMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let raw = std::env::var("RGW_SEED_MODE").unwrap_or_default();
+        let raw = std::env::var("RGW_SEED_MODE").unwrap_or_else(|_| "query".into());
         let (mode, recognised) = SeedMode::parse(&raw);
         if !recognised && !raw.trim().is_empty() {
             tracing::warn!("[seeding] RGW_SEED_MODE is not one of fixed|shadow|query; using shadow");

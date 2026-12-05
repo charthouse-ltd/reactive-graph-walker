@@ -340,10 +340,10 @@ async fn run_cascade(pool: &PgPool, node_ids: &[i32]) -> anyhow::Result<()> {
     use rgw::diverger::{Diverger, EdgeChange};
 
     let self_model = Arc::new(Mutex::new(SelfModel::new()));
-    let julian_url = "";
+    let motor_url = "";
 
     // Initialize Diverger
-    let diverger = Diverger::new(pool.clone(), self_model.clone(), julian_url);
+    let diverger = Diverger::new(pool.clone(), self_model.clone(), motor_url);
 
     // Seed initial energy into the graph to kickstart cascades
     let seed_nodes: Vec<i32> = node_ids.iter().take(20).copied().collect();

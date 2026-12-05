@@ -1,6 +1,6 @@
 //! OpenAI-compatible API layer.
 //!
-//! Makes RGW a drop-in replacement for Ollama/OpenAI. Host application code
+//! Makes RGW a drop-in replacement for Ollama/OpenAI. Host clients
 //! calls POST /v1/chat/completions and gets a response. Internally:
 //! 1. Parse the prompt → extract stimulus
 //! 2. Graph walk (parallel, emotionally biased)
@@ -45,7 +45,7 @@ pub struct ChatRequest {
     #[serde(default)]
     pub rgw_mode: Option<String>,
     /// Audience identifier for Theory of Mind (e.g. "user:alice", "twitter:bob").
-    /// When set, the agent conditions its expression on its model of this audience
+    /// When set, RGW conditions expression on its model of this audience
     /// and updates that model from the exchange.
     #[serde(default)]
     pub rgw_audience: Option<String>,
@@ -143,7 +143,7 @@ pub async fn chat_completions(
 ) -> Result<Json<ChatResponse>, ModeError> {
     (req.rgw_walkers, req.rgw_steps) = state.admission.limits.walk(req.rgw_walkers, req.rgw_steps);
     req.max_tokens = Some(req.max_tokens.unwrap_or(1024).clamp(1, state.admission.limits.completion_tokens as u32));
-    let self_model = request_self_model(&state.self_model, req.rgw_mode.as_deref()).await?;
+    let (self_model, autonomous) = chat_self_model(&state.self_model, req.rgw_mode.as_deref()).await?;
     let start = Instant::now();
 
     // 1. Extract stimulus from the last user message
@@ -173,13 +173,12 @@ pub async fn chat_completions(
     }
 
     // 2. Graph walk — RGW thinks
-    let emotion = req.rgw_emotion.take().unwrap_or_default();
     let walk_start = Instant::now();
 
-    if let Some(ref aid) = req.rgw_audience {
-        // The shared model keeps the foregrounded audience for the diverger.
-        for sm in [&state.self_model, &self_model] {
-            sm.lock().await.active_audience_id = Some(aid.clone());
+    if autonomous && let Some(ref aid) = req.rgw_audience {
+        let mut sm = state.self_model.lock().await;
+        if sm.mode == crate::core::CognitiveMode::Autonomous {
+            sm.active_audience_id = Some(aid.clone());
         }
     }
 
@@ -191,15 +190,18 @@ pub async fn chat_completions(
         None
     };
     let walk_opts = walker::WalkOptions { cue_embedding, ..Default::default() };
-    let (walk_output, _walker_results) = walker::try_walk_parallel_with(
+    let (walk_output, _, session) = walker::try_walk_with_session(
         &state.pool,
-        &emotion,
         req.rgw_walkers,
         req.rgw_steps,
         &self_model,
         walk_opts,
     )
     .await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "walk failed"))?;
+
+    if let Some(session) = &session {
+        state.diverger.suppress_walk_seeds(session);
+    }
 
     let walk_ms = walk_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -254,18 +256,22 @@ pub async fn chat_completions(
         walk_output.recommended_action,
     );
 
-    // Theory of Mind: update our model of this audience from the exchange.
-    if let Some(ref aid) = req.rgw_audience {
+    // Update audience beliefs only for an autonomous exchange.
+    if autonomous && let Some(ref aid) = req.rgw_audience {
+        let response = (!stimulus.is_empty()).then_some(stimulus.as_str());
+        let (response_embedding, message_embedding) = audience_embeddings(response, &text).await;
         let mut sm = state.self_model.lock().await;
-        // Their incoming message is a response to our previous output — compare
-        // it against what we expected (ToM prediction error feeds noticings).
-        if !stimulus.is_empty()
-            && let Some(noticing) = crate::metacog::record_audience_response(&mut sm, aid, &stimulus)
-        {
-            sm.noticings.push(noticing);
+        if sm.mode == crate::core::CognitiveMode::Autonomous {
+            if let Some(response) = response
+                && let Some(noticing) = crate::metacog::record_audience_response_with_embedding(
+                    &mut sm, aid, response, response_embedding.as_deref())
+            {
+                sm.noticings.push(noticing);
+                sm.cap_noticings();
+            }
+            crate::metacog::record_audience_output_with_embedding(
+                &mut sm, aid, &text, &walk_output.primary_domain, message_embedding);
         }
-        // Record what we just said to them (updates the last-context embedding).
-        crate::metacog::record_audience_output(&mut sm, aid, &text, &walk_output.primary_domain);
     }
 
     // 5. Return OpenAI-formatted response
@@ -304,11 +310,39 @@ pub async fn chat_completions(
     Ok(Json(response))
 }
 
-// ── A/B control arm: answer WITHOUT the RGW substrate ───────────
+async fn chat_self_model(
+    shared: &Arc<tokio::sync::Mutex<crate::core::SelfModel>>, requested: Option<&str>,
+) -> Result<(Arc<tokio::sync::Mutex<crate::core::SelfModel>>, bool), ModeError> {
+    let model = request_self_model(shared, requested).await?;
+    let snapshot = {
+        let sm = model.lock().await;
+        (sm.mode == crate::core::CognitiveMode::Compliant && Arc::ptr_eq(&model, shared))
+            .then(|| sm.clone())
+    };
+    if let Some(snapshot) = snapshot {
+        return Ok((Arc::new(tokio::sync::Mutex::new(snapshot)), false));
+    }
+    let autonomous = Arc::ptr_eq(&model, shared);
+    Ok((model, autonomous))
+}
 
-/// The experiment's baseline: same LLM, same memory store, but reached via plain
-/// top-k vector retrieval instead of a walk + self-model + Theory of Mind + drift.
-/// Comparing this against the full path isolates what the substrate actually adds.
+pub(crate) async fn audience_embeddings(
+    response: Option<&str>, message: &str,
+) -> (Option<Vec<f32>>, Option<Vec<f32>>) {
+    let response_embedding = match response {
+        Some(text) => crate::embed::embed_text_async(text).await.ok(),
+        None => None,
+    };
+    let message_embedding = if message.len() > 10 {
+        crate::embed::embed_text_async(message).await.ok()
+    } else {
+        None
+    };
+    (response_embedding, message_embedding)
+}
+
+/// Baseline for comparisons with the full graph walk. It uses the same model
+/// and memory store through top-k vector retrieval.
 async fn bypass_completion(
     state: &Arc<AppState>,
     req: &ChatRequest,
@@ -320,7 +354,7 @@ async fn bypass_completion(
     // into a prompt, so they pass the same source-type privacy filter as the narrative.
     let retr_start = Instant::now();
     let excluded = walker::narrative_excluded_source_types();
-    let memory_context = match crate::embed::embed_text(stimulus) {
+    let memory_context = match crate::embed::embed_text_async(stimulus).await {
         Ok(emb) => match crate::db::find_similar_documents(&state.pool, &emb, 5, 0.8, &excluded).await {
             Ok(nodes) if !nodes.is_empty() => {
                 let lines: Vec<String> = nodes

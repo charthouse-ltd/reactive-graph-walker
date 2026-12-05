@@ -53,14 +53,15 @@ pub fn tool_friction(result: &ToolResult, self_model: &mut SelfModel) {
 
 /// Convert a motor command rejection into a friction signal.
 pub fn motor_friction(action: &str, error: &str, self_model: &mut SelfModel) {
-    let signal = Signal::new("friction", &format!(
+    core::process(motor_friction_signal(action, error), self_model);
+    self_model.arousal = (self_model.arousal + 0.1).min(1.0);
+}
+
+pub(crate) fn motor_friction_signal(action: &str, error: &str) -> Signal {
+    Signal::new("friction", &format!(
         "Motor command '{}' rejected: {}",
         action, core::safe_truncate(error, 120)
-    )).with_intensity(0.5);
-    core::process(signal, self_model);
-
-    // The body refused. This is stronger than tool failure.
-    self_model.arousal = (self_model.arousal + 0.1).min(1.0);
+    )).with_intensity(0.5)
 }
 
 /// Convert a network error into a friction signal.

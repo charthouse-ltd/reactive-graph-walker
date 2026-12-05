@@ -1,0 +1,218 @@
+//! Wake outcome eligibility and the mutation plan derived from a verified callback.
+
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    branching::Session,
+    core::{MistakeLesson, SelfModel},
+};
+
+const TRACE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const TRACE_CAPACITY: usize = 1024;
+const LESSON_TTL: f64 = 72.0 * 60.0 * 60.0;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ErrorKind {
+    TemporalPlaceBleed,
+    WrongEta,
+    UnsupportedClaim,
+    ClicheLoop,
+    OperatorReject,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EligibilityTrace {
+    id: Uuid,
+    created: Instant,
+    eligible: bool,
+    generation: u64,
+    hops: Vec<crate::branching::Hop>,
+    bridges: Vec<(i32, i32)>,
+    residues: Vec<(Vec<i32>, f64)>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TraceRing(VecDeque<EligibilityTrace>);
+
+impl TraceRing {
+    pub fn register(
+        &mut self,
+        id: Uuid,
+        session: Option<&Session>,
+        residues: &[crate::core::DreamResidue],
+    ) {
+        let created = Instant::now();
+        self.0
+            .retain(|trace| created.duration_since(trace.created) < TRACE_TTL);
+        let mut hops = Vec::new();
+        let mut bridges = BTreeSet::new();
+        if let Some(session) = session {
+            for hop in session.trails.iter().flat_map(|trail| &trail.hops) {
+                let allowed = !session.collective.vetoed_edges.contains(&hop.edge_id)
+                    && !session.collective.vetoed_nodes.contains(&hop.to)
+                    && !session.collective.vetoed_nodes.contains(&hop.from);
+                if allowed && hop.edge_type != "contradicts" {
+                    if hop.cross_domain {
+                        bridges.insert((hop.from.min(hop.to), hop.from.max(hop.to)));
+                    }
+                    hops.push(hop.clone());
+                }
+            }
+        }
+        self.0.push_back(EligibilityTrace {
+            id,
+            generation: session.map_or(0, |session| session.pool_generation),
+            hops,
+            created,
+            bridges: bridges.into_iter().collect(),
+            eligible: session.is_some(),
+            residues: residues
+                .iter()
+                .map(|r| (r.node_ids.clone(), r.expires_at))
+                .collect(),
+        });
+        if self.0.len() > TRACE_CAPACITY {
+            self.0.pop_front();
+        }
+    }
+
+    pub fn get(&mut self, id: Uuid) -> Option<EligibilityTrace> {
+        self.0.retain(|trace| trace.created.elapsed() < TRACE_TTL);
+        self.0.iter().find(|trace| trace.id == id).cloned()
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct WakeFeedback {
+    pub persona: String,
+    pub success: bool,
+    pub outcome: String,
+    pub edge_ids: Vec<i32>,
+    pub bridges: Vec<(i32, i32)>,
+    pub lesson: Option<MistakeLesson>,
+}
+
+impl EligibilityTrace {
+    pub fn feedback(
+        &self,
+        success: bool,
+        outcome: String,
+        kind: Option<ErrorKind>,
+        offending: &[i32],
+        now: f64,
+    ) -> WakeFeedback {
+        let targeted: Vec<_> = self
+            .hops
+            .iter()
+            .filter(|hop| {
+                success || if offending.is_empty() {
+                    hop.cross_domain || hop.edge_type == "analogous_to"
+                } else {
+                    offending.contains(&hop.to) || offending.contains(&hop.from)
+                }
+            })
+            .collect();
+        let node_ids = targeted
+            .iter()
+            .flat_map(|hop| [hop.from, hop.to])
+            .filter(|node| offending.contains(node))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let domains = targeted
+            .iter()
+            .map(|hop| hop.domain.clone())
+            .filter(|domain| !domain.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        WakeFeedback {
+            persona: crate::core::persona_id(),
+            success,
+            outcome,
+            edge_ids: targeted
+                .iter()
+                .map(|hop| hop.edge_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            bridges: if success {
+                self.bridges.clone()
+            } else {
+                Vec::new()
+            },
+            lesson: kind.map(|kind| MistakeLesson {
+                node_ids,
+                domains,
+                error_kind: serde_json::to_value(kind)
+                    .ok()
+                    .and_then(|kind| kind.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                expires_at: now + LESSON_TTL,
+            }),
+        }
+    }
+
+    pub fn eligible(&self) -> bool {
+        self.eligible
+    }
+
+    pub fn apply(&self, feedback: WakeFeedback, model: &mut SelfModel, now: f64) {
+        model.prune_consolidation_memory(now);
+        if let Some(lesson) = feedback.lesson {
+            if model.pool_generation == self.generation {
+                let profiles: BTreeSet<_> = self
+                    .hops
+                    .iter()
+                    .filter(|hop| feedback.edge_ids.contains(&hop.edge_id))
+                    .filter_map(|hop| hop.profile)
+                    .collect();
+                for index in profiles {
+                    if let Some(bias) = model.learned_biases.get_mut(index) {
+                        bias.scorecard.fitness -= 0.06;
+                    }
+                }
+            }
+            model.mistake_lessons.push(lesson);
+            if model.mistake_lessons.len() > 256 {
+                model.mistake_lessons.remove(0);
+            }
+        } else if feedback.success && feedback.outcome.starts_with("published:") {
+            model.dream_residues.retain(|residue| {
+                !self.residues.iter().any(|(ids, expires_at)| {
+                    residue.node_ids == *ids && residue.expires_at == *expires_at
+                })
+            });
+        }
+    }
+}
+
+pub(crate) struct WalkCallback {
+    pub id: Uuid,
+    pub success: bool,
+    pub outcome: String,
+    pub error_kind: Option<ErrorKind>,
+    pub offending: Vec<i32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eligibility_ring_expires_traces_after_two_hours() {
+        let mut ring = TraceRing::default();
+        let id = Uuid::from_u128(1);
+        ring.register(id, None, &[]);
+        assert!(ring.get(id).is_some());
+        ring.0[0].created = Instant::now() - TRACE_TTL;
+        assert!(ring.get(id).is_none());
+    }
+}

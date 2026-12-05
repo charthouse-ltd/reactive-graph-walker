@@ -21,7 +21,7 @@ fn state(pool: sqlx::PgPool, ollama_url: &str) -> Arc<AppState> {
         motor_gate: Arc::new(MotorGate::new(MotorMode::Off)),
         ollama_url: ollama_url.to_string(),
         expression_model: "test-model".into(),
-        julian_url: String::new(),
+        motor_url: String::new(),
         provider: None,
     })
 }

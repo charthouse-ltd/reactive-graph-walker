@@ -1,26 +1,17 @@
-//! REM Sleep — Deep Dream / Monte Carlo Consolidation.
-//!
-//! When the agent's energy drops and it "sleeps":
-//! 1. Motor cortex disconnected (can't act on dreams)
-//! 2. Random noise injected into edge weights (perturbation)
-//! 3. Thousands of fast parallel walks (MCTS exploration)
-//! 4. Novel but coherent connections → permanent new edges
-//! 5. Motor cortex reconnected. The agent wakes with new ideas.
-//!
-//! This is not the Python unconscious dream mode (chimera creation).
-//! This is deeper: systematic Monte Carlo exploration of "what if"
-//! scenarios across the entire graph topology.
+//! Circadian consolidation, with read-only REM traversal between two write passes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use rand::Rng;
-use rayon::prelude::*;
+use chrono::{Local, TimeZone};
 use sqlx::PgPool;
 
-use crate::core::{self, SelfModel, Signal};
+use crate::branching::{self, Phase};
+use crate::core::{self, DreamResidue, SelfModel};
 use crate::db;
+use crate::edge_cache::EdgeCache;
+use crate::graph::WalkerBias;
 
 /// Dream session configuration
 #[derive(Debug, Clone)]
@@ -40,17 +31,17 @@ pub struct DreamConfig {
 impl Default for DreamConfig {
     fn default() -> Self {
         Self {
-            n_walks: 100,             // 100 parallel dream walks
-            steps: 8,                 // Deeper than waking walks (5)
+            n_walks: 24,
+            steps: 8,
             noise_magnitude: 0.15,    // 15% perturbation
-            coherence_threshold: 0.6, // Only keep coherent connections
-            max_new_edges: 10,        // Max 10 new edges per dream
+            coherence_threshold: 0.30,
+            max_new_edges: 4,
         }
     }
 }
 
 /// Result of a dream session
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct DreamReport {
     pub walks_completed: usize,
     pub connections_found: usize,
@@ -70,13 +61,7 @@ pub struct DreamInsight {
     pub novelty: f32,
 }
 
-/// Run a dream session. Call when energy is low.
-///
-/// The motor cortex should be disconnected BEFORE calling this.
-/// Dreams produce internal graph changes, not external actions.
-///
-/// In Compliant mode, dreaming is disabled — the graph topology
-/// must remain stable and deterministic. No Monte Carlo mutations.
+/// Run one motor-disconnected sleep cycle.
 pub async fn dream(
     pool: &PgPool,
     self_model: &Arc<tokio::sync::Mutex<SelfModel>>,
@@ -84,187 +69,168 @@ pub async fn dream(
     config: DreamConfig,
 ) -> DreamReport {
     let start = Instant::now();
+    let _cycle = motor_gate.sleep_cycle.lock().await;
+    let mut report = match consolidate(pool, self_model, motor_gate, config).await {
+        Ok(report) => report,
+        Err(error) => {
+            tracing::error!(%error, "sleep consolidation failed");
+            DreamReport::default()
+        }
+    };
+    report.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    report
+}
 
-    // Compliant mode: no dreaming. Graph stays frozen.
-    {
-        let sm = self_model.lock().await;
-        if sm.mode == core::CognitiveMode::Compliant {
-            tracing::info!("[dream] Compliant mode — dreaming disabled, graph frozen");
-            return DreamReport {
-                walks_completed: 0,
-                connections_found: 0,
-                connections_kept: 0,
-                edges_created: 0,
-                insights: Vec::new(),
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            };
+struct Candidate {
+    a: i32,
+    b: i32,
+    from_domain: String,
+    to_domain: String,
+    salience: f32,
+}
+
+fn graph_distances(start: i32, adjacency: &HashMap<i32, HashSet<i32>>) -> HashMap<i32, usize> {
+    let mut distances = HashMap::from([(start, 0)]);
+    let mut queue = VecDeque::from([start]);
+    while let Some(node) = queue.pop_front() {
+        let depth = distances[&node] + 1;
+        for &neighbor in adjacency.get(&node).into_iter().flatten() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = distances.entry(neighbor) {
+                entry.insert(depth);
+                queue.push_back(neighbor);
+            }
         }
     }
+    distances
+}
 
-    // Refresh verified ledger records (including callbacks received before restart).
-    // Independent of host application toggles. Dreams never write rgw_episodes.
+async fn consolidate(
+    pool: &PgPool,
+    self_model: &Arc<tokio::sync::Mutex<SelfModel>>,
+    motor_gate: &crate::motor::MotorGate,
+    config: DreamConfig,
+) -> Result<DreamReport, sqlx::Error> {
+    if self_model.lock().await.mode != core::CognitiveMode::Autonomous {
+        return Ok(DreamReport::default());
+    }
+    db::sleep_homeostasis(pool).await?;
+    let (base, wake_mood_shift) = {
+        let mut sm = self_model.lock().await;
+        if sm.mode == core::CognitiveMode::Compliant {
+            return Ok(DreamReport::default());
+        }
+        let previous_arousal = sm.arousal;
+        sm.arousal = sm.arousal * 0.6 + 0.30 * 0.4;
+        sm.prune_consolidation_memory(core::now());
+        (sm.clone(), sm.arousal - previous_arousal)
+    };
     motor_gate.restore_outcomes(pool).await;
     let memory = motor_gate.consolidate_episodes();
-
-    // Signal: entering dream state
-    {
-        let mut sm = self_model.lock().await;
-        let signal = Signal::new("dream_start", "Entering REM sleep — motor cortex disconnected")
-            .with_intensity(0.5);
-        core::process(signal, &mut sm);
-    }
-
-    // Get all nodes for seed selection
-    let mut all_seeds = db::seed_nodes(pool, (config.n_walks * 2) as i32)
-        .await
-        .unwrap_or_default();
-
-    // Outcome/lesson domains provide internal exploration context, not factual dream
-    // events or extra coherence votes. No reinforcement along an executed walk path.
-    let mut contextual_seeds = Vec::new();
+    let mut seeds = Vec::new();
     for domain in outcome_context_domains(&memory) {
-        if let Ok(nodes) = db::top_nodes_in_domain(pool, &domain, 1).await {
-            for node in nodes {
-                if !contextual_seeds.contains(&node) { contextual_seeds.push(node); }
+        seeds.extend(db::top_nodes_in_domain(pool, &domain, 1).await?);
+    }
+    for node in db::seed_nodes(pool, 48).await? {
+        if !seeds.contains(&node) {
+            seeds.push(node);
+        }
+    }
+    if seeds.is_empty() || config.n_walks == 0 {
+        return Ok(DreamReport::default());
+    }
+
+    let phase = Phase::Rem { noise: config.noise_magnitude.clamp(0.0, 0.5) };
+    let cache = EdgeCache::with_lazy_budget(pool.clone(), phase.lazy_loads());
+    cache.preload_radius(&seeds[..seeds.len().min(24)]).await?;
+    let biases = [WalkerBias::Curiosity, WalkerBias::Random, WalkerBias::Experience];
+    let roots: Vec<_> = (0..config.n_walks.min(24))
+        .map(|index| (seeds[index % seeds.len()], biases[index % biases.len()], None)).collect();
+    let seed = if crate::seeding::deterministic_env() { 0 } else { rand::random() };
+    let session = branching::traverse(&cache, &roots, config.steps, &base, phase, seed, None).await?;
+
+    let now = chrono::Utc::now();
+    let replayed_nodes: HashSet<_> = session.trails.iter().flat_map(|trail| trail.result.path.iter().copied()).collect();
+    let replayed: HashSet<_> = replayed_nodes.iter().filter_map(|&node| cache.get_domain(node)).collect();
+    let degrees = db::node_degrees(pool, &replayed_nodes.into_iter().collect::<Vec<_>>()).await?;
+    let adjacency = cache.adjacency();
+    let mut distances = HashMap::new();
+    let mut pairs = BTreeMap::<(i32, i32), Candidate>::new();
+    for trail in &session.trails {
+        for segment in trail.result.segments() {
+            for (i, &id) in segment.iter().enumerate() {
+                let Some(a) = cache.node(id) else { continue };
+                for (j, &other) in segment.iter().enumerate().skip(i + 1) {
+                    let Some(b) = cache.node(other) else { continue };
+                    if a.domain.is_empty() || b.domain.is_empty() || a.domain == b.domain || id == other {
+                        continue;
+                    }
+                    let dormant = |node: &db::GraphNode| {
+                        node.access_count <= 2 || node.age_days(now).is_some_and(|days| days > 30)
+                    };
+                    let dormancy_bonus = 1.0 + 0.5 * (u8::from(dormant(&a)) + u8::from(dormant(&b))) as f32;
+                    let tension = |domain: &str| base.wounds.get(domain).copied().unwrap_or(0.0)
+                        + base.predictions.get(domain).map_or(0.0, |p| p.confidence);
+                    let tension_alignment = 1.0 + (tension(&a.domain) + tension(&b.domain)).clamp(0.0, 2.0);
+                    let hub_popularity = ((degrees.get(&id).copied().unwrap_or(0) + degrees.get(&other).copied().unwrap_or(0)) as f32).ln_1p();
+                    let distance = distances.entry(id).or_insert_with(|| graph_distances(id, &adjacency))
+                        .get(&other).copied().unwrap_or(j - i);
+                    let salience = distance as f32 * dormancy_bonus * tension_alignment / (1.0 + hub_popularity);
+                    let key = (id.min(other), id.max(other));
+                    if pairs.get(&key).is_none_or(|candidate| candidate.salience < salience) {
+                        pairs.insert(key, Candidate { a: key.0, b: key.1,
+                            from_domain: a.domain.clone(), to_domain: b.domain.clone(), salience });
+                    }
+                }
             }
         }
     }
-    contextual_seeds.extend(all_seeds.into_iter().filter(|id| !contextual_seeds.contains(id)).collect::<Vec<_>>());
-    all_seeds = contextual_seeds;
+    let mut report = DreamReport {
+        walks_completed: session.trails.len(), connections_found: pairs.len(), ..Default::default()
+    };
+    let mut candidates: Vec<_> = pairs.into_values().collect();
+    candidates.sort_by(|a, b| b.salience.total_cmp(&a.salience).then((a.a, a.b).cmp(&(b.a, b.b))));
+    candidates.truncate(10);
 
-    if all_seeds.is_empty() {
-        return DreamReport {
-            walks_completed: 0,
-            connections_found: 0,
-            connections_kept: 0,
-            edges_created: 0,
-            insights: Vec::new(),
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-        };
-    }
-
-    // Phase 2: Run many fast parallel walks with noise.
-    // WRAPPED in spawn_blocking: rayon's par_iter + block_on DB calls
-    // must NOT run on the async runtime's worker threads (deadlocks on
-    // constrained CPUs). The blocking pool absorbs the load.
-    let pool_clone = pool.clone();
-    let noise = config.noise_magnitude;
-    let steps = config.steps;
-    let seeds = all_seeds.clone();
-
-    // ── Pre-fetch knowledge domains for dream walk cross-reference ──
-    let knowledge_domains = db::all_knowledge_domains(pool).await.unwrap_or_default();
-    let kd_for_walks = knowledge_domains.clone(); // moved into the walk closure; original kept for Phase 4
-
-    let dream_results: Vec<DreamWalkResult> = tokio::task::spawn_blocking(move || {
-        let rt = tokio::runtime::Handle::current();
-        (0..config.n_walks)
-            .into_par_iter()
-            .map(|i| {
-                let seed = seeds[i % seeds.len()];
-                dream_walk_single(&pool_clone, seed, noise, steps, &rt, &kd_for_walks)
-            })
-            .collect()
-    })
-    .await
-    .unwrap_or_default();
-
-    // Phase 3: Analyze dream walks for novel connections
-    let mut connections: Vec<DreamConnection> = Vec::new();
-
-    for result in &dream_results {
-        // Look for cross-domain paths that don't normally exist
-        connections.extend(cross_domain_connections(
-            &result.node_path,
-            &result.domains_path,
-            result.total_weight,
-        ));
-    }
-
-    // Phase 4: Filter for coherence — only keep connections that make semantic sense
-    let mut kept_connections: Vec<DreamConnection> = Vec::new();
-    let mut insights: Vec<DreamInsight> = Vec::new();
-
-    // Coherence check: if the same cross-domain connection appears in multiple
-    // independent dream walks, it's probably real (not just noise)
-    let mut connection_votes: HashMap<(String, String), (Vec<DreamConnection>, usize)> = HashMap::new();
-    for conn in &connections {
-        let key = (conn.source_domain.clone(), conn.target_domain.clone());
-        let entry = connection_votes.entry(key).or_insert((Vec::new(), 0));
-        entry.0.push(conn.clone());
-        entry.1 += 1;
-    }
-
-    for ((src_domain, tgt_domain), (conns, votes)) in &connection_votes {
-        let mut coherence = (*votes as f32 / config.n_walks as f32 * 10.0).min(1.0); // Normalize
-
-        // RAG anchoring: a connection grounded in verified compendium knowledge
-        // is more credible than pure noise — boost its coherence so dreams
-        // preferentially keep knowledge-anchored insights. (This is what the
-        // knowledge_anchors cross-reference is FOR; previously it was unused.)
-        if knowledge_domains.contains(src_domain) || knowledge_domains.contains(tgt_domain) {
-            coherence = (coherence + 0.25).min(1.0);
+    let mut verified = Vec::new();
+    for candidate in &candidates {
+        let Some(cosine) = db::dream_verification(pool, candidate.a, candidate.b).await? else { continue };
+        if !(config.coherence_threshold.clamp(0.30, 0.88)..=0.88).contains(&cosine) {
+            continue;
         }
+        report.insights.push(DreamInsight {
+            source_domain: candidate.from_domain.clone(), target_domain: candidate.to_domain.clone(),
+            description: format!("Metaphorical link between {} and {}", candidate.from_domain, candidate.to_domain),
+            coherence: cosine, novelty: candidate.salience / (1.0 + candidate.salience),
+        });
+        verified.push(candidate);
+    }
+    report.connections_kept = report.insights.len();
 
-        if coherence >= config.coherence_threshold && kept_connections.len() < config.max_new_edges
-            && let Some(best) = conns.first() {
-                kept_connections.push(best.clone());
-                insights.push(DreamInsight {
-                    source_domain: src_domain.clone(),
-                    target_domain: tgt_domain.clone(),
-                    description: format!(
-                        "Dream found connection between {} and {} ({} independent walks confirmed)",
-                        src_domain, tgt_domain, votes
-                    ),
-                    coherence,
-                    novelty: 1.0 - coherence, // More surprising = more novel
-                });
+    let ids: Vec<_> = verified.iter().take(2).flat_map(|c| [c.a, c.b]).collect();
+    let texts = if ids.is_empty() { HashMap::new() } else { db::node_texts(pool, &ids).await? };
+    let anchor = |id| {
+        texts.get(&id).map(|t| {
+            let label = if t.title.trim().is_empty() { &t.excerpt } else { &t.title };
+            format!("{}{}", t.header(now), crate::walker::neutralise(label))
+        })
+    };
+    let verified_pairs: Vec<_> = verified.iter().map(|c| (c.a, c.b)).collect();
+    let mut sm = self_model.lock().await;
+    if sm.mode == core::CognitiveMode::Autonomous {
+        report.edges_created = db::persist_dream_bridges(pool, &verified_pairs, config.max_new_edges.min(4)).await?;
+        for domain in replayed {
+            if let Some(wound) = sm.wounds.get_mut(&domain) {
+                *wound *= 0.95;
             }
-    }
-
-    // Phase 5: Create permanent edges for kept connections
-    let mut edges_created = 0;
-    for conn in &kept_connections {
-        match db::create_edge(
-            pool,
-            conn.source_node,
-            conn.target_node,
-            "dream_insight",
-            conn.walk_weight.min(0.5), // Dream edges start weak
-            0.0,
-        ).await {
-            Ok(_) => edges_created += 1,
-            Err(e) => tracing::debug!("[dream] Edge creation failed: {}", e),
         }
+        let residues: Vec<_> = verified.into_iter().take(2).filter_map(|c| Some(DreamResidue {
+            node_ids: vec![c.a, c.b],
+            anchor_a: anchor(c.a)?, anchor_b: anchor(c.b)?, bridge_tension: c.salience,
+            wake_mood_shift, expires_at: core::now() + 86_400.0,
+        })).collect();
+        sm.dream_residues = residues;
     }
-
-    // Signal: dream complete
-    {
-        let mut sm = self_model.lock().await;
-        let signal = Signal::new(
-            "dream_end",
-            &format!(
-                "REM sleep complete: {} walks, {} insights, {} new edges",
-                dream_results.len(), insights.len(), edges_created
-            ),
-        ).with_intensity(0.4);
-        core::process(signal, &mut sm);
-    }
-
-    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-    tracing::info!(
-        "[dream] Session complete: {} walks in {:.0}ms → {} connections found, {} kept, {} edges created",
-        dream_results.len(), elapsed, connections.len(), kept_connections.len(), edges_created
-    );
-
-    DreamReport {
-        walks_completed: dream_results.len(),
-        connections_found: connections.len(),
-        connections_kept: kept_connections.len(),
-        edges_created,
-        insights,
-        elapsed_ms: elapsed,
-    }
+    Ok(report)
 }
 
 /// Prefer domains with consolidated evidence, then recent verified attempts.
@@ -281,26 +247,13 @@ fn outcome_context_domains(memory: &crate::episodic::EpisodicMemory) -> Vec<Stri
 
 // ── Internal types ──────────────────────────────────────────────
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct DreamConnection {
     source_node: i32,
     target_node: i32,
     source_domain: String,
     target_domain: String,
-    walk_weight: f32,
-    #[allow(dead_code)] // Retain walk provenance in the debug representation.
-    via_noise: bool,
-}
-
-#[derive(Debug)]
-struct DreamWalkResult {
-    node_path: Vec<i32>,
-    domains_path: Vec<String>,
-    total_weight: f32,
-    #[allow(dead_code)] // Retain the walk summary in the debug representation.
-    surprises: usize,
-    /// Number of steps that landed on a domain with verified knowledge (compendium match)
-    knowledge_anchors: usize,
 }
 
 /// Find cross-domain hops in one dream walk.
@@ -309,10 +262,11 @@ struct DreamWalkResult {
 /// `node_path[i + 1]` (invariant: `domains_path.len() == node_path.len() - 1`).
 /// A hop from `node_path[i + 1]` to `node_path[i + 2]` is cross-domain when both
 /// domains are known (non-empty) and differ.
+#[cfg(test)]
 fn cross_domain_connections(
     node_path: &[i32],
     domains_path: &[String],
-    walk_weight: f32,
+    _walk_weight: f32,
 ) -> Vec<DreamConnection> {
     let mut out = Vec::new();
     for i in 0..domains_path.len().saturating_sub(1) {
@@ -328,123 +282,10 @@ fn cross_domain_connections(
             target_node,
             source_domain: src.clone(),
             target_domain: tgt.clone(),
-            walk_weight,
-            via_noise: true,
         });
     }
     out
 }
-
-/// Single dream walk with noise perturbation
-fn dream_walk_single(
-    pool: &PgPool,
-    seed_id: i32,
-    noise_magnitude: f32,
-    steps: usize,
-    rt: &tokio::runtime::Handle,
-    knowledge_domains: &std::collections::HashSet<String>,
-) -> DreamWalkResult {
-    let mut result = DreamWalkResult {
-        node_path: vec![seed_id],
-        domains_path: Vec::new(),
-        total_weight: 0.0,
-        surprises: 0,
-        knowledge_anchors: 0,
-    };
-
-    let mut rng = rand::rng();
-    let mut current_id = seed_id;
-
-    for _ in 0..steps {
-        let edges = match rt.block_on(db::edges_from(pool, current_id)) {
-            Ok(e) => e,
-            Err(_) => break,
-        };
-
-        if edges.is_empty() {
-            break;
-        }
-
-        // Score edges WITH noise — this is the dream perturbation
-        let scored: Vec<(&db::MemoryEdge, f32)> = edges
-            .iter()
-            .map(|e| {
-                let noise: f32 = rng.random::<f32>() * noise_magnitude * 2.0 - noise_magnitude;
-                let perturbed_weight = (e.weight + noise).max(0.001);
-
-                // In dreams, WEAK edges get boosted (explore the unusual)
-                let dream_boost = if e.weight < 0.3 { 2.0 } else { 1.0 };
-
-                (e, perturbed_weight * dream_boost)
-            })
-            .collect();
-
-        // Weighted random selection
-        let total: f32 = scored.iter().map(|(_, s)| s).sum();
-        if total < f32::EPSILON {
-            break;
-        }
-
-        let threshold = rng.random::<f32>() * total;
-        let mut cumulative = 0.0;
-        let mut chosen = &scored[0];
-        for item in &scored {
-            cumulative += item.1;
-            if cumulative >= threshold {
-                chosen = item;
-                break;
-            }
-        }
-
-        let edge = chosen.0;
-        let next_id = if edge.source_id == current_id {
-            edge.target_id
-        } else {
-            edge.source_id
-        };
-
-        result.node_path.push(next_id);
-        result.total_weight += edge.weight;
-
-        // Track domains. Exactly one entry per hop, so domains_path[i] always
-        // belongs to node_path[i + 1]; a failed lookup records "" (no domain).
-        if let Ok(Some(node)) = rt.block_on(db::get_node(pool, next_id)) {
-            result.domains_path.push(node.domain.clone());
-
-            // ── Knowledge cross-reference during dream ──
-            // Even in REM sleep, check against immutable knowledge.
-            // Dreams that pass through grounded domains produce higher-coherence
-            // insights — the graph grows toward truth, not just noise.
-            if !node.domain.is_empty() && knowledge_domains.contains(&node.domain) {
-                result.knowledge_anchors += 1;
-            }
-
-            // Note: we do NOT modify edges during dreams
-            // Dreams observe but don't change the real graph
-            // Only the kept insights create permanent edges (Phase 5)
-        } else {
-            result.domains_path.push(String::new());
-        }
-
-        current_id = next_id;
-    }
-
-    result
-}
-
-// ── Concurrent Dream Loop ────────────────────────────────────────
-// Not a separate "sleep" phase — a continuous background process
-// that always runs alongside the reactive walker loop.
-//
-// Reactive (awake):   edge changes → energy → walks → strengthen → motor
-// Dream (always-on):  noise walks → new edges + prune → motor DISCONNECTED
-//
-// Energy is a modulator, not a switch:
-//   high energy → reactive dominates (less dreaming)
-//   low energy → dream dominates (more dreaming, more pruning)
-//
-// This replaces time-sharing with concurrency — the graph is
-// continuously explored AND continuously renormalized.
 
 const SELECTION_RING_CAP: usize = 24;
 const SELECTION_N_MIN: usize = 16;
@@ -590,87 +431,28 @@ pub fn selection_observe(sm: &mut SelfModel, report: &DreamReport) {
     );
 }
 
-/// Spawn a background dream loop that runs continuously.
-/// Modulated by energy: high energy → slower dream cycle,
-/// low energy → faster dream cycle, more pruning.
+/// Run scheduled sleep at the next local 03:30 each day.
 pub fn start_dream_loop(
     pool: PgPool,
     self_model: Arc<tokio::sync::Mutex<SelfModel>>,
     motor_gate: Arc<crate::motor::MotorGate>,
 ) {
     tokio::spawn(async move {
-        let config = DreamConfig {
-            n_walks: 20,              // Fewer walks per cycle (continuous, not batched)
-            steps: 6,
-            noise_magnitude: 0.10,    // Lower noise for continuous operation
-            coherence_threshold: 0.5,
-            max_new_edges: 5,
-        };
-
-        tracing::info!("[dream] Concurrent dream loop started (always-on, motor-disconnected)");
-
         loop {
-            // ── Energy-modulated cycle time ──
-            // Higher energy → longer sleep between dream cycles
-            let (energy, mode) = {
-                let sm = self_model.lock().await;
-                (sm.energy, sm.mode.clone())
-            };
-
-            if mode == core::CognitiveMode::Compliant {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                continue;
-            }
-
-            // Energy 0.0 → dream every 3s; energy 1.0 → dream every 30s
-            let cycle_secs = 3.0 + (1.0 - energy) as f64 * 27.0;
-            tokio::time::sleep(std::time::Duration::from_secs_f64(cycle_secs)).await;
-
-            // ── Run a dream cycle ──
-            let report = dream(&pool, &self_model, &motor_gate, config.clone()).await;
-            if report.edges_created > 0 || report.connections_kept > 0 {
-                tracing::info!(
-                    "[dream] Cycle: {} edges created, {} connections kept, {} insights (energy={:.2})",
-                    report.edges_created, report.connections_kept, report.insights.len(), energy
-                );
-            }
-
-            // ── Self-selection: Stage-0 observe (compute-only) + Stage-1 select (gated) ──
-            // selection_observe captures the pre-selection pool as the cycle's baseline;
-            // select_biases then cull/breeds — but only at SelectionLive+ (default Observability
-            // logs would-cull/would-breed and commits nothing). Both Autonomous-only.
-            // Stage 2: at most one rule trial per cycle (shadow unless trials_live), then the
-            // live-regression guard (acts only when trials_live).
-            {
-                let mut sm = self_model.lock().await;
+            let now = Local::now();
+            let next = (0..=2).filter_map(|days| {
+                let date = now.date_naive() + chrono::Days::new(days);
+                Local.from_local_datetime(&date.and_hms_opt(3, 30, 0)?).earliest()
+            }).find(|date| *date > now);
+            let delay = next.and_then(|date| (date - now).to_std().ok()).unwrap_or(std::time::Duration::from_secs(3600));
+            tokio::time::sleep(delay).await;
+            let report = dream(&pool, &self_model, &motor_gate, DreamConfig::default()).await;
+            let mut sm = self_model.lock().await;
+            if sm.mode == core::CognitiveMode::Autonomous {
                 selection_observe(&mut sm, &report);
                 crate::metacog::select_biases(&mut sm);
                 crate::metacog::trial_pending_rules(&mut sm);
                 crate::metacog::check_rule_regression(&mut sm);
-            }
-
-            // ── Homeostasis: prune weak nodes (DESTRUCTIVE, opt-in) ──
-            // prune_nodes hard-DELETEs rows from memory_vectors. Running that
-            // unattended in an always-on loop is data loss by default, so it is
-            // gated behind RGW_ENABLE_AUTO_PRUNE (off unless explicitly set) and
-            // audit-logged at WARN. Operator-triggered edge pruning via
-            // POST /prune is unaffected.
-            let auto_prune = std::env::var("RGW_ENABLE_AUTO_PRUNE")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            if auto_prune && energy < 0.3 {
-                match db::prune_nodes(&pool, 0.1, 7).await {
-                    Ok(prune_count) if prune_count > 0 => {
-                        tracing::warn!(
-                            "[dream] AUTO-PRUNE deleted {} low-importance/stale nodes (RGW_ENABLE_AUTO_PRUNE=on)",
-                            prune_count
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!("[dream] Pruning failed: {}", e);
-                    }
-                    _ => {}
-                }
             }
         }
     });

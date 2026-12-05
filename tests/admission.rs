@@ -66,7 +66,7 @@ async fn state(pool: sqlx::PgPool, mode: CognitiveMode, limits: Limits, model_ur
         self_model,
         ollama_url: model_url.to_string(),
         expression_model: String::new(),
-        julian_url: String::new(),
+        motor_url: String::new(),
         provider: None,
         motor_gate: Arc::new(rgw::motor::MotorGate::new(rgw::motor::MotorMode::Off)),
     })
@@ -86,7 +86,7 @@ async fn router_enforces_limits_scopes_and_real_walk_clamps() -> anyhow::Result<
     for mode in [CognitiveMode::Compliant, CognitiveMode::Autonomous] {
         let state = state(
             pool.clone(),
-            mode,
+            mode.clone(),
             Limits {
                 walkers: 2,
                 steps: 1,
@@ -137,7 +137,11 @@ async fn router_enforces_limits_scopes_and_real_walk_clamps() -> anyhow::Result<
                 || context.contains("4 hops,"),
             "{context}"
         );
-        assert!(state.self_model.lock().await.total_signals_processed > before);
+        if mode == CognitiveMode::Autonomous {
+            assert!(state.self_model.lock().await.total_signals_processed > before);
+        } else {
+            assert_eq!(state.self_model.lock().await.total_signals_processed, before);
+        }
         let response = app
             .clone()
             .oneshot(request(

@@ -398,7 +398,7 @@ async fn generate_anthropic(
         crate::metrics::record_failure();
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Anthropic {} — {}", status, &body[..200.min(body.len())]));
+        return Err(format!("Anthropic {} — {}", status, crate::core::safe_truncate(&body, 200)));
     }
 
     let data: serde_json::Value = resp.json().await.map_err(|e| {
@@ -458,7 +458,7 @@ async fn generate_openai_compat(
         crate::metrics::record_failure();
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("OpenAI-compat {} — {}", status, &body[..200.min(body.len())]));
+        return Err(format!("OpenAI-compat {} — {}", status, crate::core::safe_truncate(&body, 200)));
     }
 
     let data: serde_json::Value = resp.json().await.map_err(|e| {
@@ -524,7 +524,7 @@ async fn generate_gemini(
         crate::metrics::record_failure();
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Gemini {} — {}", status, &body[..200.min(body.len())]));
+        return Err(format!("Gemini {} — {}", status, crate::core::safe_truncate(&body, 200)));
     }
 
     let data: serde_json::Value = resp
