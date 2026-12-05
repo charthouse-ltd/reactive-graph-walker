@@ -1,4 +1,4 @@
-//! Music — Julian composes from emotional state.
+//! Music generated from emotional state.
 //!
 //! Maps the self-model's emotional vector to musical parameters:
 //!   valence  → key (major/minor), harmony
@@ -34,7 +34,7 @@ pub fn emotion_to_prompt(sm: &SelfModel) -> String {
     parts.push(format!("{} tempo around {} BPM", tempo_desc, params.tempo_bpm));
     parts.push(format!("{} in {}", density_desc, params.key));
 
-    // Add context from what Julian is thinking about
+    // Add context from the current thought
     if !sm.current_focus.is_empty() {
         parts.push(format!("inspired by themes of {}", sm.current_focus));
     }
@@ -99,7 +99,9 @@ pub fn emotion_to_prompt(sm: &SelfModel) -> String {
 /// MusicGen runs on Mac GPU via audiocraft library.
 /// Returns path to generated WAV file.
 pub async fn generate_musicgen(prompt: &str, duration_secs: u32) -> Result<String, String> {
-    let output_path = format!("/tmp/rgw_music_{}.wav", std::process::id());
+    let output_dir = crate::speech::audio_temp_dir()?;
+    let output = output_dir.path().join("music");
+    let output_path = output.with_extension("wav");
 
     let python_code = format!(
         r#"
@@ -123,11 +125,9 @@ model.set_generation_params(duration={duration})
 
 descriptions = [sys.argv[1]]  # prompt arrives as argv (data), never interpolated into source
 wav = model.generate(descriptions)
-audio_write('{output}', wav[0].cpu(), model.sample_rate, strategy='loudness')
-print('OK:' + '{output}.wav')
+audio_write(sys.argv[2], wav[0].cpu(), model.sample_rate, strategy='loudness')
 "#,
         duration = duration_secs,
-        output = output_path.replace(".wav", ""),
     );
 
     // Use the MusicGen venv Python
@@ -136,17 +136,13 @@ print('OK:' + '{output}.wav')
 
     // SECURITY: the untrusted prompt is passed as a process argument (sys.argv[1]),
     // not interpolated into the Python source. Escaping quotes is bypassable.
-    let result = tokio::process::Command::new(&python)
-        .arg("-c")
-        .arg(&python_code)
-        .arg(prompt)
-        .output()
-        .await
-        .map_err(|e| format!("MusicGen spawn failed: {}", e))?;
+    let mut command = tokio::process::Command::new(&python);
+    command.arg("-c").arg(&python_code).arg(prompt).arg(&output);
+    let result = crate::speech::audio_output(command, std::time::Duration::from_secs(300)).await?;
 
-    if result.status.success() {
-        let actual_path = format!("{}.wav", output_path.replace(".wav", ""));
-        Ok(actual_path)
+    if result.status.success() && output_path.is_file() {
+        let _ = output_dir.keep();
+        Ok(output_path.to_string_lossy().into_owned())
     } else {
         let stderr = String::from_utf8_lossy(&result.stderr);
         Err(format!("MusicGen failed: {}", crate::core::safe_truncate(&stderr, 200)))
@@ -165,7 +161,7 @@ pub struct MusicParams {
     pub duration_bars: u16,
 }
 
-/// Generate music parameters from Julian's emotional state
+/// Generate music parameters from the current emotional state
 pub fn emotion_to_music(sm: &SelfModel) -> MusicParams {
     let v = sm.valence;   // -1 to 1
     let a = sm.arousal;   // 0 to 1

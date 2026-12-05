@@ -190,7 +190,7 @@ pub fn metacognitive_loop(
                 "Aborted after {} attempts — too much self-doubt about {}",
                 max_attempts, walk.recommended_action
             )).with_intensity(0.4);
-            crate::core::process(signal, self_model);
+            crate::core::process_with_embedding(signal, self_model, None);
             return None;
         }
 
@@ -212,7 +212,7 @@ pub fn metacognitive_loop(
         let phases = self_model.metacog_phase_order.clone();
         let evaluation = run_phases(&mut proposed, &phases, |p| critique(p, self_model));
 
-        // Feed through self-model (Julian notices his own deliberation)
+        // Feed through self-model (the agent notices its deliberation)
         let signal = Signal::new(
             if evaluation.approved { "metacog_approved" } else { "metacog_rejected" },
             &format!(
@@ -223,7 +223,7 @@ pub fn metacognitive_loop(
             ),
         ).with_domain(&proposed.domain)
          .with_intensity(if evaluation.approved { 0.3 } else { 0.5 });
-        crate::core::process(signal, self_model);
+        crate::core::process_with_embedding(signal, self_model, None);
         // Unit tests run the real loop without mutating process-global METRICS (read by
         // walker/dream under parallel tests). Production records exactly as before.
         #[cfg(not(test))]
@@ -431,7 +431,7 @@ pub fn reflect(
         if success { "reflection_success" } else { "reflection_failure" },
         &lesson,
     ).with_intensity(if success { 0.3 } else { 0.5 });
-    crate::core::process(signal, self_model);
+    crate::core::process_with_embedding(signal, self_model, None);
 
     ReflectionData {
         action_taken: action.to_string(),
@@ -733,14 +733,17 @@ fn format_critic_prompt(summary: &WalkSessionSummary, diagnosis: &CriticDiagnosi
 
 /// Parse LLM critic response into structured adjustments.
 fn parse_critic_response(response: &str, fallback: &CriticAdjustment) -> CriticAdjustment {
-    let json_str = if let Some(start) = response.find('{') {
-        if let Some(end) = response.rfind('}') {
-            &response[start..=end]
-        } else {
-            return fallback.clone();
-        }
-    } else {
+    let (Some(start), Some(end)) = (response.find('{'), response.rfind('}')) else {
         return fallback.clone();
+    };
+    if end < start {
+        return fallback.clone();
+    }
+    let json_str = &response[start..=end];
+    let finite_f32 = |value: &serde_json::Value| {
+        value.as_f64()
+            .filter(|f| f.is_finite() && f.abs() <= f64::from(f32::MAX))
+            .map(|f| f as f32)
     };
 
     match serde_json::from_str::<serde_json::Value>(json_str) {
@@ -748,22 +751,27 @@ fn parse_critic_response(response: &str, fallback: &CriticAdjustment) -> CriticA
             let verdict = v.get("verdict").and_then(|s| s.as_str())
                 .unwrap_or(&fallback.verdict).to_string();
             let plasticity_delta = v.get("plasticity_delta")
-                .and_then(|s| s.as_f64()).unwrap_or(fallback.plasticity_delta as f64) as f32;
+                .and_then(finite_f32).unwrap_or(fallback.plasticity_delta);
             let bias_deltas: HashMap<usize, f32> = v.get("bias_deltas")
                 .and_then(|o| o.as_object())
                 .map(|obj| obj.iter().filter_map(|(k, val)| {
-                    k.parse::<usize>().ok().and_then(|idx| val.as_f64().map(|f| (idx, f as f32)))
+                    k.parse::<usize>().ok().and_then(|idx| finite_f32(val).map(|f| (idx, f)))
                 }).collect())
                 .unwrap_or_else(|| fallback.bias_deltas.clone());
             let attention_deltas: HashMap<String, f32> = v.get("attention_deltas")
                 .and_then(|o| o.as_object())
                 .map(|obj| obj.iter().filter_map(|(k, val)| {
-                    val.as_f64().map(|f| (k.clone(), f as f32))
+                    finite_f32(val).map(|f| (k.clone(), f))
                 }).collect())
                 .unwrap_or_else(|| fallback.attention_deltas.clone());
 
             let critic_rule_delta = v.get("critic_rule_delta")
                 .and_then(|x| serde_json::from_value::<CriticRuleDelta>(x.clone()).ok())
+                .filter(|delta| [
+                    delta.min_energy, delta.agreement_threshold_autonomous,
+                    delta.agreement_threshold_compliant, delta.max_attention_saturation,
+                    delta.wound_guard_threshold, delta.wound_confidence_floor,
+                ].into_iter().flatten().all(f32::is_finite))
                 .unwrap_or_else(|| fallback.critic_rule_delta.clone());
 
             let spawn_bias_variants = v.get("spawn_bias_variants")
@@ -834,7 +842,7 @@ pub async fn run_llm_critic(
     sm: &mut SelfModel,
     llm_response: &str,
 ) -> CriticAdjustment {
-    if !critic_enabled(sm) {
+    if sm.mode != CognitiveMode::Autonomous {
         return parse_critic_response(llm_response, &diagnosis.algorithmic_adjustments);
     }
     sm.critic_sessions_since_llm = 0;
@@ -856,8 +864,7 @@ pub async fn run_llm_critic(
     }
 
     for (domain, delta) in &adjustment.attention_deltas {
-        let entry = sm.attention_patterns.entry(domain.clone()).or_insert(0.0);
-        *entry = (*entry + delta).max(0.0);
+        sm.adjust_attention(domain, *delta);
     }
 
     route_rule_delta(sm, &adjustment.critic_rule_delta, "llm_critic");
@@ -874,7 +881,7 @@ pub async fn run_llm_critic(
 
 /// Build the LLM prompt for the critic from a diagnosis and summary.
 pub fn build_critic_llm_prompt(diagnosis: &CriticDiagnosis, summary: &WalkSessionSummary) -> (String, String) {
-    let system = "You are Julian's metacognitive critic. Evaluate this walk session. Output ONLY a JSON object with: verdict (string), plasticity_delta (float -0.3 to 0.3), bias_deltas (object mapping index string to float), attention_deltas (object mapping domain to float), spawn_bias_variants (int 0..2), critic_rule_delta (object with optional keys: min_energy, agreement_threshold_autonomous, agreement_threshold_compliant, max_attention_saturation, wound_guard_threshold, wound_confidence_floor, phase_order where phase_order is an array of [draft, reflective_pause, critique]). Be concise.".to_string();
+    let system = "You are the agent's metacognitive critic. Evaluate this walk session. Output ONLY a JSON object with: verdict (string), plasticity_delta (float -0.3 to 0.3), bias_deltas (object mapping index string to float), attention_deltas (object mapping domain to float), spawn_bias_variants (int 0..2), critic_rule_delta (object with optional keys: min_energy, agreement_threshold_autonomous, agreement_threshold_compliant, max_attention_saturation, wound_guard_threshold, wound_confidence_floor, phase_order where phase_order is an array of [draft, reflective_pause, critique]). Be concise.".to_string();
     let user = format_critic_prompt(summary, diagnosis);
     (system, user)
 }
@@ -892,8 +899,7 @@ pub fn apply_critic_adjustments(sm: &mut SelfModel, adj: &CriticAdjustment) {
     }
 
     for (domain, delta) in &adj.attention_deltas {
-        let entry = sm.attention_patterns.entry(domain.clone()).or_insert(0.0);
-        *entry = (*entry + delta).max(0.0);
+        sm.adjust_attention(domain, *delta);
     }
 
     route_rule_delta(sm, &adj.critic_rule_delta, "algorithmic_critic");
@@ -964,7 +970,8 @@ fn perturb_child(parent: &crate::graph::LearnedBias) -> crate::graph::LearnedBia
     child
 }
 
-fn spawn_bias_variants(sm: &mut SelfModel, count: u8) {
+pub(crate) fn spawn_bias_variants(sm: &mut SelfModel, count: u8) {
+    let before = sm.learned_biases.len();
     for _ in 0..count {
         if sm.learned_biases.len() >= MAX_LEARNED_BIASES {
             break;
@@ -975,6 +982,9 @@ fn spawn_bias_variants(sm: &mut SelfModel, count: u8) {
         let parent_idx = (sm.learned_bias_rotation as usize) % sm.learned_biases.len();
         let child = perturb_child(&sm.learned_biases[parent_idx]);
         sm.learned_biases.push(child);
+    }
+    if sm.learned_biases.len() != before {
+        sm.pool_generation = sm.pool_generation.saturating_add(1);
     }
 }
 
@@ -1813,6 +1823,13 @@ pub fn check_rule_regression(sm: &mut SelfModel) {
 
 /// Record a motor output to an audience member. Updates audience model.
 pub fn record_audience_output(sm: &mut SelfModel, audience_id: &str, message: &str, domain: &str) {
+    let embedding = (message.len() > 10).then(|| crate::embed::embed_text(message).ok()).flatten();
+    record_audience_output_with_embedding(sm, audience_id, message, domain, embedding);
+}
+
+pub(crate) fn record_audience_output_with_embedding(
+    sm: &mut SelfModel, audience_id: &str, message: &str, domain: &str, embedding: Option<Vec<f32>>,
+) {
     sm.active_audience_id = Some(audience_id.to_string());
     let audience = sm.audience_model.entry(audience_id.to_string())
         .or_insert_with(|| AudienceBeliefs::new(audience_id));
@@ -1826,10 +1843,9 @@ pub fn record_audience_output(sm: &mut SelfModel, audience_id: &str, message: &s
         if audience.topics_discussed.len() > 20 { audience.topics_discussed.remove(0); }
     }
 
-    if message.len() > 10
-        && let Ok(emb) = crate::embed::embed_text(message) {
-            audience.last_context_embedding = Some(emb);
-        }
+    if let Some(embedding) = embedding {
+        audience.last_context_embedding = Some(embedding);
+    }
 
     if !domain.is_empty() {
         let knowledge = audience.estimated_knowledge.entry(domain.to_string()).or_insert(0.0);
@@ -1857,6 +1873,15 @@ pub fn record_audience_output(sm: &mut SelfModel, audience_id: &str, message: &s
 
 /// Record a response from an audience member. Compares expected vs actual — ToM prediction error.
 pub fn record_audience_response(sm: &mut SelfModel, audience_id: &str, response: &str) -> Option<Noticing> {
+    let embedding = sm.audience_model.get(audience_id)
+        .and_then(|audience| audience.last_context_embedding.as_ref())
+        .and_then(|_| crate::embed::embed_text(response).ok());
+    record_audience_response_with_embedding(sm, audience_id, response, embedding.as_deref())
+}
+
+pub(crate) fn record_audience_response_with_embedding(
+    sm: &mut SelfModel, audience_id: &str, response: &str, embedding: Option<&[f32]>,
+) -> Option<Noticing> {
     let audience = sm.audience_model.entry(audience_id.to_string())
         .or_insert_with(|| AudienceBeliefs::new(audience_id));
 
@@ -1864,11 +1889,8 @@ pub fn record_audience_response(sm: &mut SelfModel, audience_id: &str, response:
     audience.last_interaction = crate::core::now();
     audience.interaction_count += 1;
 
-    if let (Some(last_ctx), Ok(resp_emb)) = (
-        &audience.last_context_embedding,
-        crate::embed::embed_text(response),
-    ) {
-        let sim = crate::embed::cosine_similarity(&resp_emb, last_ctx);
+    if let (Some(last_ctx), Some(resp_emb)) = (&audience.last_context_embedding, embedding) {
+        let sim = crate::embed::cosine_similarity(resp_emb, last_ctx);
         crate::metrics::record_tom_prediction(sim >= 0.4);
         if sim < 0.4 {
             audience.relationship_valence = (audience.relationship_valence - 0.05).max(-1.0);
@@ -2423,6 +2445,18 @@ mod tests {
     }
 
     #[test]
+    fn parser_falls_back_for_reversed_braces_and_ignores_out_of_range_float_casts() {
+        let fallback = CriticAdjustment { plasticity_delta: 0.05, ..Default::default() };
+        assert_eq!(parse_critic_response("} {", &fallback).plasticity_delta, 0.05);
+        let response = r#"{"plasticity_delta":1e100,"bias_deltas":{"0":1e100,"1":0.1},
+            "attention_deltas":{"fallback":-1e100,"valid":4}}"#;
+        let adjustment = parse_critic_response(response, &fallback);
+        assert_eq!(adjustment.plasticity_delta, 0.05);
+        assert_eq!(adjustment.bias_deltas, HashMap::from([(1, 0.1)]));
+        assert_eq!(adjustment.attention_deltas, HashMap::from([("valid".into(), 4.0)]));
+    }
+
+    #[test]
     fn test_parse_critic_response_no_braces() {
         let fallback = CriticAdjustment::default();
         let response = "no braces here";
@@ -2507,12 +2541,12 @@ mod tests {
     fn test_record_audience_response_creates_new_model() {
         let mut sm = test_sm();
         // Audience doesn't exist yet
-        let result = record_audience_response(&mut sm, "user:newcomer", "Hello Julian!");
+        let result = record_audience_response(&mut sm, "user:newcomer", "Hello there!");
 
         // Should create the model with interaction_count=1
         assert!(sm.audience_model.contains_key("user:newcomer"));
         assert_eq!(sm.audience_model["user:newcomer"].interaction_count, 1);
-        assert_eq!(sm.audience_model["user:newcomer"].last_message_received.as_deref(), Some("Hello Julian!"));
+        assert_eq!(sm.audience_model["user:newcomer"].last_message_received.as_deref(), Some("Hello there!"));
         assert!(result.is_none()); // No embedding to compare
     }
 

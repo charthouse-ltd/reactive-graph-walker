@@ -13,6 +13,7 @@ mod embed;
 mod db;
 mod edge_cache;
 mod branching;
+mod finite_json;
 mod consolidation;
 mod graph;
 mod walker;
@@ -65,9 +66,9 @@ struct Args {
     #[arg(long, default_value = "qwen3:14b", env = "EXPRESSION_MODEL")]
     expression_model: String,
 
-    /// Julian's Python backend URL (for motor commands: brain → body)
-    #[arg(long, default_value = "http://localhost:8000", env = "JULIAN_URL")]
-    julian_url: String,
+    /// Backend URL for motor commands
+    #[arg(long, alias = "julian-url", env = "RGW_MOTOR_URL")]
+    motor_url: Option<String>,
 }
 
 #[tokio::main]
@@ -76,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,julian_walker=debug")),
+                .unwrap_or_else(|_| EnvFilter::new("info,rgw=debug")),
         )
         .init();
 
@@ -143,8 +144,10 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("{}:{}", args.host, args.port);
     tracing::info!("Listening on {}", addr);
     tracing::info!("Expression: {} via {}", args.expression_model, args.ollama_url);
-    tracing::info!("Motor cortex: Julian at {}", args.julian_url);
-    api::serve(pool, self_model, &addr, &args.ollama_url, &args.expression_model, &args.julian_url).await?;
+    let motor_url = args.motor_url.filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("JULIAN_URL").ok().filter(|value| !value.trim().is_empty()))
+        .unwrap_or_else(|| "http://localhost:8000".into());
+    api::serve(pool, self_model, &addr, &args.ollama_url, &args.expression_model, &motor_url).await?;
 
     Ok(())
 }

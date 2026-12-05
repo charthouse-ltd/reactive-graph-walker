@@ -66,7 +66,7 @@ async fn state(pool: sqlx::PgPool, mode: CognitiveMode, limits: Limits, model_ur
         self_model,
         ollama_url: model_url.to_string(),
         expression_model: String::new(),
-        julian_url: String::new(),
+        motor_url: String::new(),
         provider: None,
         motor_gate: Arc::new(rgw::motor::MotorGate::new(rgw::motor::MotorMode::Off)),
     })

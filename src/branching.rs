@@ -92,6 +92,7 @@ struct Scout {
     profile: Option<usize>,
     champion_profile: Option<usize>,
     remaining: usize,
+    first_step_reserved: bool,
     step: usize,
     domain: String,
     hops: Vec<Hop>,
@@ -118,6 +119,7 @@ impl Scout {
             profile,
             champion_profile: profile,
             remaining,
+            first_step_reserved: false,
             step: 0,
             domain,
             hops: Vec::new(),
@@ -206,16 +208,12 @@ pub(crate) async fn traverse(
             base,
         ));
     }
-    let mut next_id = queue.len();
+    let root_count = queue.len();
+    let mut next_id = root_count;
+    let mut spawned_nodes = HashSet::new();
     let mut budget = max_steps;
     let now = chrono::Utc::now();
-    let timestamp = now.timestamp() as f64;
-    let refractory_nodes: HashSet<_> = base
-        .mistake_lessons
-        .iter()
-        .filter(|lesson| lesson.expires_at > timestamp)
-        .flat_map(|lesson| lesson.node_ids.iter().copied())
-        .collect();
+    let refractory_nodes = base.refractory_nodes(core::now());
     let approach_domains: HashSet<_> = base
         .working_memory
         .iter()
@@ -223,13 +221,15 @@ pub(crate) async fn traverse(
         .collect();
 
     while let Some(mut scout) = queue.pop_front() {
-        if scout.remaining == 0 || budget == 0 {
+        if scout.remaining == 0 || (budget == 0 && !scout.first_step_reserved) {
             finished.insert(scout.id, scout.finish(&mut collective));
             continue;
         }
         scout.remaining -= 1;
         scout.step += 1;
-        budget -= 1;
+        if !std::mem::take(&mut scout.first_step_reserved) {
+            budget -= 1;
+        }
         let current = *scout.result.path.last().expect("scout has a start node");
         let restart = plan
             .filter(|_| scout.step > 1 && scout.rng.random::<f32>() < crate::seeding::RESTART_PROB);
@@ -275,18 +275,12 @@ pub(crate) async fn traverse(
             .count() as u32;
 
         let from = cache.node(current);
-        let mut evaluated_analogy = None;
         for edge in &edges {
             let node = destination(edge, current);
             let Some(to) = cache.node(node) else {
                 scores.push((edge.edge_type.as_str(), 0.0));
                 continue;
             };
-            if phase == Phase::Wake
-                && matches!(edge.edge_type.as_str(), "analogous_to" | "dream_residue")
-            {
-                evaluated_analogy.get_or_insert_with(|| (node, to.domain.clone()));
-            }
             if phase == Phase::Wake
                 && bias == WalkerBias::Contrarian
                 && (edge.edge_type == "contradicts"
@@ -435,29 +429,21 @@ pub(crate) async fn traverse(
             );
         }
 
-        let spawn_at = match phase {
-            Phase::Wake
-                if matches!(bias, WalkerBias::Curiosity | WalkerBias::Experience)
-                    || scout.generation > 0 =>
-            {
-                if cross_domain && edge.weight >= 0.45 {
-                    Some((node, to.domain.clone()))
-                } else {
-                    evaluated_analogy
-                }
-            }
-            Phase::Rem { .. }
-                if to.access_count <= 2
-                    || to.age_days(now).is_some_and(|days| days > 30)
-                    || edge.emotional_charge.abs() >= 0.65 =>
-            {
-                Some((node, to.domain.clone()))
-            }
-            _ => None,
+        let should_spawn = match phase {
+            Phase::Wake => scout.generation == 0
+                && matches!(bias, WalkerBias::Curiosity | WalkerBias::Experience)
+                && (matches!(edge.edge_type.as_str(), "analogous_to" | "dream_residue" | "verified_bridge")
+                    || (cross_domain && edge.weight >= 0.45)),
+            Phase::Rem { .. } => to.access_count <= 2
+                || to.age_days(now).is_some_and(|days| days > 30)
+                || edge.emotional_charge.abs() >= 0.65,
         };
-        if let Some((child_node, domain)) = spawn_at
+        if should_spawn
             && scout.remaining > 0
             && scout.generation < max_generation
+            && !collective.vetoed_edges.contains(&edge.id)
+            && !collective.vetoed_nodes.contains(&node)
+            && !spawned_nodes.contains(&node)
         {
             let biases: &[_] = match phase {
                 Phase::Wake => &[WalkerBias::Analytical, WalkerBias::Contrarian],
@@ -468,6 +454,8 @@ pub(crate) async fn traverse(
             };
             let child_steps = scout.remaining.div_ceil(2);
             let slots = if next_id + biases.len() <= max_walkers && budget >= biases.len() {
+                spawned_nodes.insert(node);
+                budget -= biases.len();
                 biases
             } else {
                 &[]
@@ -475,17 +463,18 @@ pub(crate) async fn traverse(
             for (slot, &bias) in slots.iter().enumerate() {
                 let mut child = Scout::new(
                     next_id,
-                    (child_node, bias, None),
+                    (node, bias, None),
                     child_seed(scout.seed, scout.step, slot),
                     child_steps,
-                    domain.clone(),
-                    &scout.model,
+                    to.domain.clone(),
+                    base,
                 );
                 child.generation = scout.generation + 1;
                 child.root_lineage_id = scout.root_lineage_id;
                 child.champion_profile = scout.champion_profile;
-                collective.transition("", &domain);
-                collective.arrive(child_node, next_id);
+                child.result.depths[0] = depth;
+                child.first_step_reserved = true;
+                collective.transition("", &to.domain);
                 queue.push_back(child);
                 next_id += 1;
             }
@@ -498,7 +487,9 @@ pub(crate) async fn traverse(
     }
     Ok(Session {
         pool_generation: base.pool_generation,
-        trails: finished.into_values().collect(),
+        trails: finished.into_iter()
+            .filter_map(|(id, trail)| (id < root_count || !trail.hops.is_empty()).then_some(trail))
+            .collect(),
         collective,
     })
 }
@@ -506,6 +497,52 @@ pub(crate) async fn traverse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outcome_feedback_penalizes_eligible_hops_and_preserves_fitness_statistics() {
+        use crate::consolidation::{ErrorKind, TraceRing};
+
+        let mut model = SelfModel::new();
+        let mut scout = Scout::new(0, (1, WalkerBias::Curiosity, Some(0)), 0, 0, String::new(), &model);
+        for (edge_id, from, to, edge_type, cross_domain) in [
+            (1, 1, 2, "related", false),
+            (2, 2, 3, "analogous_to", false),
+            (3, 3, 4, "related", true),
+            (4, 4, 5, "contradicts", true),
+            (5, 5, 6, "related", true),
+            (6, 6, 7, "related", true),
+        ] {
+            scout.hops.push(Hop {
+                edge_id, from, to, edge_type: edge_type.into(), cross_domain,
+                profile: Some(0), domain: "example".into(), grounded: true,
+            });
+        }
+        let mut collective = WalkerCollective::new();
+        collective.vetoed_edges.insert(5);
+        collective.vetoed_nodes.insert(7);
+        let session = Session {
+            pool_generation: model.pool_generation,
+            trails: vec![scout.finish(&mut collective)],
+            collective,
+        };
+        let mut ring = TraceRing::default();
+        let id = uuid::Uuid::from_u128(2);
+        ring.register(id, Some(&session), &[]);
+        let trace = ring.get(id).unwrap();
+        let failure = |nodes: &[i32]| trace.feedback(false, String::new(), Some(ErrorKind::OperatorReject), nodes, 100.0);
+        assert_eq!(trace.feedback(true, String::new(), None, &[], 100.0).edge_ids, vec![1, 2, 3]);
+        let explicit = failure(&[1]);
+        assert_eq!(explicit.edge_ids, vec![1]);
+        assert_eq!(explicit.lesson.unwrap().node_ids, vec![1]);
+        let cautious = failure(&[]);
+        assert_eq!(cautious.edge_ids, vec![2, 3]);
+        assert!(cautious.lesson.as_ref().unwrap().node_ids.is_empty());
+        model.learned_biases[0].scorecard.fitness = 0.5;
+        model.learned_biases[0].scorecard.fitness_mean = 0.4;
+        trace.apply(cautious, &mut model, 100.0);
+        assert!((model.learned_biases[0].scorecard.fitness - 0.44).abs() < 1e-6);
+        assert_eq!(model.learned_biases[0].scorecard.fitness_mean, 0.4);
+    }
 
     #[test]
     fn children_share_their_roots_consensus_vote() {

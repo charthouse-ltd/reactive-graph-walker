@@ -58,10 +58,12 @@ impl TraceRing {
                 let allowed = !session.collective.vetoed_edges.contains(&hop.edge_id)
                     && !session.collective.vetoed_nodes.contains(&hop.to)
                     && !session.collective.vetoed_nodes.contains(&hop.from);
-                if hop.cross_domain && hop.edge_type != "contradicts" && allowed {
-                    bridges.insert((hop.from.min(hop.to), hop.from.max(hop.to)));
+                if allowed && hop.edge_type != "contradicts" {
+                    if hop.cross_domain {
+                        bridges.insert((hop.from.min(hop.to), hop.from.max(hop.to)));
+                    }
+                    hops.push(hop.clone());
                 }
-                hops.push(hop.clone());
             }
         }
         self.0.push_back(EligibilityTrace {
@@ -109,11 +111,18 @@ impl EligibilityTrace {
         let targeted: Vec<_> = self
             .hops
             .iter()
-            .filter(|hop| success || offending.is_empty() || offending.contains(&hop.to))
+            .filter(|hop| {
+                success || if offending.is_empty() {
+                    hop.cross_domain || hop.edge_type == "analogous_to"
+                } else {
+                    offending.contains(&hop.to) || offending.contains(&hop.from)
+                }
+            })
             .collect();
         let node_ids = targeted
             .iter()
-            .map(|hop| hop.to)
+            .flat_map(|hop| [hop.from, hop.to])
+            .filter(|node| offending.contains(node))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -162,12 +171,12 @@ impl EligibilityTrace {
                 let profiles: BTreeSet<_> = self
                     .hops
                     .iter()
-                    .filter(|hop| lesson.node_ids.contains(&hop.to))
+                    .filter(|hop| feedback.edge_ids.contains(&hop.edge_id))
                     .filter_map(|hop| hop.profile)
                     .collect();
                 for index in profiles {
                     if let Some(bias) = model.learned_biases.get_mut(index) {
-                        bias.scorecard.fitness_mean = (bias.scorecard.fitness_mean - 0.06).max(0.0);
+                        bias.scorecard.fitness -= 0.06;
                     }
                 }
             }

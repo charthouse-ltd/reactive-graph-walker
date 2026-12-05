@@ -1,4 +1,4 @@
-//! Motor callbacks use Julian's existing episode schema and the real HTTP router.
+//! Motor callbacks use the existing episode schema and the real HTTP router.
 mod common;
 
 use axum::{
@@ -44,7 +44,7 @@ async fn state(pool: sqlx::PgPool) -> Arc<AppState> {
         motor_gate: gate,
         ollama_url: String::new(),
         expression_model: String::new(),
-        julian_url: String::new(),
+        motor_url: String::new(),
         provider: None,
     })
 }

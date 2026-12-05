@@ -1,10 +1,10 @@
 # RGW — Reactive Graph Walker
 
-RGW traverses Julian's PostgreSQL memory graph with parallel Rust walkers, maintains a persistent self-model, and can use an LLM to express the result. One process owns one self-model. Julian owns memory documents, embeddings and database migrations.
+RGW traverses a PostgreSQL memory graph with parallel Rust walkers, maintains a persistent self-model, and can use an LLM to express the result. One process owns one self-model. The host application owns memory documents, embeddings and database migrations.
 
 ## Running
 
-Requires Rust 1.88+, PostgreSQL with pgvector, and Julian's schema. The embedding model may download on first startup.
+Requires Rust 1.88+, PostgreSQL with pgvector, and a compatible host schema. The embedding model may download on first startup.
 
 ```sh
 export DATABASE_URL='postgresql://test-user:test-password@127.0.0.1:5432/test-db'
@@ -76,14 +76,14 @@ Every command receives a UUID `correlation_id`, exposed on its proposal and insi
 
 Outbound authentication is optional and separate from inbound API keys:
 
-- `RGW_JULIAN_BEARER` sends `Authorization: Bearer …`.
-- `RGW_JULIAN_KEY` sends `X-RGW-Key: …`.
-- Both may be configured; neither is sent by default. Julian must support the chosen header.
+- `RGW_MOTOR_BEARER` sends `Authorization: Bearer …`.
+- `RGW_MOTOR_KEY` sends `X-RGW-Key: …`.
+- Both may be configured; neither is sent by default. The motor backend must support the chosen header.
 - In `live` or `propose` mode with neither set, startup logs one warning. It does not refuse to start.
 
 A command counts as sent on a 2xx response, except when the JSON body carries an explicit `"status"` of `"error"` or `"unknown"` (the backend had no handler, or the handler raised). Those are recorded as a failed send; tools report failure and an approved proposal becomes `approved_send_failed`. Any other body, including `"status": "skipped"`, keeps the 2xx meaning.
 
-Julian's existing callback and the shorter `/outcomes` route accept:
+The motor callback and the shorter `/outcomes` route accept:
 
 ```json
 {
@@ -94,7 +94,7 @@ Julian's existing callback and the shorter `/outcomes` route accept:
 }
 ```
 
-`success` and `lesson` are optional. The UUID must be non-nil; outcome must contain 1–500 characters and lesson at most 500. Accepted callbacks return 202. Both routes write on the request to Julian's existing `rgw_episodes` table, using `kind = source_type = 'motor_outcome'` and `source_ref = correlation_id`. The existing unique provenance constraint makes repeats update one episode. `headline` contains the outcome; `detail` is JSON containing `correlation_id`, `outcome`, nullable `success` and `lesson`, `origin`, `received_at` (Unix seconds), and `reflected` (learning receipt). `occurred_at` tracks the latest callback in UTC; `created_at` retains the original insert time. No new table or Alembic migration is required.
+`success` and `lesson` are optional. The UUID must be non-nil; outcome must contain 1–500 characters and lesson at most 500. Accepted callbacks return 202. Both routes write on the request to the existing `rgw_episodes` table, using `kind = source_type = 'motor_outcome'` and a persona-scoped `source_ref` (the default persona retains the UUID as its source reference). The existing unique provenance constraint makes repeats update one episode. `headline` contains the outcome; `detail` is JSON containing `correlation_id`, `outcome`, nullable `success` and `lesson`, `origin`, `received_at` (Unix seconds), and `reflected` (learning receipt). `occurred_at` tracks the latest callback in UTC; `created_at` retains the original insert time. No new table or Alembic migration is required.
 
 `origin` records the server's action, domain and target only after a command is actually sent: a `live` send succeeds or a `propose` proposal becomes `approved_sent`. Previously persisted outcome metadata remains available on later callbacks even after restart or eviction from the inspection ring. Unknown or unsent correlation IDs, including shadowed, pending, rejected, expired, or send-failed commands, return 404 and are never inserted into `rgw_episodes`. Sent origins and proposals remain process-local: a first callback after restart may therefore be unknown unless an outcome was already persisted. Callback bodies cannot supply trusted origin metadata.
 
@@ -108,9 +108,9 @@ The learning receipt is committed before reflection, while self-state retains it
 
 ## Wake and sleep consolidation
 
-Autonomous `POST /walk` uses four root walkers by default. Exploratory walkers can launch Analytical and Contrarian children at a bridge or analogy. The session shares node pheromones, live domain occupancy, bridge beacons, and inhibitory vetoes. Wake caps at 12 walkers, 48 steps, two child generations, and 12 lazy neighborhood loads. Two independent root lineages can reinforce an existing grounded edge by 0.015 when no Contrarian veto applies.
+Autonomous `POST /walk` uses four root walkers by default. Exploratory walkers can launch Analytical and Contrarian children at a bridge or analogy. The session shares node pheromones, live domain occupancy, bridge beacons, and inhibitory vetoes. Wake caps at 12 walkers, 48 steps, one child generation, and 12 lazy neighborhood loads. Two independent root lineages can reinforce an existing grounded edge by 0.015 when no Contrarian veto applies.
 
-Each walk returns an `eligibility_trace_id`. Send an explicit verification result to `POST /outcomes` or `POST /diverger/outcome` within two hours. Both routes accept `trace_id` and `correlation_id`. Traces live in a bounded in-memory ring and expire on restart. Successful callbacks add 0.05 to traced edges and can establish a `verified_bridge` at 0.35. Failed callbacks with an `error_kind` apply targeted LTD of 0.06 with a 0.05 floor. An omitted `offending_node_ids` list targets the entire trace. The first accepted result is recorded once. Recent mistake lessons inhibit Contrarian traversal for 72 hours and stay out of recall.
+Each walk returns an `eligibility_trace_id`. Send an explicit verification result to `POST /outcomes` or `POST /diverger/outcome` within two hours. Both routes accept `trace_id` and `correlation_id`. Traces live in a bounded in-memory ring and expire on restart. Successful callbacks add 0.05 to traced edges and can establish a `verified_bridge` at 0.35. Failed callbacks with an `error_kind` apply targeted LTD of 0.06 with a 0.05 floor. An omitted `offending_node_ids` list targets cross-domain and analogy hops and records a domain-level lesson. The first accepted result is recorded once. Recent mistake lessons inhibit Contrarian traversal for 72 hours and stay out of recall.
 
 ```json
 {"trace_id":"00000000-0000-0000-0000-000000000001","success":false,"error_kind":"temporal_place_bleed","offending_node_ids":[42]}
@@ -122,9 +122,9 @@ Autonomous sleep runs via `POST /dream` or an enabled daily schedule at 03:30 in
 
 1. NREM downscales stale associative edges by 1.5%, prunes exhausted edges, protects chronological and verified edges, and settles arousal.
 2. REM explores read-only with 24 roots, up to 128 walkers, 600 steps, and 64 lazy loads. Seeded noise and a weak-edge boost encourage exploration. It ranks up to ten candidate bridges using distance, dormancy, tension, and node degree.
-3. Cortical verification checks local contradictions, grounded text, and stored embedding cosine. It can write four `analogous_to` edges at 0.22 and retain two thematic residues for 24 hours. Successful publication feedback using an outcome of the form `published:<id>` consumes the residues supplied with the walk.
+3. Cortical verification checks contradictions, chronology, grounded text, and stored embedding cosine. It can write four `analogous_to` edges at 0.22 and retain two thematic residues for 24 hours. Successful publication feedback using an outcome of the form `published:<id>` consumes the residues supplied with the walk.
 
-Walker context labels lived episodes, archival flashbacks, reading notes, and metaphors. Excluded sources and disallowed personas are filtered before graph traversal. Each `RGW_PERSONA_ID` stores its own self-model row and can bootstrap from the legacy unscoped row. Compliant walks use deterministic traversal with frozen consolidation, and Compliant sleep is disabled. A seed or `RGW_DETERMINISTIC=1` also disables automatic Wake reinforcement so repeated traversal can use the same graph snapshot.
+Walker context labels lived episodes, archival flashbacks, reading notes, and metaphors. Excluded sources and disallowed personas are filtered before graph traversal. Each `RGW_PERSONA_ID` stores its snapshot at `rgw_self_model:<persona_id>` and the previous snapshot at `rgw_self_model:<persona_id>:prev`. The default persona can bootstrap from the legacy unscoped row. Compliant walks use deterministic traversal with frozen consolidation, and Compliant sleep is disabled. A seed or `RGW_DETERMINISTIC=1` also disables automatic Wake reinforcement so repeated traversal can use the same graph snapshot.
 
 See [the legacy dream edge migration](docs/migrate-dream-insights.sql) for optional cleanup of existing installations.
 
@@ -140,18 +140,20 @@ See [the legacy dream edge migration](docs/migrate-dream-insights.sql) for optio
 | `RGW_COGNITIVE_MODE` | `compliant` | `compliant` or `autonomous`; invalid values stop startup |
 | `RGW_DREAM_ENABLED` | `false` | Schedule autonomous sleep at 03:30 local time |
 | `RGW_CRITIC_APPLY` | `false` | Allow critic mutations; autonomous selection-live/rule-trials-live stages also enable application |
+| `RGW_CRITIC_LLM_ENABLED` | `false` | Enable the LLM critic for autonomous walks |
 | `RGW_CRITIC_LLM_INTERVAL` | `50` | Periodic LLM critic calibration interval |
 | `RGW_MOTOR_MODE` | `shadow` | `off`, `shadow`, `propose`, `live` |
-| `JULIAN_URL` | `http://localhost:8000` | Diverger motor target |
-| `RGW_MOTOR_URL` | unset | Motor tool target |
-| `RGW_JULIAN_BEARER` | unset | Outgoing Bearer credential, for both motor targets |
-| `RGW_JULIAN_KEY` | unset | Outgoing X-RGW-Key credential, for both motor targets |
+| `RGW_MOTOR_URL` | `http://localhost:8000` | Motor backend URL, also set by `--motor-url` |
+| `RGW_MOTOR_BEARER` | unset | Outgoing Bearer credential, for both motor targets |
+| `RGW_MOTOR_KEY` | unset | Outgoing X-RGW-Key credential, for both motor targets |
 | `RGW_TENSION_MODE` | `observe` | `off`, `observe`, `brakes`, `live` |
 | `RGW_SEED_MODE` | `query` | `fixed`, `shadow`, `query` |
 | `RGW_EVAL` | off | `1` enables per-request evaluation arms |
 | `RGW_DETERMINISTIC` | off | `1` enables deterministic walker execution |
 | `RGW_NARRATIVE_EXCLUDE_SOURCE_TYPES` | built-in private-source exclusions | Comma-separated source types excluded from graph reads |
-| `RGW_ALLOWED_PERSONAS` | unset | Optional comma-separated allowlist of graph personas |
+| `RGW_ALLOWED_PERSONAS` | unset | Optional comma-separated allowlist of named graph personas. Unattributed nodes remain visible. |
+| `RGW_EXCLUDED_PERSONAS` | unset | Comma-separated exclusions for specific persona tags |
+| `RGW_MIGRATE_LEGACY_SELF_MODEL` | unset | Set to `1` to import the unscoped self-model into a new persona |
 | `RGW_PERSONA_ID` | `default` | Self-model persistence namespace |
 | `WALKER_HOST` / `WALKER_PORT` | `127.0.0.1` / `11435` | Bind address |
 | `WALKER_THREADS` | `0` | Auto-detect CPU threads |
@@ -159,11 +161,11 @@ See [the legacy dream edge migration](docs/migrate-dream-insights.sql) for optio
 | `DEEPSEEK_API_KEY` | unset | Cloud expression credential |
 | `DEEPSEEK_MODEL` / `DEEPSEEK_REASONER_MODEL` | `deepseek-chat` / `deepseek-reasoner` | Cloud models |
 | `RGW_MAX_CONCURRENT_WALKS` | `2` | Shared HTTP cap: walk, chat (including bypass), benchmark and dream |
-| `RGW_MAX_CONCURRENT_WORK` | `2` | Shared HTTP cap: signal embedding, tools and motor approval |
+| `RGW_MAX_CONCURRENT_WORK` | `2` | Shared HTTP cap: signal embedding, tools, motor approval, and stats and recall reads |
 | `RGW_MAX_CONCURRENT_MAINTENANCE` | `1` | Shared HTTP cap: prune, music generation and speech |
 | `RGW_MAX_CONCURRENT_BENCHMARKS` | `1` | Additional benchmark cap; also occupies a walk slot |
 | `RGW_RATE_LIMIT_RPS` | `10` | Tokens refilled per second per key |
-| `RGW_RATE_LIMIT_BURST` | `30` | Token capacity; one token per authenticated POST attempt |
+| `RGW_RATE_LIMIT_BURST` | `30` | Token capacity; one token per authenticated POST and stats or recall read |
 | `RGW_RATE_LIMIT_CLIENTS` | `1024` | Maximum retained key/client buckets |
 | `RGW_MAX_WALKERS` | `8` | Maximum walkers per HTTP walk/chat/benchmark |
 | `RGW_MAX_STEPS` | `32` | Maximum steps per HTTP walk/chat/benchmark |
@@ -195,17 +197,17 @@ Walk and chat counts clamp to `1..=RGW_MAX_WALKERS` and `1..=RGW_MAX_STEPS` befo
 
 Every diverger energy-map insertion is bounded, including notification endpoints, startup seeds and exploration pulses. Nonpositive IDs and new IDs arriving at capacity are dropped; retained IDs continue receiving updates. Entries are not evicted to admit new IDs, so this cap may need tuning for the graph size. Notification acceptance still means queued, not guaranteed activation.
 
-The new configuration values are positive integers, read once at startup; zero, malformed or out-of-range values stop startup without echoing their contents. Defaults accommodate Julian's current 4-walker/5-step calls (including 2/3 callers), 500-character stimuli, 2,000-character bridge content and up to five recall notifications. The client accepts arbitrary `context` objects, so unusually large custom contexts remain subject to the body ceiling.
+The new configuration values are positive integers, read once at startup; zero, malformed or out-of-range values stop startup without echoing their contents. Defaults accommodate 4-walker/5-step calls (including 2/3 callers), 500-character stimuli, 2,000-character bridge content and up to five recall notifications. The client accepts arbitrary `context` objects, so unusually large custom contexts remain subject to the body ceiling.
 
 `/metrics` exposes cumulative `admission_concurrency_rejected`, `admission_rate_rejected`, `admission_body_rejected` and `admission_energy_rejected` counters, without key or client labels.
 
 ## Schema contract and tests
 
-Julian's Alembic migrations remain authoritative. RGW does not migrate production databases. `RGW_SCHEMA_CONTRACT = "julian-rgw-1"` identifies the subset checked by readiness, not an entire Julian migration revision.
+The host application's migrations define the schema. RGW checks its required subset at readiness using `RGW_SCHEMA_CONTRACT`.
 
-Required tables are `memory_vectors` (including `document` and `embedding vector(768)`), `memory_edges`, `runtime_settings` (`value TEXT`, `description`, `category`), and `rgw_episodes`. `tests/schema.sql` mirrors the relevant Julian baseline and episode migration, including NOT NULL columns and cascading edge foreign keys. ORM-only defaults are deliberately absent. Optional knowledge grounding reads `knowledge_vectors`.
+Required tables are `memory_vectors` (including `document` and `embedding vector(768)`), `memory_edges`, `runtime_settings` (`value TEXT`, `description`, `category`), and `rgw_episodes`. `tests/schema.sql` mirrors the relevant schema baseline and episode migration, including NOT NULL columns and cascading edge foreign keys. ORM-only defaults are deliberately absent. Optional knowledge grounding reads `knowledge_vectors`.
 
-The `memory_store` tool and legacy `db::create_memory_node` fail cleanly: node creation must go through Julian's content/embedding pipeline.
+The `memory_store` tool and legacy `db::create_memory_node` fail cleanly: node creation must go through the host application's content and embedding pipeline.
 
 For a disposable local PostgreSQL instance only:
 

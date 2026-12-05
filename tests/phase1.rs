@@ -64,7 +64,7 @@ async fn readiness_rejects_missing_tables_columns_and_wrong_settings_type() -> a
 }
 
 #[tokio::test]
-async fn julian_node_ownership_and_foreign_keys_are_enforced() -> anyhow::Result<()> {
+async fn host_node_ownership_and_foreign_keys_are_enforced() -> anyhow::Result<()> {
     let pool = common::fixture::fixture_pool("phase1_ownership").await?;
     assert!(rgw::db::create_memory_node(&pool, "test", "test", &[], 1.0, 0.0, 0.0).await.is_err());
     assert!(sqlx::query("INSERT INTO memory_vectors (document) VALUES ('test')").execute(&pool).await.is_err());

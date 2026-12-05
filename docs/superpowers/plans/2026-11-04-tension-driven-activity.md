@@ -428,11 +428,11 @@ with `pub enum Feedback { None, WouldEnqueue, WouldDrop(WouldHave), Enqueue(u32,
 - [ ] **Step 2: Run to verify failure.** `cargo test --lib diverger::feedback_decision` — Expected: compile error.
 - [ ] **Step 3: Implement** `decide_feedback`, use it in the walk task, wire the stats endpoint, add the README subsection.
 - [ ] **Step 4: Run to verify pass.** `cargo test` green; `cargo clippy --quiet 2>&1 | grep -c '^warning'` ≤ 57.
-- [ ] **Step 5: Manual verification** against the local Julian graph (exact commands):
+- [ ] **Step 5: Manual verification** against the disposable local graph (exact commands):
 
 ```bash
 # observe (default): must log would-fire and never emit
-DATABASE_URL='postgresql:///rgw_julian?host=/tmp' RGW_API_KEY=$(cat "$SCR/ab/rgw_key") RGW_MOTOR_MODE=off WALKER_PORT=11438 RUST_LOG=info ./target/debug/rgw > /tmp/rgw_obs.log 2>&1 &
+DATABASE_URL='postgresql:///rgw_test?host=/tmp' RGW_API_KEY=$(cat "$SCR/ab/rgw_key") RGW_MOTOR_MODE=off WALKER_PORT=11438 RUST_LOG=info ./target/debug/rgw > /tmp/rgw_obs.log 2>&1 &
 # fire 3 walks, then:
 curl -s -H "X-RGW-Key: $KEY" http://127.0.0.1:11438/diverger | python3 -c "import json,sys; t=json.load(sys.stdin)['tension']; print(t['mode'], t['pulses_would_fire'], t['pulses_fired'], t['brakes_would_have'])"
 grep -c 'would-fire' /tmp/rgw_obs.log      # ≥ 1

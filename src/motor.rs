@@ -31,7 +31,7 @@ use std::time::Duration;
 ///   - tweet:          {"text": "...", "reply_to": "...", "media_ids": [...]}
 ///   - email:          {"to": "...", "subject": "...", "body": "..."}
 ///
-/// The `audience_id` field enables theory of mind: Julian records
+/// The `audience_id` field enables theory of mind: the cognitive engine records
 /// what was said and to whom, building an audience model over time.
 #[derive(Debug, Clone, Serialize)]
 pub struct MotorCommand {
@@ -135,7 +135,7 @@ pub struct Proposal {
     pub created_at: u64,
     /// "diverger" | "tool:<name>"
     pub source: String,
-    /// Server-side target base URL (JULIAN_URL / RGW_MOTOR_URL), never request input.
+    /// Server-side target base URL (RGW_MOTOR_URL), never request input.
     pub target: String,
     pub command: MotorCommand,
     pub status: ProposalStatus,
@@ -520,7 +520,7 @@ pub fn gate() -> &'static MotorGate {
 /// Whether a backend response means the action was taken on.
 ///
 /// A non-2xx is a failure. A 2xx is a failure only when its JSON body carries an
-/// explicit `"status"` of `"error"` or `"unknown"`: Julian's router answers
+/// explicit `"status"` of `"error"` or `"unknown"`: the backend answers
 /// HTTP 200 with `"unknown"` for an action it has no handler for and `"error"`
 /// when the handler raised. Every other body (no JSON, no `status`, or any
 /// other value such as `"ok"` or `"skipped"`) keeps the plain 2xx meaning.
@@ -543,6 +543,18 @@ fn delivery(status: u16, body: &str) -> Result<(), String> {
     ))
 }
 
+pub(crate) fn motor_url() -> String {
+    std::env::var("RGW_MOTOR_URL").or_else(|_| std::env::var("JULIAN_URL")).unwrap_or_default()
+}
+
+pub(crate) fn motor_bearer() -> Option<String> {
+    std::env::var("RGW_MOTOR_BEARER").or_else(|_| std::env::var("RGW_JULIAN_BEARER")).ok()
+}
+
+pub(crate) fn motor_key() -> Option<String> {
+    std::env::var("RGW_MOTOR_KEY").or_else(|_| std::env::var("RGW_JULIAN_KEY")).ok()
+}
+
 /// POST a motor command. Crate-private: only MotorGate calls this.
 /// Returns the HTTP status and body for any HTTP response, or an error string.
 pub(crate) async fn send(
@@ -553,14 +565,14 @@ pub(crate) async fn send(
     if base_url.is_empty() {
         return Err("no motor backend URL configured".into());
     }
-    let bearer = std::env::var("RGW_JULIAN_BEARER").ok();
-    let key = std::env::var("RGW_JULIAN_KEY").ok();
+    let bearer = motor_bearer();
+    let key = motor_key();
     let resp = motor_request(base_url, cmd, timeout, bearer.as_deref(), key.as_deref())
         .send()
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
+    let body = String::from_utf8_lossy(&crate::tools::read_response_body(resp).await?).into_owned();
     Ok((status, body))
 }
 
@@ -942,9 +954,9 @@ mod correlation_tests {
         assert_eq!(gate.snapshot()["pending"][0]["command"]["correlation_id"], correlation.to_string());
         assert_eq!(gate.snapshot()["pending"][0]["correlation_id"], correlation.to_string());
         let request = motor_request("http://127.0.0.1:9", &command, Duration::from_secs(1),
-            Some("test-bearer"), Some("test-julian-key")).build().unwrap();
+            Some("test-bearer"), Some("test-backend-key")).build().unwrap();
         assert_eq!(request.headers()["Authorization"], "Bearer test-bearer");
-        assert_eq!(request.headers()["X-RGW-Key"], "test-julian-key");
+        assert_eq!(request.headers()["X-RGW-Key"], "test-backend-key");
         let body: serde_json::Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
         assert_eq!(body["correlation_id"], correlation.to_string());
     }

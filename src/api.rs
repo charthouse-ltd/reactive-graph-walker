@@ -31,7 +31,7 @@ pub struct AppState {
     pub self_model: std::sync::Arc<tokio::sync::Mutex<SelfModel>>,
     pub ollama_url: String,
     pub expression_model: String,
-    pub julian_url: String,
+    pub motor_url: String,
     /// Intelligent LLM router (local + cloud). If None, falls back to Ollama.
     pub provider: Option<crate::provider::Provider>,
     /// The single gate for outbound motor actions (RGW_MOTOR_MODE).
@@ -128,7 +128,7 @@ pub async fn serve(
     addr: &str,
     ollama_url: &str,
     expression_model: &str,
-    julian_url: &str,
+    motor_url: &str,
 ) -> anyhow::Result<()> {
     let admission = Arc::new(crate::admission::Admission::new(crate::admission::Limits::from_env()?));
     let (self_model, persistence) = SelfModelPersistence::start(
@@ -153,14 +153,14 @@ pub async fn serve(
     tracing::info!(motor_mode = motor_gate.mode().as_str(), tension_mode = ?crate::tension::mode(),
         seed_mode = ?crate::seeding::seed_mode(), "Effective graph and motor modes");
     if crate::motor::missing_send_credential(motor_gate.mode(),
-        std::env::var("RGW_JULIAN_BEARER").ok().as_deref(), std::env::var("RGW_JULIAN_KEY").ok().as_deref()) {
+        crate::motor::motor_bearer().as_deref(), crate::motor::motor_key().as_deref()) {
         tracing::warn!(motor_mode = motor_gate.mode().as_str(),
-            "[motor] This mode can send, but neither RGW_JULIAN_BEARER nor RGW_JULIAN_KEY is set; \
+            "[motor] This mode can send, but neither RGW_MOTOR_BEARER nor RGW_MOTOR_KEY is set; \
              a backend that requires authentication will reject every motor command");
     }
 
-    // Create the Diverger with shared self-model + Julian URL for motor commands
-    let diverger = Diverger::with_energy_limit(pool.clone(), self_model.clone(), julian_url, admission.limits.energy_nodes);
+    // Create the Diverger with shared self-model + motor URL for motor commands
+    let diverger = Diverger::with_energy_limit(pool.clone(), self_model.clone(), motor_url, admission.limits.energy_nodes);
     if let Some(e) = &tension_engine {
         e.attach_inbox(diverger.stimulus_sender());
         e.attach_energy_view(diverger.energy_view());
@@ -197,7 +197,7 @@ pub async fn serve(
         self_model,
         ollama_url: ollama_url.to_string(),
         expression_model: expression_model.to_string(),
-        julian_url: julian_url.to_string(),
+        motor_url: motor_url.to_string(),
         provider,
         motor_gate: motor_gate.clone(),
     });
@@ -314,16 +314,12 @@ async fn require_auth(req: Request, next: Next) -> Result<Response, StatusCode> 
     Ok(next.run(req).await)
 }
 
-/// Length-checked constant-time byte comparison (avoids token-timing leaks).
+/// Compare fixed-size key digests in constant time.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+
+    bool::from(Sha256::digest(a).ct_eq(&Sha256::digest(b)))
 }
 
 /// GET /health
@@ -474,19 +470,25 @@ async fn walk(
     )
     .await.map_err(|e| { tracing::error!(%e, "walk failed"); (StatusCode::INTERNAL_SERVER_ERROR, "walk failed") })?;
 
-    // Prompt-ready narrative for the caller's LLM. Measured 2026-11-04 on the
-    // Julian graph: injecting this beat no-context (61% vs 50%) while the old
-    // one-liner callers synthesised from action/novelty did not (45%).
+    if let Some(session) = &session {
+        state.diverger.suppress_walk_seeds(session);
+    }
     output.walker_context = walker::format_walk_narrative(&output, &state.pool).await;
 
-    let mut residues = self_model.lock().await.dream_residues.clone();
+    let (mut residues, mut suppressed) = {
+        let model = self_model.lock().await;
+        (model.dream_residues.clone(), model.refractory_nodes(crate::core::now()))
+    };
+    if let Some(session) = &session {
+        suppressed.extend(session.collective.vetoed_nodes.iter().copied());
+    }
     if session.is_some() && !residues.is_empty() {
         let ids: Vec<_> = residues.iter().flat_map(|residue| residue.node_ids.iter().copied()).collect();
         let visible = crate::db::graph_nodes(&state.pool, &ids, &crate::db::GraphScope::from_env())
             .await.unwrap_or_default().into_iter().map(|node| node.id).collect::<std::collections::HashSet<_>>();
         let now = crate::core::now();
         residues.retain(|residue| residue.expires_at > now
-            && residue.node_ids.len() == 2 && residue.node_ids.iter().all(|id| visible.contains(id)));
+            && residue.node_ids.len() == 2 && residue.node_ids.iter().all(|id| visible.contains(id) && !suppressed.contains(id)));
         residues.truncate(2);
         crate::walker::append_dream_residues(&mut output.walker_context, &residues);
     } else {
@@ -515,7 +517,9 @@ async fn walk(
             .unwrap_or(50);
         let periodic = sm.critic_sessions_since_llm > interval
             && diagnosis.primary_diagnosis != crate::metacog::DiagnosisLabel::Rest;
-        if session.is_none() && crate::metacog::critic_enabled(&sm) && (escalate || periodic)
+        if sm.mode == CognitiveMode::Autonomous
+            && std::env::var("RGW_CRITIC_LLM_ENABLED").is_ok_and(|value| matches!(value.as_str(), "1" | "true"))
+            && (escalate || periodic)
             && let Some(ref provider) = state.provider {
                 let summary = crate::metacog::build_session_summary(&output, &walker_results, &sm);
                 let (system, user) = crate::metacog::build_critic_llm_prompt(&diagnosis, &summary);
@@ -745,25 +749,7 @@ async fn set_selection_stage(
 }
 
 fn spawn_bias_variants_api(sm: &mut SelfModel, count: u8) {
-    const MAX_LEARNED_BIASES: usize = 16;
-
-    for _ in 0..count {
-        if sm.learned_biases.len() >= MAX_LEARNED_BIASES {
-            break;
-        }
-
-        if sm.learned_biases.is_empty() {
-            sm.learned_biases.push(crate::graph::LearnedBias::default());
-        }
-
-        let parent_idx = (sm.learned_bias_rotation as usize) % sm.learned_biases.len();
-        let mut child = sm.learned_biases[parent_idx].clone();
-        child.sessions_learned = 0;
-        child.novelty_seeking = (child.novelty_seeking + 0.08).clamp(0.05, 0.95);
-        child.cross_domain_curiosity = (child.cross_domain_curiosity + 0.06).clamp(0.05, 0.95);
-        child.experience_reliance = (child.experience_reliance - 0.05).clamp(0.05, 0.95);
-        sm.learned_biases.push(child);
-    }
+    crate::metacog::spawn_bias_variants(sm, count);
 }
 
 fn metacog_config_json(sm: &SelfModel) -> serde_json::Value {
@@ -802,13 +788,13 @@ async fn save_self_model_endpoint(
 ///
 /// Lets the audience model populate even though the backends express through
 /// their OWN LLM and never hit `/v1/chat/completions` (where ToM is wired
-/// inline). They call this AFTER posting: `message` is what Julian said, and
+/// inline). They call this AFTER posting: `message` is the posted response, and
 /// optional `response` is the audience's prior reply (drives ToM prediction
 /// error). Without this, A3 would be inert for those consumers.
 #[derive(Deserialize)]
 struct TomRecordRequest {
     audience_id: String,
-    /// What Julian just said to this audience.
+    /// What the agent just said to this audience.
     message: String,
     #[serde(default)]
     domain: String,
@@ -824,14 +810,18 @@ async fn tom_record_endpoint(
     if req.audience_id.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let response = req.response.as_deref().filter(|r| !r.is_empty());
+    let (response_embedding, message_embedding) = crate::openai::audience_embeddings(response, &req.message).await;
     let mut sm = state.self_model.lock().await;
-    // Their prior message is a response to our previous output (ToM prediction error).
-    if let Some(resp) = req.response.as_deref().filter(|r| !r.is_empty())
-        && let Some(n) = crate::metacog::record_audience_response(&mut sm, &req.audience_id, resp)
+    if let Some(resp) = response
+        && let Some(n) = crate::metacog::record_audience_response_with_embedding(
+            &mut sm, &req.audience_id, resp, response_embedding.as_deref())
     {
         sm.noticings.push(n);
+        sm.cap_noticings();
     }
-    crate::metacog::record_audience_output(&mut sm, &req.audience_id, &req.message, &req.domain);
+    crate::metacog::record_audience_output_with_embedding(
+        &mut sm, &req.audience_id, &req.message, &req.domain, message_embedding);
     let interactions = sm
         .audience_model
         .get(&req.audience_id)
@@ -865,14 +855,13 @@ async fn execute_tool_endpoint(
 
     // Feed tool result through self-model
     {
-        let mut sm = state.self_model.lock().await;
         // A motor hold (gate not live) is not a failure.
         let held = result.metadata.get("held").and_then(|v| v.as_bool()) == Some(true);
         let signal = crate::core::Signal::new(
             if result.success { "tool_success" } else if held { "motor_held" } else { "tool_failure" },
             &format!("{}: {}", result.tool, crate::core::safe_truncate(&result.content, 100)),
         ).with_intensity(if result.success { 0.3 } else { 0.2 });
-        crate::core::process(signal, &mut sm);
+        process_signal(&state, signal).await;
     }
 
     let status = if result.success { StatusCode::OK }
@@ -921,13 +910,13 @@ async fn music_midi_endpoint(
         axum::http::StatusCode::OK,
         [
             (axum::http::header::CONTENT_TYPE, "audio/midi"),
-            (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"julian_mood.mid\""),
+            (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"rgw_mood.mid\""),
         ],
         axum::body::Bytes::from(midi),
     )
 }
 
-/// GET /music/prompt — see what MusicGen prompt Julian's mood would produce
+/// GET /music/prompt — see what MusicGen prompt the current mood would produce
 async fn music_prompt_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Json<serde_json::Value> {
@@ -967,13 +956,12 @@ async fn music_generate_endpoint(
     let duration_secs = req.duration_secs.clamp(1, state.admission.limits.music_seconds as u32);
     match crate::music::generate_musicgen(&prompt, duration_secs).await {
         Ok(path) => {
-            // Notify self-model: Julian created music
+            // Notify self-model: the agent created music
             {
-                let mut sm = state.self_model.lock().await;
                 let signal = crate::core::Signal::new("music_created", &format!(
                     "Composed: {}", crate::core::safe_truncate(&prompt, 60)
                 )).with_intensity(0.5);
-                crate::core::process(signal, &mut sm);
+                process_signal(&state, signal).await;
             }
 
             Ok(Json(serde_json::json!({
@@ -984,11 +972,11 @@ async fn music_generate_endpoint(
             })))
         }
         Err(e) => {
-            // Friction: music generation failed
-            {
-                let mut sm = state.self_model.lock().await;
-                crate::friction::motor_friction("music_generate", &e, &mut sm);
-            }
+            let signal = crate::friction::motor_friction_signal("music_generate", &e);
+            let embedding = signal_embedding(&signal).await;
+            let mut sm = state.self_model.lock().await;
+            crate::core::process_with_embedding(signal, &mut sm, embedding);
+            sm.arousal = (sm.arousal + 0.1).min(1.0);
             Err(StatusCode::BAD_GATEWAY)
         }
     }
@@ -1128,23 +1116,27 @@ struct CreateEdgeRequest {
     target_id: i32,
     edge_type: String,
     #[serde(default = "default_weight")]
-    weight: f32,
+    weight: f64,
     #[serde(default)]
-    emotional_charge: f32,
+    emotional_charge: f64,
 }
-fn default_weight() -> f32 { 0.5 }
+fn default_weight() -> f64 { 0.5 }
 
 async fn create_edge_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateEdgeRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !(req.weight.is_finite() && req.emotional_charge.is_finite()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let weight = req.weight.clamp(0.01, 1.0) as f32;
     match db::create_edge(
         &state.pool,
         req.source_id,
         req.target_id,
         &req.edge_type,
-        req.weight,
-        req.emotional_charge,
+        weight,
+        req.emotional_charge.clamp(-1.0, 1.0) as f32,
     ).await {
         Ok(edge_id) => {
             // Notify the Diverger about the new edge
@@ -1152,7 +1144,7 @@ async fn create_edge_endpoint(
                 edge_id,
                 source_id: req.source_id,
                 target_id: req.target_id,
-                delta: req.weight,
+                delta: weight,
                 edge_type: req.edge_type,
             });
             Ok(Json(serde_json::json!({"status": "ok", "edge_id": edge_id})))
@@ -1194,59 +1186,54 @@ struct IngestSignalRequest {
 }
 fn default_intensity() -> f32 { 0.5 }
 
+async fn process_signal(state: &AppState, signal: crate::core::Signal) {
+    let embedding = signal_embedding(&signal).await;
+    let mut sm = state.self_model.lock().await;
+    crate::core::process_with_embedding(signal, &mut sm, embedding);
+}
+
+async fn signal_embedding(signal: &crate::core::Signal) -> Option<Vec<f32>> {
+    if !crate::core::signal_needs_embedding(signal) {
+        return None;
+    }
+    match crate::embed::embed_text_async(&signal.content).await {
+        Ok(embedding) => Some(embedding),
+        Err(error) => {
+            tracing::debug!(%error, "signal embedding unavailable");
+            None
+        }
+    }
+}
+
 async fn ingest_signal_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<IngestSignalRequest>,
 ) -> Json<serde_json::Value> {
     let domain = if req.domain.is_empty() { &req.kind } else { &req.domain };
-
-    // ── Awake driver: content → embedding → find similar nodes → inject energy ──
-    // This is the perception→walk→motor loop: external input activates
-    // matching graph nodes, which cascades to spontaneous walks.
-    let matched_nodes: Vec<(i32, f32)> = if !req.content.is_empty() && req.content.len() > 10 {
-        match crate::embed::embed_text(&req.content) {
-            Ok(embedding) => {
-                match crate::db::find_similar_nodes(&state.pool, &embedding, 5, 0.7).await {
-                    Ok(nodes) => {
-                        for (node_id, similarity, _content) in &nodes {
-                            state.diverger.notify_edge_change(EdgeChange {
-                                edge_id: 0,
-                                source_id: *node_id,
-                                target_id: *node_id, // self-loop: activate the node itself
-                                delta: *similarity * req.intensity,
-                                edge_type: "activated_by".into(),
-                            });
-                        }
-                        tracing::debug!(
-                            "[ingest] Content matched {} nodes (best sim={:.2}), injected energy",
-                            nodes.len(),
-                            nodes.first().map(|(_, s, _)| *s).unwrap_or(0.0)
-                        );
-                        nodes.iter().map(|(id, sim, _)| (*id, (*sim))).collect()
-                    }
-                    Err(e) => {
-                        tracing::debug!("[ingest] find_similar_nodes failed: {}", e);
-                        Vec::new()
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::debug!("[ingest] embed_text failed: {}", e);
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    // ── Self-model update ──
-    let mut sm = state.self_model.lock().await;
-
     let signal = crate::core::Signal::new(&req.kind, &req.content)
         .with_domain(domain)
         .with_intensity(req.intensity.clamp(0.0, 1.0));
-
-    let (output, noticing) = crate::core::process(signal, &mut sm);
+    let embedding = signal_embedding(&signal).await;
+    let mut matched_nodes = Vec::new();
+    if let Some(embedding) = &embedding {
+        match crate::db::find_similar_nodes(&state.pool, embedding, 5, 0.7).await {
+            Ok(nodes) => {
+                for (id, similarity, _) in nodes {
+                    state.diverger.notify_edge_change(EdgeChange {
+                        edge_id: 0,
+                        source_id: id,
+                        target_id: id,
+                        delta: similarity * signal.intensity,
+                        edge_type: "activated_by".into(),
+                    });
+                    matched_nodes.push((id, similarity));
+                }
+            }
+            Err(error) => tracing::debug!(%error, "similar-node lookup failed"),
+        }
+    }
+    let mut sm = state.self_model.lock().await;
+    let (output, noticing) = crate::core::process_with_embedding(signal, &mut sm, embedding);
 
     Json(serde_json::json!({
         "status": "ingested",
@@ -1481,6 +1468,21 @@ mod tests {
         (format!("http://{}", addr), handle)
     }
 
+
+    #[tokio::test]
+    async fn liveness_routes_do_not_enter_admission() {
+        use tower::ServiceExt;
+        let mut state = super::failure_status_tests::state().await;
+        Arc::get_mut(&mut state).unwrap().admission = Arc::new(crate::admission::Admission::new(
+            crate::admission::Limits { body_bytes: 1, ..Default::default() },
+        ));
+        let app = app_router(state);
+        for path in ["/health", "/ready"] {
+            let response = app.clone().oneshot(Request::post(path)
+                .body(axum::body::Body::from("body")).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
+    }
 
     #[tokio::test]
     async fn benchmark_requires_post() {
@@ -1895,7 +1897,7 @@ mod mode_ceiling_tests {
             motor_gate: Arc::new(crate::motor::MotorGate::new(crate::motor::MotorMode::Propose)),
             diverger: Diverger::new(pool.clone(), self_model.clone(), ""),
             pool, self_model, ollama_url: String::new(),
-            expression_model: String::new(), julian_url: String::new(), provider: None,
+            expression_model: String::new(), motor_url: String::new(), provider: None,
         })
     }
 
@@ -1958,6 +1960,7 @@ mod mode_ceiling_tests {
             })] {
                 for chat in [false, true] {
                     let state = state(configured.clone()).await;
+                    let before = serde_json::to_value(&*state.self_model.lock().await).unwrap();
                     let mut body = serde_json::json!({"messages": []});
                     if let Some(requested) = requested {
                         body["rgw_mode"] = serde_json::json!(requested);
@@ -1971,10 +1974,13 @@ mod mode_ceiling_tests {
                     }
                     let sm = state.self_model.lock().await;
                     assert_eq!(sm.mode, configured);
-                    // A lowered mode walks a request-local snapshot; the shared mind learns
-                    // only from walks at its own mode (absent or the same mode).
                     let lowered = requested == Some("compliant") && configured == CognitiveMode::Autonomous;
-                    assert_eq!(sm.total_signals_processed > 0, !lowered, "{configured:?} {requested:?} chat={chat}");
+                    let shared_learns = !(lowered || chat && configured == CognitiveMode::Compliant);
+                    if shared_learns {
+                        assert!(sm.total_signals_processed > 0, "{configured:?} {requested:?} chat={chat}");
+                    } else {
+                        assert_eq!(serde_json::to_value(&*sm).unwrap(), before, "{configured:?} {requested:?} chat={chat}");
+                    }
                 }
             }
         }
@@ -2325,7 +2331,7 @@ mod failure_status_tests {
         let self_model = Arc::new(tokio::sync::Mutex::new(model));
         Arc::new(AppState { admission: Arc::new(crate::admission::Admission::new(Default::default())), diverger: Diverger::new(pool.clone(), self_model.clone(), ""),
             pool, self_model, ollama_url: String::new(), expression_model: String::new(),
-            julian_url: String::new(), provider: None,
+            motor_url: String::new(), provider: None,
             motor_gate: Arc::new(crate::motor::MotorGate::new(crate::motor::MotorMode::Off)) })
     }
 
@@ -2362,7 +2368,7 @@ mod failure_status_tests {
         let (status, body) = readiness(&state.pool).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body.0["ready"], false);
-        assert_eq!(body.0["schema_version"], "julian-rgw-1");
+        assert_eq!(body.0["schema_version"], db::RGW_SCHEMA_CONTRACT);
         assert!(!body.0.to_string().contains("postgresql"));
     }
 }
@@ -2384,8 +2390,7 @@ fn app_router_with_persistence(state: Arc<AppState>, persistence: SelfModelPersi
     // Public probes expose no database errors or connection details.
     let public = Router::new()
         .route("/health", get(health))
-        .route("/ready", get(ready))
-        .route_layer(middleware::from_fn_with_state(state.admission.clone(), crate::admission::admit));
+        .route("/ready", get(ready));
 
     // ── Protected endpoints (always require X-RGW-Key) ──
     // Everything except public probes: introspection AND mutations / actions

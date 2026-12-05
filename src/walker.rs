@@ -560,7 +560,10 @@ pub(crate) async fn try_walk_with_session(
     opts: WalkOptions,
 ) -> anyhow::Result<(WalkOutput, Vec<WalkerResult>, Option<crate::branching::Session>)> {
     use crate::branching::Phase;
-    let mode = self_model.lock().await.mode.clone();
+    let (mode, refractory) = {
+        let model = self_model.lock().await;
+        (model.mode.clone(), model.refractory_nodes(core::now()))
+    };
     let branching = mode == core::CognitiveMode::Autonomous && opts.arm.is_none();
     let n_walkers = if branching { n_walkers.min(Phase::Wake.limits().0) } else { n_walkers };
     let start = Instant::now();
@@ -573,7 +576,7 @@ pub(crate) async fn try_walk_with_session(
 
     // Nearest nodes to the cue, for every kind that is seeded from it. A failed lookup
     // (for example a cue of the wrong dimension) falls back to today's walk.
-    let cands: Vec<crate::seeding::Candidate> = match (kind, opts.cue_embedding.as_deref()) {
+    let mut cands: Vec<crate::seeding::Candidate> = match (kind, opts.cue_embedding.as_deref()) {
         (WalkKind::Fixed, _) | (_, None) => Vec::new(),
         (_, Some(cue)) => match crate::seeding::candidates(pool, cue).await {
             Ok(c) => c,
@@ -584,6 +587,7 @@ pub(crate) async fn try_walk_with_session(
             }
         },
     };
+    cands.retain(|candidate| !refractory.contains(&candidate.id));
     // What the output reports: "query" when the cue decided the result, "shadow" when the
     // mode is shadow and the walk ran as today, "fixed" otherwise.
     let mode_label = match kind {
@@ -652,6 +656,7 @@ pub(crate) async fn try_walk_with_session(
                 .try_get(node)
                 .iter()
                 .map(|e| (if e.source_id == node { e.target_id } else { e.source_id }, e.weight))
+                .filter(|(id, _)| !refractory.contains(id))
                 .collect()
         };
         let ranked = ppr_push(p, planned_steps(steps), &neighbours);
@@ -682,7 +687,7 @@ pub(crate) async fn try_walk_with_session(
     let seeds: Vec<i32> = match &plan {
         Some(p) => p.seeds.iter().map(|s| s.0).collect(),
         None => db::seed_nodes(pool, (n_walkers * 2) as i32).await?,
-    };
+    }.into_iter().filter(|id| !refractory.contains(id)).collect();
 
     if seeds.is_empty() {
         let mut output = empty_output();
@@ -837,7 +842,7 @@ pub(crate) async fn try_walk_with_session(
             for (domain, &count) in &walker_sm.attention_patterns {
                 let delta = count - base_sm.attention_patterns.get(domain).copied().unwrap_or(0.0);
                 if delta > 0.0 {
-                    *sm.attention_patterns.entry(domain.clone()).or_insert(0.0) += delta;
+                    sm.adjust_attention(domain, delta);
                 }
             }
             // Merge structural tracking — add deltas, not absolutes
@@ -953,7 +958,12 @@ pub(crate) async fn try_walk_with_session(
     let walker_results: Vec<WalkerResult> = results.into_iter().map(|(r, _)| r).collect();
 
     // Aggregate results (borrows walker_results, doesn't consume)
-    let mut output = aggregate(pool, &walker_results, walk_ms, start, agreement_metric, session.as_ref()).await;
+    let mut suppressed = self_model.lock().await.refractory_nodes(core::now());
+    suppressed.extend(refractory);
+    if let Some(session) = &session {
+        suppressed.extend(session.collective.vetoed_nodes.iter().copied());
+    }
+    let mut output = aggregate(pool, &walker_results, walk_ms, start, agreement_metric, session.as_ref(), &suppressed).await;
     output.seed_mode = mode_label.to_string();
     if crate::seeding::eval_enabled() {
         output.telemetry.hub_visit_share = hub_visit_share(pool, &walker_results).await;
@@ -1021,7 +1031,7 @@ pub fn integrate_background_walk(shared: &mut SelfModel, base: &SelfModel, walke
         let prev = base.attention_patterns.get(domain).copied().unwrap_or(0.0);
         let delta = count - prev;
         if delta > 0.0 {
-            *shared.attention_patterns.entry(domain.clone()).or_insert(0.0) += delta;
+            shared.adjust_attention(domain, delta);
         }
     }
 
@@ -1157,8 +1167,12 @@ pub fn merge_mass(results: &[WalkerResult]) -> Vec<(i32, f32)> {
             *mass.entry(node).or_insert(0.0) += crate::seeding::MERGE_DISCOUNT.powi(r.depth_at(i) as i32);
         }
     }
-    let mut ranked: Vec<(i32, f32)> = mass.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    rank_mass(mass)
+}
+
+fn rank_mass(mass: HashMap<i32, f32>) -> Vec<(i32, f32)> {
+    let mut ranked: Vec<_> = mass.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     ranked
 }
 
@@ -1170,22 +1184,32 @@ pub fn merge_mass(results: &[WalkerResult]) -> Vec<(i32, f32)> {
 /// at least half of its nodes are among the `RANKED_MAX` best-ranked, which keeps a chain
 /// from wandering off what the walkers agreed on. A node appears in one chain only.
 pub fn context_chains(results: &[WalkerResult], ranked: &[(i32, f32)]) -> Vec<Vec<i32>> {
+    context_chains_excluding(results, ranked, &HashSet::new())
+}
+
+fn context_chains_excluding(
+    results: &[WalkerResult],
+    ranked: &[(i32, f32)],
+    suppressed: &HashSet<i32>,
+) -> Vec<Vec<i32>> {
     let mass: HashMap<i32, f32> = ranked.iter().copied().collect();
     let top: HashSet<i32> = ranked.iter().take(RANKED_MAX).map(|n| n.0).collect();
     let mut candidates: Vec<(f32, Vec<i32>)> = Vec::new();
     for r in results {
         for seg in r.segments() {
-            let mut seen: HashSet<i32> = HashSet::new();
-            let chain: Vec<i32> = seg.iter().copied().filter(|n| seen.insert(*n)).collect();
-            if chain.len() < 2 {
-                continue;
+            for visible in seg.split(|node| suppressed.contains(node)) {
+                let mut seen: HashSet<i32> = HashSet::new();
+                let chain: Vec<i32> = visible.iter().copied().filter(|n| seen.insert(*n)).collect();
+                if chain.len() < 2 {
+                    continue;
+                }
+                let in_top = chain.iter().filter(|n| top.contains(n)).count();
+                if in_top * 2 < chain.len() {
+                    continue;
+                }
+                let total: f32 = chain.iter().map(|n| mass.get(n).copied().unwrap_or(0.0)).sum();
+                candidates.push((total, chain));
             }
-            let in_top = chain.iter().filter(|n| top.contains(n)).count();
-            if in_top * 2 < chain.len() {
-                continue;
-            }
-            let total: f32 = chain.iter().map(|n| mass.get(n).copied().unwrap_or(0.0)).sum();
-            candidates.push((total, chain));
         }
     }
     // Stable sort: equal totals keep walker order.
@@ -1341,6 +1365,63 @@ fn compute_resonance(results: &[WalkerResult]) -> f32 {
     }
 }
 
+#[derive(Default)]
+struct LineageStats {
+    votes: HashMap<i32, usize>,
+    ranked: Vec<(i32, f32)>,
+    domains: HashMap<String, usize>,
+    domain_agreement: f32,
+    cross_domain_hops: usize,
+}
+
+fn lineage_stats(session: &crate::branching::Session, suppressed: &HashSet<i32>) -> LineageStats {
+    let mut mass_by_root = std::collections::BTreeMap::<(usize, i32), f32>::new();
+    let mut visits_by_root = HashMap::<usize, HashSet<(i32, &str)>>::new();
+    let mut bridges = HashSet::new();
+    for trail in &session.trails {
+        let root = trail.root_lineage_id;
+        for (i, &node) in trail.result.path.iter().enumerate().filter(|(_, id)| !suppressed.contains(id)) {
+            let mass = crate::seeding::MERGE_DISCOUNT.powi(trail.result.depth_at(i) as i32);
+            let best = mass_by_root.entry((root, node)).or_default();
+            *best = best.max(mass);
+        }
+        for hop in trail.hops.iter().filter(|hop| !suppressed.contains(&hop.from)
+            && !suppressed.contains(&hop.to) && !session.collective.vetoed_edges.contains(&hop.edge_id)) {
+            if !hop.domain.is_empty() {
+                visits_by_root.entry(root).or_default().insert((hop.to, &hop.domain));
+            }
+            if hop.cross_domain {
+                bridges.insert((root, hop.edge_id));
+            }
+        }
+    }
+
+    let mut stats = LineageStats { cross_domain_hops: bridges.len(), ..Default::default() };
+    let mut mass = HashMap::new();
+    for ((_, node), weight) in mass_by_root {
+        *stats.votes.entry(node).or_default() += 1;
+        *mass.entry(node).or_default() += weight;
+    }
+    stats.ranked = rank_mass(mass);
+
+    let mut dominant = HashMap::<&str, usize>::new();
+    for visits in visits_by_root.values() {
+        let mut per_root = HashMap::<&str, usize>::new();
+        for &(_, domain) in visits {
+            *per_root.entry(domain).or_default() += 1;
+        }
+        if let Some((&domain, _)) = per_root.iter().max_by(|(a, av), (b, bv)| av.cmp(bv).then_with(|| b.cmp(a))) {
+            *dominant.entry(domain).or_default() += 1;
+        }
+        for domain in per_root.into_keys() {
+            *stats.domains.entry(domain.to_owned()).or_default() += 1;
+        }
+    }
+    stats.domain_agreement = dominant.into_values().max().unwrap_or(0) as f32
+        / visits_by_root.len().max(1) as f32;
+    stats
+}
+
 /// Aggregate parallel walker results into structured cognition.
 async fn aggregate(
     pool: &PgPool,
@@ -1349,61 +1430,52 @@ async fn aggregate(
     start: Instant,
     agreement_metric: AgreementMetric,
     session: Option<&crate::branching::Session>,
+    suppressed: &HashSet<i32>,
 ) -> WalkOutput {
     let n = results.len();
     if n == 0 {
         return empty_output();
     }
 
-    // Vote counting + partition + legacy agreement/novelty (pure helper).
-    let VoteStats { mut node_votes, mut consensus, mut divergent, mut blind_spots, mut total_hops, mut agreement, novelty } =
-        vote_stats(results);
-    if let Some(session) = session {
-        let mut lineages: HashMap<i32, HashSet<usize>> = HashMap::new();
-        for trail in &session.trails {
-            for &node in &trail.result.path {
-                lineages.entry(node).or_default().insert(trail.root_lineage_id);
+    let (mut votes, domain_counts, domain_agree, ranked_all, novel_connections) =
+        if let Some(session) = session {
+            let stats = lineage_stats(session, suppressed);
+            let mut consensus: Vec<_> = stats.votes.iter().filter_map(|(&node, &roots)| (roots >= 2).then_some(node)).collect();
+            consensus.sort_by_key(|node| (std::cmp::Reverse(stats.votes[node]), *node));
+            let mut blind_spots: Vec<_> = stats.votes.iter().filter_map(|(&node, &roots)| (roots == 1).then_some(node)).collect();
+            blind_spots.sort_unstable();
+            let nodes = stats.votes.len().max(1) as f32;
+            let votes = VoteStats {
+                agreement: consensus.len() as f32 / nodes,
+                novelty: (stats.cross_domain_hops as f32 / nodes).min(1.0),
+                total_hops: results.iter().map(WalkerResult::hops).sum(),
+                node_votes: stats.votes, consensus, divergent: Vec::new(), blind_spots,
+            };
+            (votes, stats.domains, stats.domain_agreement, stats.ranked, stats.cross_domain_hops)
+        } else {
+            let mut domains = HashMap::new();
+            for domain in results.iter().flat_map(|r| &r.domains_visited) {
+                *domains.entry(domain.clone()).or_insert(0) += 1;
             }
-        }
-        node_votes = lineages.into_iter().map(|(node, roots)| (node, roots.len())).collect();
-        consensus = node_votes.iter().filter_map(|(&node, &roots)|
-            (roots >= 2 && !session.collective.vetoed_nodes.contains(&node)).then_some(node)).collect();
-        consensus.sort_by_key(|node| (std::cmp::Reverse(node_votes[node]), *node));
-        divergent = node_votes.keys().filter(|node| session.collective.vetoed_nodes.contains(node)).copied().collect();
-        divergent.sort_unstable();
-        blind_spots = node_votes.iter().filter_map(|(&node, &roots)|
-            (roots == 1 && !session.collective.vetoed_nodes.contains(&node)).then_some(node)).collect();
-        blind_spots.sort_unstable();
-        agreement = consensus.len() as f32 / node_votes.len().max(1) as f32;
-        total_hops = results.iter().map(WalkerResult::hops).sum();
+            let mut ranked = merge_mass(results);
+            ranked.retain(|(node, _)| !suppressed.contains(node));
+            (vote_stats(results), domains, domain_agreement(results), ranked,
+             results.iter().map(|r| r.surprises).sum())
+        };
+    for nodes in [&mut votes.consensus, &mut votes.divergent, &mut votes.blind_spots] {
+        nodes.retain(|node| !suppressed.contains(node));
     }
-
-    // Domain distribution
-    let mut domain_counts: HashMap<String, usize> = HashMap::new();
-    for r in results {
-        for d in &r.domains_visited {
-            *domain_counts.entry(d.clone()).or_insert(0) += 1;
-        }
-    }
+    let VoteStats { node_votes, consensus, divergent, blind_spots, total_hops, agreement, novelty } = votes;
     let primary_domain = domain_counts
         .iter()
         .max_by(|(a, av), (b, bv)| av.cmp(bv).then_with(|| b.cmp(a)))
         .map(|(k, _)| k.clone())
         .unwrap_or_default();
 
-    // PROTOCOL-self-selection §#2: domain-level agreement, robust to the dispersed-seed
-    // structural zero in node-overlap `agreement`. Always reported; it drives
-    // recommend_action only when agreement_metric == Domain (default Legacy).
-    let domain_agree = domain_agreement(results);
-    let total_surprises: usize = results.iter().map(|r| r.surprises).sum();
-
     // Emotional resonance: how strongly the collective moved through well-worn
     // (high-weight) edges vs. weak/random ones (pure helper). Previously this
     // field was hard-coded 0.0 yet consumed by metacog.
     let resonance = compute_resonance(results);
-
-    // Novel connections count
-    let novel_connections = total_surprises;
 
     // Recommended action (agreement_score below always keeps the legacy value)
     let effective = effective_agreement(agreement_metric, agreement, domain_agree);
@@ -1429,8 +1501,7 @@ async fn aggregate(
     }
 
     // Merge mass, the context chains built from it, and the ranked list handed to callers.
-    let ranked_all = merge_mass(results);
-    let context_chains = context_chains(results, &ranked_all);
+    let context_chains = context_chains_excluding(results, &ranked_all, suppressed);
     let ranked_nodes: Vec<(i32, f32)> = ranked_all.into_iter().take(RANKED_MAX).collect();
 
     tracing::info!(
@@ -1650,13 +1721,14 @@ impl NodeText {
         };
         let place = cap(&neutralise(&self.location).replace(['[', ']', '·'], " "), 80);
         let place = if place.trim().is_empty() { "Unknown place" } else { place.trim() };
-        match self.source_type.as_str() {
-            "analogy" | "dream_residue" | "analogous_to" =>
+        match crate::db::classify_source(&self.source_type) {
+            crate::db::SourceClass::Associative =>
                 "[ANALOGY · Overnight Consolidation · METAPHORICAL LINK] ".into(),
-            "library" | "ingestion" | "reference" | "article" | "library_book" | "knowledge_vector" =>
+            crate::db::SourceClass::Reference =>
                 format!("[LIBRARY · {age} · {place} · READING NOTE — NOT PERSONAL EXPERIENCE] "),
-            "rgw_episode" | "episode" | "lived_episode" if days.is_some_and(|days| (0..30).contains(&days)) =>
+            crate::db::SourceClass::Episodic if days.is_some_and(|days| (0..30).contains(&days)) =>
                 format!("[EPISODE · {age} · {place} · LIVED PAST] "),
+            crate::db::SourceClass::Mistake => "[CAUTION · PRIOR MISTAKE] ".into(),
             _ => format!("[ARCHIVE · {age} · {place} · PAST FLASHBACK ONLY — NOT CURRENT LOCATION] "),
         }
     }
@@ -1860,14 +1932,14 @@ mod tests {
         let mut node = NodeText {
             occurred_at: "2026-01-27T14:00:00+02:00".into(),
             location: "Example Place".into(),
-            source_type: "rgw_episode".into(),
+            source_type: "travel".into(),
             ..Default::default()
         };
         assert_eq!(node.header(now), "[EPISODE · 4d ago · Example Place · LIVED PAST] ");
         node.occurred_at = "2025-12-31 12:00:00".into();
         assert_eq!(node.header(now),
             "[ARCHIVE · 31d ago · Example Place · PAST FLASHBACK ONLY — NOT CURRENT LOCATION] ");
-        node.source_type = "knowledge_vector".into();
+        node.source_type = "library".into();
         assert!(node.header(now).contains("READING NOTE — NOT PERSONAL EXPERIENCE"));
         node.source_type = "dream_residue".into();
         assert_eq!(node.header(now), "[ANALOGY · Overnight Consolidation · METAPHORICAL LINK] ");
@@ -2016,6 +2088,37 @@ mod tests {
             segment_starts: Vec::new(),
             step_stats: Default::default(),
         }
+    }
+
+    #[test]
+    fn lineage_counts_mass_domains_and_novel_hops_once_per_root() {
+        use crate::branching::{Hop, Session, Trail};
+
+        let trail = |root, edge_id, node, depth, domain: &str| {
+            let mut result = wr(vec![1, node], 0.6);
+            result.depths = vec![depth, depth + 1];
+            Trail {
+                root_lineage_id: root,
+                result,
+                model: SelfModel::new(),
+                hops: vec![Hop {
+                    edge_id, from: 1, to: node, domain: domain.into(),
+                    cross_domain: true, grounded: true, edge_type: "related".into(), profile: None,
+                }],
+            }
+        };
+        let session = Session {
+            trails: vec![trail(0, 7, 2, 0, "alpha"), trail(0, 7, 2, 4, "alpha"),
+                         trail(1, 8, 3, 0, "beta")],
+            pool_generation: 0,
+            collective: WalkerCollective::new(),
+        };
+        let stats = lineage_stats(&session, &HashSet::new());
+        assert_eq!(stats.votes, HashMap::from([(1, 2), (2, 1), (3, 1)]));
+        assert_eq!(stats.ranked, vec![(1, 2.0), (2, crate::seeding::MERGE_DISCOUNT), (3, crate::seeding::MERGE_DISCOUNT)]);
+        assert_eq!(stats.domains, HashMap::from([("alpha".into(), 1), ("beta".into(), 1)]));
+        assert_eq!(stats.domain_agreement, 0.5);
+        assert_eq!(stats.cross_domain_hops, 2);
     }
 
     fn wr_dom(path: Vec<i32>, domains: &[&str]) -> WalkerResult {

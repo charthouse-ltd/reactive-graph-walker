@@ -1,6 +1,6 @@
 mod common;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -16,7 +16,7 @@ use rgw::{
     motor::{MotorGate, MotorMode},
 };
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
 async fn post(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
@@ -64,20 +64,29 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
     unsafe {
         std::env::set_var("RGW_API_KEY", "test-brain-key");
         std::env::set_var("RGW_PERSONA_ID", "fixture");
-        std::env::set_var("RGW_ALLOWED_PERSONAS", "fixture");
+        std::env::set_var("RGW_ALLOWED_PERSONAS", "fixture,retired_fixture");
+        std::env::set_var("RGW_EXCLUDED_PERSONAS", " retired_fixture ");
         std::env::set_var("RGW_NARRATIVE_EXCLUDE_SOURCE_TYPES", "fixture_hidden");
         std::env::remove_var("RGW_DETERMINISTIC");
+        std::env::remove_var("RGW_MIGRATE_LEGACY_SELF_MODEL");
     }
     let pool = fixture_pool("brain_consolidation").await?;
     sqlx::query("DELETE FROM memory_edges")
         .execute(&pool)
         .await?;
     sqlx::query(
-        "UPDATE memory_vectors SET persona = 'fixture', source_type = 'rgw_episode',
+        "UPDATE memory_vectors SET persona = 'retired_fixture'",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "UPDATE memory_vectors SET persona = CASE WHEN id = $2 THEN ' ' ELSE 'fixture' END,
+                source_type = 'travel',
                 published_at = ((now() AT TIME ZONE 'UTC')::date - 4)::text,
                 location = 'Fixture Place' WHERE id = ANY($1)",
     )
     .bind([HUB, A1])
+    .bind(A1)
     .execute(&pool)
     .await?;
     sqlx::query(
@@ -110,7 +119,7 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
         self_model: model.clone(),
         ollama_url: String::new(),
         expression_model: String::new(),
-        julian_url: String::new(),
+        motor_url: String::new(),
         provider: None,
         motor_gate: motor_gate.clone(),
     }));
@@ -137,6 +146,16 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
         assert_eq!(status, StatusCode::ACCEPTED, "{response}");
     }
     close_to(weight(&pool, bridge).await, 0.455);
+    for (source_ref, detail) in [("malformed-fixture", "{"), ("null-fixture", r#"{"persona":"fixture","lesson":null}"#)] {
+        sqlx::query(
+            "INSERT INTO rgw_episodes (occurred_at,kind,headline,detail,source_type,source_ref)
+             VALUES (timezone('UTC', now()),'mistake_lesson','Fixture',$1,'walk_outcome',$2)",
+        )
+        .bind(detail)
+        .bind(source_ref)
+        .execute(&pool)
+        .await?;
+    }
     let lessons = rgw::db::active_mistake_lessons(&pool).await?;
     assert_eq!(lessons.len(), 1);
     assert!(
@@ -147,6 +166,39 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
     assert_eq!(lessons[0].node_ids, vec![A1]);
     assert!(lessons[0].expires_at > rgw::core::now() + 71.9 * 3600.0);
     assert!(model.lock().await.mistake_lessons.len() == 1);
+    let offset_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| Box::pin(async move {
+            sqlx::query("SET search_path TO brain_consolidation, public")
+                .execute(&mut *conn).await?;
+            sqlx::query("SET TimeZone TO 'Pacific/Honolulu'")
+                .execute(&mut *conn).await?;
+            sqlx::query("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *conn).await?;
+            Ok(())
+        }))
+        .connect_with(pool.connect_options().as_ref().clone()).await?;
+    for (source_ref, place, occurred_at) in [
+        ("literal-fixture", r"Shelf\_25%", "2026-01-03T08:30:00"),
+        ("other-fixture", "Shelfx25-extra", "2026-01-03T08:30:00"),
+        ("later-fixture", r"Shelf\_25%", "2026-01-03T08:30:01"),
+    ] {
+        sqlx::query(
+            "INSERT INTO rgw_episodes (occurred_at,kind,location,headline,source_type,source_ref)
+             VALUES ($1::text::timestamp,'location',$2,'Fixture','fixture',$3)",
+        )
+        .bind(occurred_at)
+        .bind(place)
+        .bind(source_ref)
+        .execute(&offset_pool)
+        .await?;
+    }
+    let to = "2026-01-03T09:30:00+01:00";
+    let episodes = rgw::db::recall_window(&offset_pool, "-infinity", to, Some(r"Shelf\_25%"), 25).await?;
+    assert_eq!(episodes.len(), 1);
+    assert_eq!(episodes[0].occurred_at, "2026-01-03T08:30:00Z");
+    let last = rgw::db::location_as_of(&offset_pool, to).await?.unwrap();
+    assert_eq!(last.occurred_at, "2026-01-03T08:30:00Z");
 
     // Remove the rehearsal blocker from the in-memory model before a new, successful walk.
     model.lock().await.mistake_lessons.clear();
@@ -195,12 +247,13 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
     assert_eq!(outcome.walks_completed, 0);
     close_to(weight(&pool, bridge).await, 0.505);
 
-    // Swap in a second grounded candidate and one near-orthogonal, contradictory candidate.
+    // Include a high-similarity pair with reversed chronology and a low-similarity pair.
     sqlx::query("DELETE FROM memory_edges WHERE edge_type = 'verified_bridge'")
         .execute(&pool)
         .await?;
     sqlx::query(
-        "UPDATE memory_vectors SET persona = 'fixture', source_type = 'knowledge_vector'
+        "UPDATE memory_vectors SET persona = 'fixture', source_type = 'library',
+                published_at = ((now() AT TIME ZONE 'UTC')::date - 1)::text
                  WHERE id = ANY($1)",
     )
     .bind([B1, LONE])
@@ -210,7 +263,7 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
     let prune = insert_edge(&pool, HUB, A1, "similar", 0.0505, 10).await;
     let protected = insert_edge(&pool, A1, HUB, "happened_before", 0.15, 10).await;
     insert_edge(&pool, HUB, B1, "related", 0.25, 0).await;
-    insert_edge(&pool, HUB, B1, "contradicts", 0.25, 0).await;
+    insert_edge(&pool, B1, HUB, "happened_before", 0.25, 0).await;
     insert_edge(&pool, HUB, LONE, "related", 0.20, 0).await;
     {
         let mut sm = model.lock().await;
@@ -218,7 +271,30 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
         sm.arousal = 0.6;
         sm.wounds.insert("alpha".into(), 0.4);
     }
-    let sleep = dream::dream(&pool, &model, &motor_gate, Default::default()).await;
+    let mut blocker = pool.begin().await?;
+    sqlx::query("LOCK TABLE memory_edges IN SHARE MODE").execute(&mut *blocker).await?;
+    let sleep = tokio::spawn({
+        let (pool, model, motor_gate) = (pool.clone(), model.clone(), motor_gate.clone());
+        async move { dream::dream(&pool, &model, &motor_gate, Default::default()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'memory_edges'::regclass
+                                AND mode = 'RowExclusiveLock' AND NOT granted)",
+            )
+            .fetch_one(&pool)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await??;
+    let guard = tokio::time::timeout(Duration::from_millis(250), model.lock()).await?;
+    drop(guard);
+    blocker.rollback().await?;
+    let sleep = sleep.await?;
     assert!((24..=128).contains(&sleep.walks_completed), "{sleep:?}");
     assert_eq!(sleep.edges_created, 1, "{sleep:?}");
     assert!(sleep.connections_found > sleep.connections_kept);
@@ -236,7 +312,8 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
     let sm = model.lock().await.clone();
     assert!((sm.arousal - 0.48).abs() < 1e-6);
     assert!((sm.wounds["alpha"] - 0.38).abs() < 1e-6);
-    assert!((1..=2).contains(&sm.dream_residues.len()));
+    assert_eq!(sm.dream_residues.len(), 1);
+    assert_eq!(sm.dream_residues[0].node_ids, vec![HUB, A1]);
     assert!(
         sm.dream_residues
             .iter()
@@ -261,10 +338,24 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
     .bind(serde_json::to_string(&legacy)?)
     .execute(&pool)
     .await?;
+    assert_eq!(rgw::db::restore_self_model(&pool).await?.model.total_signals_processed, 0);
+    unsafe { std::env::set_var("RGW_PERSONA_ID", "default") };
+    assert_eq!(rgw::db::restore_self_model(&pool).await?.model.total_signals_processed, 7);
+    unsafe {
+        std::env::set_var("RGW_PERSONA_ID", "other_fixture");
+        std::env::set_var("RGW_MIGRATE_LEGACY_SELF_MODEL", "1");
+    }
     let mut bootstrapped = rgw::db::restore_self_model(&pool).await?.model;
     assert_eq!(bootstrapped.total_signals_processed, 7);
     bootstrapped.total_signals_processed = 8;
-    rgw::db::save_self_model(&pool, &bootstrapped).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            rgw::db::save_self_model(&offset_pool, &bootstrapped),
+            rgw::db::save_self_model(&offset_pool, &bootstrapped)
+        )
+    }).await??;
+    bootstrapped.arousal = f32::NAN;
+    assert!(rgw::db::save_self_model(&pool, &bootstrapped).await.is_err());
     assert_eq!(
         rgw::db::restore_self_model(&pool)
             .await?

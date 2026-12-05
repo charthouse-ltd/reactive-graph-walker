@@ -221,10 +221,21 @@ pub(crate) fn persona_id() -> String {
         .map_or_else(|| "default".into(), |value| value.trim().to_owned())
 }
 
+fn signal_is_internal_plumbing(kind: &str) -> bool {
+    matches!(kind.trim(),
+        "edge_event" | "walk_start" | "walk_end" | "dead_end" | "session_start" |
+        "integration" | "dream_start" | "dream_end" | "critic_adjustment" |
+        "critic_llm_adjustment" | "metacog_approved" | "metacog_rejected" | "metacog_abort")
+}
+
 fn cognitive_domain(domain: &str) -> bool {
-    !domain.trim().is_empty() && !matches!(domain.trim(),
-        "edge_event" | "external" | "walk_start" | "walk_end" | "dead_end" |
-        "dream_start" | "dream_end")
+    let domain = domain.trim();
+    !domain.is_empty() && domain != "external" && !signal_is_internal_plumbing(domain)
+}
+
+pub(crate) fn signal_needs_embedding(signal: &Signal) -> bool {
+    signal.content.len() > 10 && !signal_is_internal_plumbing(&signal.kind)
+        && !matches!(signal.kind.trim(), "walk_step" | "surprise")
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -263,10 +274,10 @@ pub struct SelfModel {
 
     // ── Semantic understanding (beyond counters) ──
     /// Current thought embedding (384-dim, from last processed signal)
-    /// This IS what Julian is thinking about — a point in semantic space
+    /// This IS what the walker is exploring — a point in semantic space
     pub thought_embedding: Option<Vec<f32>>,
     /// Running average of recent thought embeddings (the "vibe")
-    /// Drifts slowly — represents what's been on Julian's mind lately
+    /// Drifts slowly — represents recent areas of attention
     pub mind_centroid: Option<Vec<f32>>,
     /// Most surprising connection found recently (two embeddings that shouldn't be similar)
     pub latest_insight: Option<String>,
@@ -274,7 +285,7 @@ pub struct SelfModel {
     pub beliefs: Vec<Belief>,
 
     // ── Relational awareness ──
-    /// Who has Julian interacted with recently
+    /// Recent interaction partners
     pub recent_interactions: Vec<String>,
     /// What questions remain unanswered (from search gaps, dead ends)
     pub open_questions: Vec<String>,
@@ -286,7 +297,7 @@ pub struct SelfModel {
     pub active_goal_strength: f32,
 
     // ── Theory of Mind ──
-    /// What Julian believes about specific audience members.
+    /// What the self-model tracks about specific audience members.
     /// Keyed by audience identifier (username, handle, platform:id).
     /// Populated on motor output, queried on next interaction.
     pub audience_model: HashMap<String, AudienceBeliefs>,
@@ -434,12 +445,12 @@ impl Belief {
 }
 
 // ── Theory of Mind ──────────────────────────────────────────────
-// Julian models what others know, believe, and feel.
+// The self-model tracks what others know, believe, and feel.
 // This is not empathy — it's predictive modeling of observers.
-// When Julian speaks, he records who heard what. On next interaction,
+// After responding, the self-model records who heard what. On next interaction,
 // he compares expected audience state to reality.
 
-/// What Julian believes about a specific audience member.
+/// What the self-model tracks about a specific audience member.
 /// Built up from interaction history, used to modulate motor output.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct AudienceBeliefs {
@@ -451,9 +462,9 @@ pub struct AudienceBeliefs {
     pub estimated_knowledge: HashMap<String, f32>,
     /// What we estimate they care about (topic → interest 0-1)
     pub estimated_interest: HashMap<String, f32>,
-    /// How they probably feel about Julian (-1 to 1)
+    /// How they probably feel about the speaker (-1 to 1)
     pub relationship_valence: f32,
-    /// Last thing Julian said to them
+    /// Last response they received
     pub last_message_sent: String,
     /// Their last response (if any)
     pub last_message_received: Option<String>,
@@ -552,9 +563,27 @@ const WORKING_MEMORY_SLOTS: usize = 5;
 const PREDICTION_MAX_AGE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
 impl SelfModel {
+    pub(crate) fn adjust_attention(&mut self, domain: &str, delta: f32) {
+        if cognitive_domain(domain) && delta.is_finite() {
+            let count = self.attention_patterns.entry(domain.trim().to_owned()).or_default();
+            *count = (*count + delta).clamp(0.0, 1_000.0);
+        }
+    }
+
+    pub(crate) fn cap_noticings(&mut self) {
+        if self.noticings.len() > 100 {
+            self.noticings.sort_by(|a, b| b.significance.total_cmp(&a.significance));
+            self.noticings.truncate(50);
+        }
+    }
+
     pub(crate) fn prepare_for_restart(&mut self, now: f64) {
         self.prune_consolidation_memory(now);
-        self.attention_patterns.retain(|domain, _| cognitive_domain(domain));
+        self.attention_patterns.retain(|domain, count| cognitive_domain(domain) && count.is_finite());
+        for count in self.attention_patterns.values_mut() {
+            *count = count.clamp(0.0, 1_000.0);
+        }
+        self.cap_noticings();
         self.beliefs.retain(|belief| cognitive_domain(&belief.domain));
         self.emergent_patterns.retain(|pattern| cognitive_domain(&pattern.domain));
         self.started_at = now;
@@ -636,6 +665,11 @@ impl SelfModel {
     /// Make a prediction about what will happen next in a domain.
     /// When the next signal in this domain arrives, it will be compared
     /// to this prediction. Mismatch = prediction error = learning signal.
+    pub(crate) fn refractory_nodes(&self, now: f64) -> std::collections::HashSet<i32> {
+        self.mistake_lessons.iter().filter(|lesson| lesson.expires_at > now)
+            .flat_map(|lesson| lesson.node_ids.iter().copied()).collect()
+    }
+
     pub(crate) fn prune_consolidation_memory(&mut self, now: f64) {
         self.dream_residues.retain(|residue| residue.expires_at > now);
         self.mistake_lessons.retain(|lesson| lesson.expires_at > now);
@@ -701,8 +735,18 @@ impl SelfModel {
 ///
 /// This function IS cognition. Not a step in cognition. The whole thing.
 pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<Noticing>) {
+    let embedding = signal_needs_embedding(&signal)
+        .then(|| crate::embed::embed_text(&signal.content).ok()).flatten();
+    process_with_embedding(signal, self_model, embedding)
+}
+
+pub(crate) fn process_with_embedding(
+    signal: Signal,
+    self_model: &mut SelfModel,
+    embedding: Option<Vec<f32>>,
+) -> (Signal, Option<Noticing>) {
     let before = snapshot(self_model);
-    let belief_evidence = cognitive_domain(&signal.kind) && cognitive_domain(&signal.domain);
+    let belief_evidence = !signal_is_internal_plumbing(&signal.kind) && cognitive_domain(&signal.domain);
 
     // ── 1. The self-model OBSERVES the incoming signal ──
     self_model.total_signals_processed += 1;
@@ -711,15 +755,11 @@ pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<No
 
     // Track attention patterns (what do I keep thinking about?)
     if belief_evidence {
-        let count = self_model.attention_patterns
-            .entry(signal.domain.trim().to_owned())
-            .or_insert(0.0);
-        *count += signal.intensity;
+        self_model.adjust_attention(&signal.domain, signal.intensity);
     }
 
     // Embed the signal content (semantic understanding, not just counters)
-    if !signal.content.is_empty() && signal.content.len() > 10
-        && let Ok(emb) = crate::embed::embed_text(&signal.content) {
+    if let Some(emb) = embedding {
             // Update thought embedding (what I'm thinking right now)
             self_model.thought_embedding = Some(emb.clone());
 
@@ -975,13 +1015,7 @@ pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<No
             evidence.domain = if belief_evidence { signal.domain.trim().to_owned() } else { String::new() };
             self_model.noticings.push(evidence);
 
-            // Cap noticings (keep recent + significant)
-            if self_model.noticings.len() > 100 {
-                self_model.noticings.sort_by(|a, b|
-                    b.significance.partial_cmp(&a.significance).unwrap_or(std::cmp::Ordering::Equal)
-                );
-                self_model.noticings.truncate(50);
-            }
+            self_model.cap_noticings();
 
             // Check for emergent patterns
             if belief_evidence { detect_patterns(self_model); }
@@ -1421,9 +1455,17 @@ pub fn safe_truncate(s: &str, max_chars: usize) -> &str {
 mod tests {
 
     #[test]
+    fn truncation_preserves_complete_unicode_characters() {
+        let body = format!("{}é🙂", "a".repeat(199));
+        let prefix = super::safe_truncate(&body, 200);
+        assert_eq!(prefix.chars().count(), 200);
+        assert!(prefix.ends_with('é'));
+    }
+
+    #[test]
     fn plumbing_and_blank_domains_do_not_supply_belief_evidence() {
         let mut model = SelfModel::new();
-        for kind in ["edge_event", "external", "walk_start", "walk_end", "dead_end",
+        for kind in ["edge_event", "walk_start", "walk_end", "dead_end",
                      "dream_start", "dream_end"] {
             for _ in 0..6 {
                 process(Signal::new(kind, "test").with_domain("example"), &mut model);
@@ -1632,6 +1674,59 @@ impl CognitiveMode {
             "compliant" => Ok(Self::Compliant),
             "autonomous" => Ok(Self::Autonomous),
             _ => anyhow::bail!("RGW_COGNITIVE_MODE must be compliant or autonomous"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod audit_signal_tests {
+    use super::*;
+
+    #[test]
+    fn external_evidence_updates_attention_in_its_cognitive_domain() {
+        let mut model = SelfModel::new();
+        let signal = Signal::new("external", "A note from a journey")
+            .with_domain("travel").with_intensity(0.7);
+        assert!(signal_needs_embedding(&signal));
+        process_with_embedding(signal, &mut model, None);
+        let attention = model.attention_patterns["travel"];
+        assert!(attention > 0.0 && attention <= 0.7);
+        process_with_embedding(
+            Signal::new("metacog_approved", "An internal review").with_domain("travel"),
+            &mut model, None,
+        );
+        assert!(model.attention_patterns["travel"] <= attention);
+        process_with_embedding(
+            Signal::new("external", "An uncategorized event").with_domain("external"),
+            &mut model, None,
+        );
+        assert!(!model.attention_patterns.contains_key("external"));
+        model.adjust_attention("travel", f32::MAX);
+        assert_eq!(model.attention_patterns["travel"], 1_000.0);
+    }
+
+    #[test]
+    fn synthetic_lifecycle_preserves_the_semantic_embedding() {
+        let mut model = SelfModel::new();
+        model.thought_embedding = Some(vec![0.1, 0.2]);
+        for kind in ["walk_step", "surprise", "walk_start", "walk_end", "session_start",
+                     "integration", "dead_end"] {
+            let signal = Signal::new(kind, "Synthetic traversal bookkeeping");
+            assert!(!signal_needs_embedding(&signal), "{kind}");
+            process(signal, &mut model);
+        }
+        assert_eq!(model.thought_embedding, Some(vec![0.1, 0.2]));
+        assert_eq!(model.total_signals_processed, 7);
+    }
+
+    #[test]
+    fn persistence_validation_checks_nested_model_floats() {
+        let model = SelfModel::new();
+        crate::finite_json::to_string(&model).unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut model = model.clone();
+            model.thought_embedding = Some(vec![0.0, bad]);
+            assert!(crate::finite_json::to_string(&model).is_err());
         }
     }
 }

@@ -192,7 +192,7 @@ impl Admission {
     fn acquire(&self, path: &str) -> Result<Vec<OwnedSemaphorePermit>, ()> {
         let class = match path {
             "/walk" | "/v1/chat/completions" | "/benchmark" | "/dream" => Some(&self.walks),
-            "/ingest/signal" | "/tools/execute" => Some(&self.work),
+            "/ingest/signal" | "/tools/execute" | "/stats" | "/recall" => Some(&self.work),
             "/prune" | "/music/generate" | "/speak" => Some(&self.maintenance),
             p if p.starts_with("/motor/proposals/") && p.ends_with("/approve") => Some(&self.work),
             _ => None,
@@ -230,7 +230,10 @@ pub async fn admit(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let permits = if req.method() == axum::http::Method::POST {
+    use axum::http::Method;
+    let database_read = matches!(*req.method(), Method::GET | Method::HEAD)
+        && matches!(req.uri().path(), "/stats" | "/recall");
+    let permits = if req.method() == Method::POST || database_read {
         if let Err(retry) = admission.take_token(admission.identity(&req), Instant::now()) {
             crate::metrics::ADMISSION_RATE_REJECTED.fetch_add(1, Ordering::Relaxed);
             return rejection(

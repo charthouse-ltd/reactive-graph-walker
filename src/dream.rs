@@ -110,12 +110,15 @@ async fn consolidate(
     motor_gate: &crate::motor::MotorGate,
     config: DreamConfig,
 ) -> Result<DreamReport, sqlx::Error> {
+    if self_model.lock().await.mode != core::CognitiveMode::Autonomous {
+        return Ok(DreamReport::default());
+    }
+    db::sleep_homeostasis(pool).await?;
     let (base, wake_mood_shift) = {
         let mut sm = self_model.lock().await;
         if sm.mode == core::CognitiveMode::Compliant {
             return Ok(DreamReport::default());
         }
-        db::sleep_homeostasis(pool).await?;
         let previous_arousal = sm.arousal;
         sm.arousal = sm.arousal * 0.6 + 0.30 * 0.4;
         sm.prune_consolidation_memory(core::now());
@@ -168,7 +171,7 @@ async fn consolidate(
                     let tension = |domain: &str| base.wounds.get(domain).copied().unwrap_or(0.0)
                         + base.predictions.get(domain).map_or(0.0, |p| p.confidence);
                     let tension_alignment = 1.0 + (tension(&a.domain) + tension(&b.domain)).clamp(0.0, 2.0);
-                    let hub_popularity = ((degrees[&id] + degrees[&other]) as f32).ln_1p();
+                    let hub_popularity = ((degrees.get(&id).copied().unwrap_or(0) + degrees.get(&other).copied().unwrap_or(0)) as f32).ln_1p();
                     let distance = distances.entry(id).or_insert_with(|| graph_distances(id, &adjacency))
                         .get(&other).copied().unwrap_or(j - i);
                     let salience = distance as f32 * dormancy_bonus * tension_alignment / (1.0 + hub_popularity);
@@ -190,15 +193,6 @@ async fn consolidate(
 
     let mut verified = Vec::new();
     for candidate in &candidates {
-        // Contrarian checks the local relation and its chronology. Analytical then
-        // requires both texts and verifies their stored embeddings without sampling.
-        let (Some(a), Some(b)) = (cache.node(candidate.a), cache.node(candidate.b)) else { continue };
-        if cache.try_get(a.id).iter()
-            .filter(|edge| edge.source_id == b.id || edge.target_id == b.id)
-            .any(|edge| edge.edge_type == "contradicts" || branching::temporal_conflict(edge, Some(&a), &b))
-        {
-            continue;
-        }
         let Some(cosine) = db::dream_verification(pool, candidate.a, candidate.b).await? else { continue };
         if !(config.coherence_threshold.clamp(0.30, 0.88)..=0.88).contains(&cosine) {
             continue;
@@ -208,11 +202,11 @@ async fn consolidate(
             description: format!("Metaphorical link between {} and {}", candidate.from_domain, candidate.to_domain),
             coherence: cosine, novelty: candidate.salience / (1.0 + candidate.salience),
         });
-        verified.push((candidate.a, candidate.b));
+        verified.push(candidate);
     }
     report.connections_kept = report.insights.len();
 
-    let ids: Vec<_> = candidates.iter().take(2).flat_map(|c| [c.a, c.b]).collect();
+    let ids: Vec<_> = verified.iter().take(2).flat_map(|c| [c.a, c.b]).collect();
     let texts = if ids.is_empty() { HashMap::new() } else { db::node_texts(pool, &ids).await? };
     let anchor = |id| {
         texts.get(&id).map(|t| {
@@ -220,22 +214,21 @@ async fn consolidate(
             format!("{}{}", t.header(now), crate::walker::neutralise(label))
         })
     };
+    let verified_pairs: Vec<_> = verified.iter().map(|c| (c.a, c.b)).collect();
     let mut sm = self_model.lock().await;
     if sm.mode == core::CognitiveMode::Autonomous {
-        report.edges_created = db::persist_dream_bridges(pool, &verified, config.max_new_edges.min(4)).await?;
+        report.edges_created = db::persist_dream_bridges(pool, &verified_pairs, config.max_new_edges.min(4)).await?;
         for domain in replayed {
             if let Some(wound) = sm.wounds.get_mut(&domain) {
                 *wound *= 0.95;
             }
         }
-        let residues: Vec<_> = candidates.iter().take(2).filter_map(|c| Some(DreamResidue {
+        let residues: Vec<_> = verified.into_iter().take(2).filter_map(|c| Some(DreamResidue {
             node_ids: vec![c.a, c.b],
             anchor_a: anchor(c.a)?, anchor_b: anchor(c.b)?, bridge_tension: c.salience,
             wake_mood_shift, expires_at: core::now() + 86_400.0,
         })).collect();
-        if !residues.is_empty() {
-            sm.dream_residues = residues;
-        }
+        sm.dream_residues = residues;
     }
     Ok(report)
 }

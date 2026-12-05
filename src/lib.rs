@@ -5,6 +5,7 @@ pub mod embed;
 pub mod db;
 pub mod edge_cache;
 mod branching;
+mod finite_json;
 mod consolidation;
 pub mod graph;
 pub mod walker;
