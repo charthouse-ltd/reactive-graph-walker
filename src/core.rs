@@ -117,7 +117,7 @@ pub struct CriticRuleProfile {
 }
 
 /// Runtime-configurable metacognitive pipeline phases.
-#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MetacogPhase {
     Draft,
@@ -214,7 +214,7 @@ pub struct MistakeLesson {
     pub expires_at: f64,
 }
 
-pub(crate) fn persona_id() -> String {
+pub fn persona_id() -> String {
     std::env::var("RGW_PERSONA_ID")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -223,7 +223,7 @@ pub(crate) fn persona_id() -> String {
 
 fn signal_is_internal_plumbing(kind: &str) -> bool {
     matches!(kind.trim(),
-        "edge_event" | "walk_start" | "walk_end" | "dead_end" | "session_start" |
+        "edge_event" | "knowledge_anchor" | "walk_start" | "walk_end" | "dead_end" | "session_start" |
         "integration" | "dream_start" | "dream_end" | "critic_adjustment" |
         "critic_llm_adjustment" | "metacog_approved" | "metacog_rejected" | "metacog_abort")
 }
@@ -344,8 +344,6 @@ pub struct SelfModel {
     pub surprise_count: u32,
     /// Signals received by source module (who's talking to me?)
     pub signals_by_source: HashMap<String, u32>,
-    /// Last signal timestamp per domain (for silence detection)
-    pub last_domain_signal: HashMap<String, f64>,
     /// Consecutive walker repetitions (stuck-in-a-loop detection)
     pub consecutive_repetitions: u32,
     /// Last walk domain sequence (for repetition comparison)
@@ -431,6 +429,8 @@ pub struct SelfModel {
     /// Replay buffer of recent Autonomous walks + intrinsic fitness (cap metacog::REPLAY_M).
     #[serde(default)]
     pub recent_walk_fitness: VecDeque<crate::metacog::ReplayEntry>,
+    #[serde(default)]
+    pub replay_walk_seq: u64,
     /// Outcomes of rule trials, shadow and live (cap metacog::TRIAL_HISTORY_CAP).
     #[serde(default)]
     pub rule_trial_history: VecDeque<crate::metacog::RuleTrialRecord>,
@@ -506,7 +506,42 @@ pub struct AudienceBeliefs {
     pub first_seen: f64,
 }
 
+pub(crate) fn valid_label(value: &str) -> bool {
+    value.chars().take(65).count() <= 64 && !value.chars().any(char::is_control)
+}
+
+fn cap_map<V>(
+    map: &mut HashMap<String, V>,
+    limit: usize,
+    compare: impl Fn(&V, &V) -> std::cmp::Ordering,
+) {
+    let excess = map.len().saturating_sub(limit);
+    if excess == 0 {
+        return;
+    }
+    let mut ranked: Vec<_> = map.iter().collect();
+    ranked.select_nth_unstable_by(excess, |(ak, av), (bk, bv)| compare(av, bv).then_with(|| ak.cmp(bk)));
+    let evicted: Vec<_> = ranked[..excess].iter().map(|(key, _)| (*key).clone()).collect();
+    for key in evicted {
+        map.remove(&key);
+    }
+}
+
 impl AudienceBeliefs {
+    pub(crate) fn cap(&mut self) {
+        self.last_message_sent.truncate(safe_truncate(&self.last_message_sent, 500).len());
+        if let Some(message) = &mut self.last_message_received {
+            message.truncate(safe_truncate(message, 500).len());
+        }
+        let excess = self.topics_discussed.len().saturating_sub(32);
+        self.topics_discussed.drain(..excess);
+        for topic in &mut self.topics_discussed {
+            topic.truncate(safe_truncate(topic, 64).len());
+        }
+        cap_map(&mut self.estimated_knowledge, 32, f32::total_cmp);
+        cap_map(&mut self.estimated_interest, 32, f32::total_cmp);
+    }
+
     pub fn new(_audience_id: &str) -> Self {
         Self {
             last_interaction: now(),
@@ -749,6 +784,7 @@ impl SelfModel {
         if cognitive_domain(domain) && delta.is_finite() {
             let count = self.attention_patterns.entry(domain.trim().to_owned()).or_default();
             *count = (*count + delta).clamp(0.0, 1_000.0);
+            cap_map(&mut self.attention_patterns, 64, f32::total_cmp);
         }
     }
 
@@ -756,6 +792,162 @@ impl SelfModel {
         if self.noticings.len() > 100 {
             self.noticings.sort_by(|a, b| b.significance.total_cmp(&a.significance));
             self.noticings.truncate(50);
+        }
+    }
+
+    pub(crate) fn cap_audiences(&mut self) {
+        cap_map(&mut self.audience_model, 500, |a, b| a.last_interaction.total_cmp(&b.last_interaction));
+    }
+
+    pub(crate) fn cap_maps(&mut self) {
+        const LIMIT: usize = 64;
+        cap_map(&mut self.signals_by_source, LIMIT, u32::cmp);
+        cap_map(&mut self.dead_ends_by_domain, LIMIT, u32::cmp);
+        cap_map(&mut self.competencies, LIMIT, f32::total_cmp);
+        cap_map(&mut self.predictions, LIMIT, |a, b| a.predicted_at.total_cmp(&b.predicted_at));
+        cap_map(&mut self.wounds, LIMIT, f32::total_cmp);
+        cap_map(&mut self.attention_patterns, LIMIT, f32::total_cmp);
+    }
+
+    pub fn sanitize_floats(&mut self) {
+        let mut repaired = false;
+        macro_rules! repair {
+            ($value:expr, $default:expr) => {
+                if !$value.is_finite() {
+                    $value = $default;
+                    repaired = true;
+                }
+            };
+        }
+        macro_rules! zero {
+            ($object:ident; $($field:ident),+ $(,)?) => {
+                $(repair!($object.$field, 0.0);)+
+            };
+        }
+        macro_rules! defaults {
+            ($object:expr, $default:expr; $($field:ident),+ $(,)?) => {{
+                let object = &mut $object;
+                let default = $default;
+                $(repair!(object.$field, default.$field);)+
+            }};
+        }
+
+        repair!(self.valence, BASELINE_VALENCE);
+        repair!(self.arousal, BASELINE_AROUSAL);
+        repair!(self.energy, BASELINE_ENERGY);
+        repair!(self.mood_valence, BASELINE_VALENCE);
+        repair!(self.mood_arousal, BASELINE_AROUSAL);
+        repair!(self.plasticity_gate, 0.5);
+        repair!(self.started_at, now());
+        zero!(self; phasic_valence, phasic_arousal, rpe_momentum, last_affect_update_at,
+            focus_intensity, active_goal_strength, last_belief_formed, last_pattern_decay_at,
+            last_belief_decay_at, last_prediction_error, last_critic_run, uptime);
+        for value in self.attention_patterns.values_mut()
+            .chain(self.competencies.values_mut()).chain(self.wounds.values_mut())
+        {
+            repair!(*value, 0.0);
+        }
+        for value in self.last_structural_notice_at.values_mut() {
+            repair!(*value, 0.0);
+        }
+        for value in self.thought_embedding.iter_mut().chain(&mut self.mind_centroid).flatten() {
+            repair!(*value, 0.0);
+        }
+        for residue in &mut self.dream_residues {
+            zero!(residue; bridge_tension, wake_mood_shift, expires_at);
+        }
+        for lesson in &mut self.mistake_lessons {
+            zero!(lesson; expires_at);
+        }
+        for noticing in &mut self.noticings {
+            zero!(noticing; significance, valence, timestamp);
+        }
+        for pattern in &mut self.emergent_patterns {
+            zero!(pattern; strength, emotional_charge, first_seen, last_seen);
+        }
+        for belief in &mut self.beliefs {
+            repair!(belief.confidence, 0.15);
+            zero!(belief; first_formed, last_reinforced);
+        }
+        for audience in self.audience_model.values_mut() {
+            zero!(audience; last_interaction, relationship_valence, first_seen);
+            for value in audience.estimated_knowledge.values_mut()
+                .chain(audience.estimated_interest.values_mut())
+                .chain(audience.last_context_embedding.iter_mut().flatten())
+            {
+                repair!(*value, 0.0);
+            }
+        }
+        for prediction in self.predictions.values_mut() {
+            zero!(prediction; predicted_at, confidence);
+        }
+        for slot in &mut self.working_memory {
+            zero!(slot; activation, since);
+        }
+
+        macro_rules! rules {
+            ($object:expr) => {
+                defaults!($object, CriticRuleProfile::default();
+                    min_energy, agreement_threshold_autonomous, agreement_threshold_compliant,
+                    max_attention_saturation, wound_guard_threshold, wound_confidence_floor);
+            };
+        }
+        rules!(self.critic_rules);
+        defaults!(self.selection_weights, crate::graph::SelectionWeights::default();
+            novelty, surprise_kept, deferred_stuck, dead_end_rate, repetition);
+        for bias in &mut self.learned_biases {
+            defaults!(*bias, crate::graph::LearnedBias::default(); novelty_seeking,
+                contradiction_seeking, experience_reliance, emotional_alignment, cross_domain_curiosity);
+            let score = &mut bias.scorecard;
+            zero!(score; novelty, surprise_kept, dead_end_rate, repetition, deferred_stuck,
+                approval, fitness, mistake_penalty, fitness_mean, fitness_m2);
+        }
+        for observation in &mut self.selection_history {
+            zero!(observation; ts, approval_rate, fitness_variance, diversity, cheap, energy);
+        }
+
+        macro_rules! optional_floats {
+            ($object:ident; $($field:ident),+ $(,)?) => {
+                $(if $object.$field.is_some_and(|value| !value.is_finite()) {
+                    $object.$field = None;
+                    repaired = true;
+                })+
+            };
+        }
+        macro_rules! rule_delta {
+            ($delta:ident) => {
+                optional_floats!($delta; min_energy, agreement_threshold_autonomous,
+                    agreement_threshold_compliant, max_attention_saturation,
+                    wound_guard_threshold, wound_confidence_floor);
+            };
+        }
+        for proposal in &mut self.pending_rule_proposals {
+            zero!(proposal; created_at);
+            rules!(proposal.base.critic_rules);
+            let delta = &mut proposal.delta;
+            rule_delta!(delta);
+        }
+        for rollback in &mut self.rule_rollback_entries {
+            zero!(rollback; ts);
+            rules!(rollback.before.critic_rules);
+            rules!(rollback.after.critic_rules);
+        }
+        for replay in &mut self.recent_walk_fitness {
+            repair!(replay.energy, BASELINE_ENERGY);
+            zero!(replay; agreement_score, domain_agreement_score, novelty_score, fitness);
+            optional_floats!(replay; attention_share, wound);
+        }
+        for trial in &mut self.rule_trial_history {
+            zero!(trial; ts, calib_current, calib_proposed, margin);
+            optional_floats!(trial; calib_current_live, calib_proposed_live);
+            let delta = &mut trial.delta;
+            rule_delta!(delta);
+        }
+        if let Some(watch) = &mut self.rule_regression_watch {
+            zero!(watch; baseline_fitness);
+        }
+        if repaired {
+            tracing::warn!("replaced non-finite values in self-model snapshot");
         }
     }
 
@@ -774,6 +966,9 @@ impl SelfModel {
             .retain(|_, prediction| prediction.predicted_at >= now - PREDICTION_MAX_AGE_SECONDS);
         let excess = self.working_memory.len().saturating_sub(WORKING_MEMORY_SLOTS);
         self.working_memory.drain(..excess);
+        self.cap_maps();
+        self.cap_audiences();
+        self.audience_model.values_mut().for_each(AudienceBeliefs::cap);
     }
 
     pub fn new() -> Self {
@@ -811,7 +1006,6 @@ impl SelfModel {
             dead_ends_by_domain: HashMap::new(),
             surprise_count: 0,
             signals_by_source: HashMap::new(),
-            last_domain_signal: HashMap::new(),
             consecutive_repetitions: 0,
             last_walk_domain_sequence: Vec::new(),
             last_belief_formed: 0.0,
@@ -844,6 +1038,7 @@ impl SelfModel {
             pending_rule_proposals: VecDeque::new(),
             rule_rollback_entries: VecDeque::new(),
             recent_walk_fitness: VecDeque::new(),
+            replay_walk_seq: 0,
             rule_trial_history: VecDeque::new(),
             rule_regression_watch: None,
             total_signals_processed: 0,
@@ -874,6 +1069,7 @@ impl SelfModel {
             predicted_at: now(),
             confidence,
         });
+        cap_map(&mut self.predictions, 64, |a, b| a.predicted_at.total_cmp(&b.predicted_at));
     }
 
     /// Record that the tension engine abandoned an open question (by hash).
@@ -989,7 +1185,7 @@ pub(crate) fn process_with_embedding(
         let q = signal.content.clone();
         if !self_model.open_questions.contains(&q) {
             self_model.open_questions.push(q);
-            if self_model.open_questions.len() > 10 {
+            if self_model.open_questions.len() > 20 {
                 self_model.open_questions.remove(0);
                 self_model.prune_abandoned_hashes();
             }
@@ -1011,11 +1207,6 @@ pub(crate) fn process_with_embedding(
     // Track which modules are producing signals
     let source_module = signal.kind.split('_').next().unwrap_or(&signal.kind).to_string();
     *self_model.signals_by_source.entry(source_module).or_insert(0) += 1;
-
-    // Track last signal time per domain (for silence detection)
-    if !signal.domain.is_empty() {
-        self_model.last_domain_signal.insert(signal.domain.clone(), now);
-    }
 
     // Dead end tracking per domain
     if signal.kind == "dead_end" && !signal.domain.is_empty() {
@@ -1043,28 +1234,30 @@ pub(crate) fn process_with_embedding(
     }
 
     // ── Predictive Coding: compare signal to expectations ──
-    if !signal.domain.is_empty()
-        && let Some(prediction) = self_model.predictions.remove(&signal.domain) {
-            // Removal is the resolution, whatever the outcome below (tension §7).
-            self_model.predictions_resolved_total += 1;
+    if self_model.mode == CognitiveMode::Autonomous
+        && matches!(signal.kind.as_str(),
+            "walk_end" | "surprise" | "external" | "success" | "failure" | "tool_success" | "friction")
+    {
+        let domains = if signal.kind == "walk_end" {
+            signal.domain.as_str()
+        } else {
+            ""
+        };
+        let single = (signal.kind != "walk_end").then_some(signal.domain.as_str());
+        for domain in single.into_iter().chain(domains.split(',')).map(str::trim).filter(|d| !d.is_empty()) {
+            let Some(prediction) = self_model.predictions.get(domain) else { continue };
             let age = now - prediction.predicted_at;
-            // Prediction was recent enough to matter
-            if age < 60.0
-                && (signal.kind == "walk_end" || signal.kind == "surprise") {
-                    // Check if the outcome matches the prediction
-                    let predicted_ok = signal.content.contains(&prediction.predicted)
-                        || prediction.predicted.is_empty();
-                    if !predicted_ok {
-                        self_model.last_prediction_error = now;
-                        // Prediction error → spike plasticity
-                        self_model.plasticity_gate = (self_model.plasticity_gate + 0.2).min(1.0);
-                        tracing::debug!(
-                            "[core] Prediction error in {}: expected '{}', got signal kind={}",
-                            signal.domain, prediction.predicted, signal.kind
-                        );
-                    }
-                }
+            let predicted_ok = signal.content.contains(&prediction.predicted);
+            self_model.predictions.remove(domain);
+            self_model.predictions_resolved_total += 1;
+            if (0.0..60.0).contains(&age) && !predicted_ok {
+                self_model.last_prediction_error = now;
+                self_model.plasticity_gate = (self_model.plasticity_gate + 0.2).min(1.0);
+                self_model.apply_affective_event(-0.35, 0.0, 0.25, now);
+                tracing::debug!(domain, kind = %signal.kind, "prediction error");
+            }
         }
+    }
 
     // ── 2. The self-model INFLUENCES the signal ──
     // The signal is transformed by who I am right now.
@@ -1169,6 +1362,7 @@ pub(crate) fn process_with_embedding(
 
     if self_model.mode == CognitiveMode::Autonomous {
         detect_patterns(self_model, trigger_domain, now);
+        self_model.cap_maps();
     }
     (output, noticing)
 }
@@ -1426,7 +1620,7 @@ fn elapsed_decay(clock: &mut f64, now: f64) -> f64 {
     elapsed
 }
 
-fn detect_patterns(sm: &mut SelfModel, trigger_domain: Option<&str>, now: f64) {
+pub(crate) fn detect_patterns(sm: &mut SelfModel, trigger_domain: Option<&str>, now: f64) {
     let dt_hr = (elapsed_decay(&mut sm.last_pattern_decay_at, now) / 3600.0).min(24.0) as f32;
     sm.emergent_patterns.retain_mut(|pattern| {
         if now - pattern.last_seen > 60.0 {

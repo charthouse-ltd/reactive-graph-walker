@@ -396,6 +396,8 @@ pub struct ProfileFitness {
     pub fitness_mean: f32,
     #[serde(default)]
     pub fitness_m2: f32,
+    #[serde(default)]
+    pub welford_walks: u32,
 }
 
 impl ProfileFitness {
@@ -405,12 +407,18 @@ impl ProfileFitness {
     /// `approval` is recorded for observability but NOT included in `fitness` (acyclicity).
     pub fn record(&mut self, novelty: f32, surprise_kept: f32, dead_end_rate: f32,
                   repetition: f32, approval: f32, w: &SelectionWeights) {
-        let a = Self::ALPHA;
-        self.novelty = (1.0 - a) * self.novelty + a * novelty;
-        self.surprise_kept = (1.0 - a) * self.surprise_kept + a * surprise_kept;
-        self.dead_end_rate = (1.0 - a) * self.dead_end_rate + a * dead_end_rate;
-        self.repetition = (1.0 - a) * self.repetition + a * repetition;
-        self.approval = (1.0 - a) * self.approval + a * approval;
+        let update = |previous, next| {
+            if self.walks == 0 {
+                next
+            } else {
+                (1.0 - Self::ALPHA) * previous + Self::ALPHA * next
+            }
+        };
+        self.novelty = update(self.novelty, novelty);
+        self.surprise_kept = update(self.surprise_kept, surprise_kept);
+        self.dead_end_rate = update(self.dead_end_rate, dead_end_rate);
+        self.repetition = update(self.repetition, repetition);
+        self.approval = update(self.approval, approval);
         self.walks += 1;
         self.mistake_penalty *= 1.0 - Self::ALPHA;
         self.fitness = w.novelty * self.novelty
@@ -428,25 +436,28 @@ impl ProfileFitness {
             - w.dead_end_rate * dead_end_rate
             - w.repetition * repetition
             - self.mistake_penalty;
+        if self.welford_walks == 0 {
+            self.fitness_mean = 0.0;
+            self.fitness_m2 = 0.0;
+        }
+        self.welford_walks += 1;
         let delta = f_walk - self.fitness_mean;
-        self.fitness_mean += delta / self.walks as f32;
+        self.fitness_mean += delta / self.welford_walks as f32;
         self.fitness_m2 += delta * (f_walk - self.fitness_mean);
     }
 
     /// Bessel-corrected sample variance of the per-walk intrinsic. INF until >=2 walks.
     pub fn fitness_sample_var(&self) -> f32 {
-        if self.walks < 2 {
+        if self.welford_walks < 2 {
             f32::INFINITY
         } else {
-            self.fitness_m2 / (self.walks - 1) as f32
+            self.fitness_m2.max(0.0) / (self.welford_walks - 1) as f32
         }
     }
 
-    /// Standard error of `fitness`. INF when under-sampled (walks<2) OR dispersion is unknown
-    /// (m2==0 — e.g. a reloaded snapshot predating the Welford fields) → such a profile is
-    /// structurally un-cullable, the safe direction.
+    /// Standard error of `fitness`. Infinite until two Welford samples are recorded.
     pub fn fitness_stderr(&self) -> f32 {
-        if self.walks < 2 || self.fitness_m2 == 0.0 {
+        if self.welford_walks < 2 {
             return f32::INFINITY;
         }
         // The bracketed quantity is the fixed-ALPHA EWMA `fitness`, whose sampling variance
@@ -454,7 +465,7 @@ impl ProfileFitness {
         // the EWMA's memory horizon (~1/ALPHA ≈ 9 for ALPHA=0.2) instead of shrinking 1/√n
         // unboundedly — otherwise the cull gate grows over-confident at high walk counts.
         const EFF_N: u32 = 9;
-        let n = self.walks.min(EFF_N) as f32;
+        let n = self.welford_walks.min(EFF_N) as f32;
         (self.fitness_sample_var() / n).sqrt()
     }
 
@@ -761,6 +772,7 @@ pub struct WalkerResult {
     pub bias: WalkerBias,
     pub path: Vec<i32>,
     pub domains_visited: Vec<String>,
+    pub domain_counts: HashMap<String, usize>,
     pub edge_types_used: Vec<String>,
     pub total_weight: f32,
     pub surprises: usize,   // cross-domain transitions
@@ -1037,6 +1049,7 @@ mod tests {
             bias: WalkerBias::Curiosity,
             path: vec![1, 2, 3, 4],
             domains_visited: vec!["a".into(), "a".into(), "b".into()],
+            domain_counts: Default::default(),
             edge_types_used: vec![],
             total_weight: 0.0,
             surprises: 1,
@@ -1124,14 +1137,16 @@ mod tests {
     }
 
     #[test]
-    fn under_sampled_and_zero_dispersion_are_cull_immune() {
+    fn under_sampled_profiles_are_cull_immune() {
         let w = SelectionWeights::default();
         let mut p = ProfileFitness::default();
         assert!(p.fitness_stderr().is_infinite(), "walks=0 → INF");
         p.record(0.5, 0.2, 0.0, 0.0, 0.0, &w);
         assert!(p.fitness_stderr().is_infinite(), "walks=1 → INF");
         p.record(0.5, 0.2, 0.0, 0.0, 0.0, &w); // identical sample → m2 == 0
-        assert!(p.fitness_stderr().is_infinite(), "walks>=2 but m2==0 → INF guard");
+        assert_eq!(p.fitness_stderr(), 0.0);
+        assert_eq!(p.ucb(1.0), p.fitness);
+        let p = ProfileFitness { walks: 10, ..Default::default() };
         assert!(p.ucb(1.0).is_infinite() && p.ucb(1.0) > 0.0, "ucb = +INF when un-sampled");
         assert!(p.lcb(1.0).is_infinite() && p.lcb(1.0) < 0.0, "lcb = -INF when un-sampled");
     }
@@ -1168,6 +1183,7 @@ mod tests {
             bias: WalkerBias::Curiosity,
             path,
             domains_visited: vec![],
+            domain_counts: Default::default(),
             edge_types_used: vec![],
             total_weight: 0.0,
             surprises: 0,

@@ -103,6 +103,8 @@ pub struct WalkSessionSummary {
     pub dead_ends: usize,
     pub domains_visited: Vec<String>,
     pub unique_domains: usize,
+    #[serde(default)]
+    pub domain_diversity: f32,
     pub agreement_score: f32,
     pub novelty_score: f32,
     pub emotional_resonance: f32,
@@ -505,6 +507,15 @@ pub fn build_session_summary(
         }
     }
     let unique_domains = all_domains.len();
+    let mut counted_domains = std::collections::BTreeSet::new();
+    let mut domain_hops = 0;
+    for (domain, count) in walker_results.iter().flat_map(|result| &result.domain_counts) {
+        if *count > 0 {
+            counted_domains.insert(domain);
+            domain_hops += count;
+        }
+    }
+    let domain_diversity = counted_domains.len() as f32 / domain_hops.max(1) as f32;
 
     let recent_noticings: Vec<String> = sm.noticings.iter()
         .rev()
@@ -545,6 +556,7 @@ pub fn build_session_summary(
         dead_ends: all_dead_ends,
         domains_visited: all_domains,
         unique_domains,
+        domain_diversity,
         agreement_score: output.agreement_score,
         novelty_score: output.novelty_score,
         emotional_resonance: output.emotional_resonance,
@@ -569,11 +581,7 @@ pub fn diagnose_session(summary: &WalkSessionSummary, sm: &SelfModel) -> CriticD
     let total_steps = summary.total_hops.max(1) as f32;
     let surprise_density = summary.surprises as f32 / total_steps;
     let dead_end_ratio = summary.dead_ends as f32 / total_steps;
-    let domain_diversity = if summary.domains_visited.is_empty() {
-        0.0
-    } else {
-        summary.unique_domains as f32 / summary.domains_visited.len() as f32
-    };
+    let domain_diversity = summary.domain_diversity;
 
     let is_stuck = summary.consecutive_repetitions > 2;
     let prediction_error_recent = summary.prediction_error_seconds_ago < 60.0;
@@ -728,26 +736,27 @@ pub fn diagnose_session(summary: &WalkSessionSummary, sm: &SelfModel) -> CriticD
 }
 
 /// Format the session summary + diagnosis as an LLM prompt.
+fn prompt_field(value: &str) -> String {
+    crate::walker::neutralise(value).chars().take(120).collect()
+}
+
+fn prompt_list(values: &[String], separator: &str) -> String {
+    values.iter().map(|value| prompt_field(value)).collect::<Vec<_>>().join(separator)
+}
+
 fn format_critic_prompt(summary: &WalkSessionSummary, diagnosis: &CriticDiagnosis) -> String {
-    // Top-k the domain list: it grows with the graph and would otherwise
-    // dump an unbounded subgraph into the prompt. The unique count is kept
-    // separately, so the signal survives the cap.
     const MAX_DOMAINS_IN_PROMPT: usize = 12;
-    let domains_str = if summary.domains_visited.len() > MAX_DOMAINS_IN_PROMPT {
-        format!(
-            "{}, …(+{} more)",
-            summary.domains_visited[..MAX_DOMAINS_IN_PROMPT].join(", "),
-            summary.domains_visited.len() - MAX_DOMAINS_IN_PROMPT
-        )
-    } else {
-        summary.domains_visited.join(", ")
-    };
-    let noticings_str = summary.recent_noticings.join("; ");
-    let wm_str = summary.working_memory.join("; ");
+    let domain_limit = summary.domains_visited.len().min(MAX_DOMAINS_IN_PROMPT);
+    let mut domains_str = prompt_list(&summary.domains_visited[..domain_limit], ", ");
+    if domain_limit < summary.domains_visited.len() {
+        domains_str.push_str(&format!(", …(+{} more)", summary.domains_visited.len() - domain_limit));
+    }
+    let noticings_str = prompt_list(&summary.recent_noticings, "; ");
+    let wm_str = prompt_list(&summary.working_memory, "; ");
     let biases_str: Vec<String> = summary.bias_weights.iter()
         .enumerate().map(|(i, w)| format!("b{}={:.2}", i, w)).collect();
     let attention_str: Vec<String> = summary.top_attention.iter()
-        .map(|(d, w)| format!("{}={:.2}", d, w)).collect();
+        .map(|(d, w)| format!("{}={:.2}", prompt_field(d), w)).collect();
 
     format!(
         "Session: {} hops, {} walkers, {} surprises, {} dead ends\n\
@@ -768,25 +777,78 @@ fn format_critic_prompt(summary: &WalkSessionSummary, diagnosis: &CriticDiagnosi
         summary.consecutive_repetitions,
         if summary.prediction_error_seconds_ago == f64::MAX { "never".into() }
         else { format!("{:.0}", summary.prediction_error_seconds_ago) },
-        noticings_str, summary.new_beliefs.join("; "), wm_str,
+        noticings_str, prompt_list(&summary.new_beliefs, "; "), wm_str,
         biases_str.join(", "), attention_str.join(", "),
-        diagnosis.primary_diagnosis, diagnosis.explanation,
-        diagnosis.algorithmic_adjustments.verdict,
+        diagnosis.primary_diagnosis, prompt_field(&diagnosis.explanation),
+        prompt_field(&diagnosis.algorithmic_adjustments.verdict),
     )
+}
+
+const MAX_METACOG_PHASES: usize = 8;
+
+fn first_json_object(response: &str) -> Option<serde_json::Value> {
+    let (mut depth, mut start) = (0, 0);
+    let (mut quoted, mut escaped) = (false, false);
+    for (index, byte) in response.bytes().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' if depth > 0 => quoted = true,
+            b'{' => {
+                if depth == 0 {
+                    start = index;
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && let Ok(value) = serde_json::from_str(&response[start..=index]) {
+                    return Some(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn bounded_phases(phases: &[MetacogPhase]) -> Vec<MetacogPhase> {
+    let mut bounded: Vec<_> = phases.iter().copied().take(MAX_METACOG_PHASES).collect();
+    for required in [MetacogPhase::Draft, MetacogPhase::Critique] {
+        if phases.contains(&required) && !bounded.contains(&required) {
+            if bounded.len() == MAX_METACOG_PHASES {
+                let index = bounded.iter().rposition(|phase| {
+                    *phase == MetacogPhase::ReflectivePause
+                        || bounded.iter().filter(|other| *other == phase).count() > 1
+                }).expect("an eight-phase sequence has a redundant phase");
+                bounded.remove(index);
+            }
+            bounded.push(required);
+        }
+    }
+    bounded
 }
 
 /// Parse LLM critic response into structured adjustments.
 fn parse_critic_response(response: &str, fallback: &CriticAdjustment) -> Option<CriticAdjustment> {
-    let json = response.get(response.find('{')?..=response.rfind('}')?)?;
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let value = first_json_object(response)?;
     let verdict = value.get("verdict").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty());
     let plasticity = value.get("plasticity_delta").and_then(finite_f32);
     let bias_deltas: BiasDimensionDeltas = value.get("bias_deltas")
         .and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     let attention_deltas: HashMap<String, f32> = value.get("attention_deltas")
         .and_then(|v| v.as_object()).into_iter().flatten()
+        .filter(|(domain, _)| crate::core::valid_label(domain))
         .filter_map(|(domain, v)| Some((domain.clone(), finite_f32(v)?))).collect();
-    let critic_rule_delta: CriticRuleDelta = value.get("critic_rule_delta")
+    let mut critic_rule_delta: CriticRuleDelta = value.get("critic_rule_delta")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .filter(|delta: &CriticRuleDelta| [
             delta.min_energy, delta.agreement_threshold_autonomous,
@@ -794,6 +856,7 @@ fn parse_critic_response(response: &str, fallback: &CriticAdjustment) -> Option<
             delta.wound_guard_threshold, delta.wound_confidence_floor,
         ].into_iter().flatten().all(f32::is_finite))
         .unwrap_or_default();
+    critic_rule_delta.phase_order = critic_rule_delta.phase_order.as_deref().map(bounded_phases);
     let spawn_bias_variants = value.get("spawn_bias_variants").and_then(|v| v.as_u64())
         .unwrap_or_default().min(2) as u8;
     if verdict.is_none() && plasticity.is_none() && bias_deltas == BiasDimensionDeltas::default()
@@ -803,7 +866,7 @@ fn parse_critic_response(response: &str, fallback: &CriticAdjustment) -> Option<
     }
     Some(CriticAdjustment {
         verdict: verdict.unwrap_or(&fallback.verdict).to_owned(),
-        plasticity_delta: plasticity.map(|v| v.clamp(-0.3, 0.3)).unwrap_or(fallback.plasticity_delta),
+        plasticity_delta: plasticity.unwrap_or(fallback.plasticity_delta).clamp(-0.3, 0.3),
         bias_deltas, attention_deltas, critic_rule_delta, spawn_bias_variants, escalate_to_llm: false,
     })
 }
@@ -906,7 +969,7 @@ pub fn apply_critic_adjustments(sm: &mut SelfModel, adj: &CriticAdjustment) {
     if sm.mode != CognitiveMode::Autonomous {
         return;
     }
-    sm.plasticity_gate = (sm.plasticity_gate + adj.plasticity_delta).clamp(0.05, 0.95);
+    sm.plasticity_gate = (sm.plasticity_gate + adj.plasticity_delta.clamp(-0.3, 0.3)).clamp(0.05, 0.95);
 
     adj.bias_deltas.apply(&mut sm.learned_biases);
 
@@ -930,22 +993,22 @@ fn apply_rule_delta(sm: &mut SelfModel, delta: &CriticRuleDelta) {
 
 /// The clamps of [`apply_rule_delta`], on bare parts (so trials can apply to a snapshot).
 fn apply_rule_delta_parts(rules: &mut CriticRuleProfile, phase_order: &mut Vec<MetacogPhase>, delta: &CriticRuleDelta) {
-    if let Some(v) = delta.min_energy {
+    if let Some(v) = delta.min_energy.filter(|v| v.is_finite()) {
         rules.min_energy = v.clamp(0.05, 0.6);
     }
-    if let Some(v) = delta.agreement_threshold_autonomous {
+    if let Some(v) = delta.agreement_threshold_autonomous.filter(|v| v.is_finite()) {
         rules.agreement_threshold_autonomous = v.clamp(0.05, 0.9);
     }
-    if let Some(v) = delta.agreement_threshold_compliant {
+    if let Some(v) = delta.agreement_threshold_compliant.filter(|v| v.is_finite()) {
         rules.agreement_threshold_compliant = v.clamp(0.05, 0.95);
     }
-    if let Some(v) = delta.max_attention_saturation {
+    if let Some(v) = delta.max_attention_saturation.filter(|v| v.is_finite()) {
         rules.max_attention_saturation = v.clamp(0.3, 0.95);
     }
-    if let Some(v) = delta.wound_guard_threshold {
+    if let Some(v) = delta.wound_guard_threshold.filter(|v| v.is_finite()) {
         rules.wound_guard_threshold = v.clamp(0.1, 0.95);
     }
-    if let Some(v) = delta.wound_confidence_floor {
+    if let Some(v) = delta.wound_confidence_floor.filter(|v| v.is_finite()) {
         rules.wound_confidence_floor = v.clamp(0.1, 0.99);
     }
     if let Some(phases) = &delta.phase_order {
@@ -953,7 +1016,7 @@ fn apply_rule_delta_parts(rules: &mut CriticRuleProfile, phase_order: &mut Vec<M
         let has_draft = phases.iter().any(|p| p == &MetacogPhase::Draft);
         let has_critique = phases.iter().any(|p| p == &MetacogPhase::Critique);
         if has_draft && has_critique {
-            *phase_order = phases.clone();
+            *phase_order = bounded_phases(phases);
         }
     }
 }
@@ -984,7 +1047,7 @@ fn perturb_child(parent: &crate::graph::LearnedBias) -> crate::graph::LearnedBia
 
 pub(crate) fn spawn_bias_variants(sm: &mut SelfModel, count: u8) {
     let before = sm.learned_biases.len();
-    for _ in 0..count {
+    for _ in 0..count.min(2) {
         if sm.learned_biases.len() >= MAX_LEARNED_BIASES {
             break;
         }
@@ -1393,6 +1456,8 @@ impl ReplayEntry {
 /// Outcome of one rule trial (the doc's "EvaluationResult").
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleTrialRecord {
+    #[serde(default)]
+    pub replay_walk_seq: u64,
     pub ts: f64,
     pub delta: CriticRuleDelta,
     pub calib_current: f32,
@@ -1435,6 +1500,7 @@ pub fn record_replay_entry(sm: &mut SelfModel, entry: ReplayEntry) {
     if sm.mode != CognitiveMode::Autonomous {
         return;
     }
+    sm.replay_walk_seq = sm.replay_walk_seq.saturating_add(1);
     let was = sm.recent_walk_fitness.len();
     sm.recent_walk_fitness.push_back(entry);
     while sm.recent_walk_fitness.len() > REPLAY_M {
@@ -1609,12 +1675,13 @@ pub fn trial_pending_rules(sm: &mut SelfModel) {
     let live_metric = sm.agreement_metric;
     let scored_with = if shadow { AgreementMetric::Domain } else { live_metric };
 
-    // Never re-trial an identical delta that was already rejected under the same scoring
-    // (exact equality only). A Legacy-scored rejection does not block a Domain-scored trial.
+    // Reconsider an identical rejection once the replay window has turned over.
     if sm
         .rule_trial_history
         .iter()
-        .any(|r| !r.accepted && r.shadow == shadow && r.scored_with == scored_with && r.delta == proposal.delta)
+        .any(|r| !r.accepted && r.shadow == shadow && r.scored_with == scored_with
+            && r.delta == proposal.delta
+            && sm.replay_walk_seq.saturating_sub(r.replay_walk_seq) < REPLAY_M as u64)
     {
         tracing::info!(
             "[selection] rule trial skipped: identical delta already rejected ({})",
@@ -1651,6 +1718,7 @@ pub fn trial_pending_rules(sm: &mut SelfModel) {
     }
 
     push_trial_record(sm, RuleTrialRecord {
+        replay_walk_seq: sm.replay_walk_seq,
         ts: crate::core::now(),
         delta: proposal.delta.clone(),
         calib_current,
@@ -1831,6 +1899,7 @@ pub fn check_rule_regression(sm: &mut SelfModel) {
 
 /// Record a motor output to an audience member. Updates audience model.
 pub fn record_audience_output(sm: &mut SelfModel, audience_id: &str, message: &str, domain: &str) {
+    let message = crate::core::safe_truncate(message, 500);
     let embedding = (message.len() > 10).then(|| crate::embed::embed_text(message).ok()).flatten();
     record_audience_output_with_embedding(sm, audience_id, message, domain, embedding);
 }
@@ -1838,17 +1907,17 @@ pub fn record_audience_output(sm: &mut SelfModel, audience_id: &str, message: &s
 pub(crate) fn record_audience_output_with_embedding(
     sm: &mut SelfModel, audience_id: &str, message: &str, domain: &str, embedding: Option<Vec<f32>>,
 ) {
+    let domain = crate::core::safe_truncate(domain, 64);
     sm.active_audience_id = Some(audience_id.to_string());
     let audience = sm.audience_model.entry(audience_id.to_string())
         .or_insert_with(|| AudienceBeliefs::new(audience_id));
 
     audience.last_interaction = crate::core::now();
-    audience.last_message_sent = message.to_string();
+    audience.last_message_sent = crate::core::safe_truncate(message, 500).to_owned();
     audience.interaction_count += 1;
 
     if !domain.is_empty() && !audience.topics_discussed.contains(&domain.to_string()) {
         audience.topics_discussed.push(domain.to_string());
-        if audience.topics_discussed.len() > 20 { audience.topics_discussed.remove(0); }
     }
 
     if let Some(embedding) = embedding {
@@ -1860,27 +1929,13 @@ pub(crate) fn record_audience_output_with_embedding(
         *knowledge = (*knowledge + 0.1).min(1.0);
     }
 
-    // Bound the audience model so an always-on social process can't leak memory:
-    // beyond the cap, evict the least-recently-seen audience. The entry we just
-    // touched has last_interaction = now, so it is never the one evicted.
-    const MAX_AUDIENCES: usize = 500;
-    if sm.audience_model.len() > MAX_AUDIENCES
-        && let Some(oldest) = sm
-            .audience_model
-            .iter()
-            .min_by(|a, b| {
-                a.1.last_interaction
-                    .partial_cmp(&b.1.last_interaction)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(k, _)| k.clone())
-        {
-            sm.audience_model.remove(&oldest);
-        }
+    audience.cap();
+    sm.cap_audiences();
 }
 
 /// Record a response from an audience member. Compares expected vs actual — ToM prediction error.
 pub fn record_audience_response(sm: &mut SelfModel, audience_id: &str, response: &str) -> Option<Noticing> {
+    let response = crate::core::safe_truncate(response, 500);
     let embedding = sm.audience_model.get(audience_id)
         .and_then(|audience| audience.last_context_embedding.as_ref())
         .and_then(|_| crate::embed::embed_text(response).ok());
@@ -1893,28 +1948,33 @@ pub(crate) fn record_audience_response_with_embedding(
     let audience = sm.audience_model.entry(audience_id.to_string())
         .or_insert_with(|| AudienceBeliefs::new(audience_id));
 
-    audience.last_message_received = Some(response.to_string());
+    audience.last_message_received = Some(crate::core::safe_truncate(response, 500).to_owned());
     audience.last_interaction = crate::core::now();
     audience.interaction_count += 1;
 
-    if let (Some(last_ctx), Some(resp_emb)) = (&audience.last_context_embedding, embedding) {
+    let noticing = if let (Some(last_ctx), Some(resp_emb)) = (&audience.last_context_embedding, embedding) {
         let sim = crate::embed::cosine_similarity(resp_emb, last_ctx);
         crate::metrics::record_tom_prediction(sim >= 0.4);
         if sim < 0.4 {
             audience.relationship_valence = (audience.relationship_valence - 0.05).max(-1.0);
-            return Some(Noticing {
+            Some(Noticing {
                 kind: "tom_prediction_error".into(),
                 observation: format!("{}'s response diverged from expected (sim={:.2})", audience_id, sim),
                 domain: "social".into(),
                 significance: 0.4,
                 valence: -0.1,
                 timestamp: crate::core::now(),
-            });
+            })
         } else {
             audience.relationship_valence = (audience.relationship_valence + 0.02).min(1.0);
+            None
         }
-    }
-    None
+    } else {
+        None
+    };
+    audience.cap();
+    sm.cap_audiences();
+    noticing
 }
 
 /// Format audience context for inclusion in walker/LLM prompts.
@@ -1924,22 +1984,24 @@ pub fn format_audience_context(sm: &SelfModel, audience_id: &str) -> String {
         None => return String::new(),
     };
 
-    let known: Vec<String> = audience.estimated_knowledge.iter()
+    let mut known: Vec<String> = audience.estimated_knowledge.iter()
         .filter(|(_, v)| **v > 0.3)
-        .map(|(k, v)| format!("{} ({:.0}%)", k, v * 100.0)).collect();
+        .map(|(k, v)| format!("{} ({:.0}%)", prompt_field(k), v * 100.0)).collect();
 
-    let interested: Vec<String> = audience.estimated_interest.iter()
+    let mut interested: Vec<String> = audience.estimated_interest.iter()
         .filter(|(_, v)| **v > 0.3)
-        .map(|(k, v)| format!("{} ({:.0}%)", k, v * 100.0)).collect();
+        .map(|(k, v)| format!("{} ({:.0}%)", prompt_field(k), v * 100.0)).collect();
 
-    let mut parts = vec![format!("You're talking to {}", audience_id)];
+    known.sort();
+    interested.sort();
+    let mut parts = vec![format!("You're talking to {}", prompt_field(audience_id))];
     if !known.is_empty() { parts.push(format!("They know: {}", known.join(", "))); }
     if !interested.is_empty() { parts.push(format!("They care: {}", interested.join(", "))); }
     parts.push(format!("Relationship: {:.0}%, {} interactions",
         audience.relationship_valence * 100.0, audience.interaction_count));
 
     if !audience.last_message_sent.is_empty() {
-        let preview: String = audience.last_message_sent.chars().take(80).collect();
+        let preview = prompt_field(&audience.last_message_sent);
         parts.push(format!("You last said: \"{}\"", preview));
     }
     parts.join(". ")
@@ -2034,6 +2096,7 @@ mod tests {
                 bias: WalkerBias::Curiosity,
                 path: vec![1, 2, 3],
                 domains_visited: vec!["markets".into(), "psychology".into()],
+                domain_counts: Default::default(),
                 edge_types_used: vec!["related".into(), "caused".into()],
                 total_weight: 2.5,
                 surprises: 1,
@@ -2047,6 +2110,7 @@ mod tests {
                 bias: WalkerBias::Experience,
                 path: vec![1, 4, 5],
                 domains_visited: vec!["markets".into(), "tech".into()],
+                domain_counts: Default::default(),
                 edge_types_used: vec!["reinforces".into()],
                 total_weight: 1.8,
                 surprises: 2,
@@ -2060,6 +2124,7 @@ mod tests {
                 bias: WalkerBias::Fear,
                 path: vec![2, 1, 6],
                 domains_visited: vec!["psychology".into(), "markets".into()],
+                domain_counts: Default::default(),
                 edge_types_used: vec!["contradicts".into()],
                 total_weight: 1.2,
                 surprises: 0,
@@ -2073,6 +2138,7 @@ mod tests {
                 bias: WalkerBias::Random,
                 path: vec![3, 7],
                 domains_visited: vec!["markets".into()],
+                domain_counts: Default::default(),
                 edge_types_used: vec!["similar".into()],
                 total_weight: 0.5,
                 surprises: 0,
@@ -2139,6 +2205,7 @@ mod tests {
                 bias: WalkerBias::Experience,
                 path: vec![1, 2],
                 domains_visited: vec!["markets".into()],
+                domain_counts: Default::default(),
                 edge_types_used: vec!["related".into()],
                 total_weight: 0.3,
                 surprises: 0,
@@ -2152,6 +2219,7 @@ mod tests {
                 bias: WalkerBias::Experience,
                 path: vec![1, 2],
                 domains_visited: vec!["markets".into()],
+                domain_counts: Default::default(),
                 edge_types_used: vec!["related".into()],
                 total_weight: 0.3,
                 surprises: 1,  // Very few surprises
@@ -2259,6 +2327,7 @@ mod tests {
                 bias: WalkerBias::Curiosity,
                 path: vec![1, 2, 3, 4, 5],
                 domains_visited: vec!["markets".into(), "psychology".into(), "tech".into(), "science".into()],
+                domain_counts: Default::default(),
                 edge_types_used: vec!["related".into(); 4],
                 total_weight: 5.0,
                 surprises: 12,
@@ -2291,6 +2360,7 @@ mod tests {
                 bias: WalkerBias::Curiosity,
                 path: vec![1, 2, 3],
                 domains_visited: vec!["a".into()],
+                domain_counts: Default::default(),
                 edge_types_used: vec!["related".into()],
                 total_weight: 1.0,
                 surprises: 5,
@@ -2659,6 +2729,7 @@ mod tests {
                 bias: WalkerBias::Experience,
                 path: vec![1],
                 domains_visited: vec!["markets".into()],
+                domain_counts: Default::default(),
                 edge_types_used: vec!["related".into()],
                 total_weight: 0.1,
                 surprises: 0,
@@ -2750,6 +2821,7 @@ mod tests {
         b.scorecard.surprise_kept = surprise;
         b.scorecard.fitness = fitness;
         b.scorecard.walks = walks;
+        b.scorecard.welford_walks = walks;
         b.scorecard.fitness_m2 = m2;
         b
     }
@@ -3215,6 +3287,7 @@ mod tests {
 
         for _ in 0..(TRIAL_HISTORY_CAP * 10) {
             push_trial_record(&mut sm, RuleTrialRecord {
+                replay_walk_seq: 0,
                 ts: 0.0, delta: CriticRuleDelta::default(), calib_current: 0.0, calib_proposed: 0.0,
                 margin: 0.0, accepted: false, shadow: true,
                 scored_with: AgreementMetric::Domain, calib_current_live: None, calib_proposed_live: None,
@@ -3327,6 +3400,7 @@ mod tests {
     #[test]
     fn stage2_old_trial_record_without_scored_with_loads_as_legacy() {
         let rec = RuleTrialRecord {
+            replay_walk_seq: 0,
             ts: 1.0, delta: delta_threshold(0.5), calib_current: 0.5, calib_proposed: 0.5,
             margin: 0.05, accepted: false, shadow: true,
             scored_with: AgreementMetric::Domain, calib_current_live: Some(0.5), calib_proposed_live: Some(0.5),
@@ -3344,6 +3418,7 @@ mod tests {
     #[test]
     fn stage2_dedup_respects_scored_with() {
         let rejected = |delta: CriticRuleDelta, scored_with: AgreementMetric| RuleTrialRecord {
+            replay_walk_seq: 0,
             ts: 0.0, delta, calib_current: 0.5, calib_proposed: 0.5, margin: 0.05,
             accepted: false, shadow: true, scored_with, calib_current_live: None, calib_proposed_live: None,
         };

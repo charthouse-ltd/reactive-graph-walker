@@ -121,6 +121,7 @@ impl MotorMode {
 #[serde(rename_all = "snake_case")]
 pub enum ProposalStatus {
     Pending,
+    Sending,
     ApprovedSent,
     ApprovedSendFailed,
     Rejected,
@@ -215,8 +216,27 @@ pub struct MotorGate {
     origins: Mutex<VecDeque<(uuid::Uuid, MotorOrigin)>>,
     // Serialize callback read/update/learning, without holding a std mutex across I/O.
     outcome_writer: tokio::sync::Mutex<()>,
+    walk_outcome_writer: tokio::sync::Mutex<()>,
     pub(crate) eligibility: Mutex<crate::consolidation::TraceRing>,
     pub(crate) sleep_cycle: tokio::sync::Mutex<()>,
+}
+
+struct ApprovalInFlight<'a> {
+    gate: &'a MotorGate,
+    id: u64,
+}
+
+impl Drop for ApprovalInFlight<'_> {
+    fn drop(&mut self) {
+        let mut proposals = self.gate.proposals.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(proposal) = proposals.iter_mut().find(|proposal| proposal.id == self.id)
+            && proposal.status == ProposalStatus::Sending
+        {
+            proposal.status = ProposalStatus::ApprovedSendFailed;
+            proposal.send_result = Some("delivery interrupted".into());
+            self.gate.counters.send_failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 fn now_secs() -> u64 {
@@ -238,6 +258,7 @@ impl MotorGate {
             episodic: Mutex::new(crate::episodic::EpisodicMemory::new()),
             origins: Mutex::new(VecDeque::new()),
             outcome_writer: tokio::sync::Mutex::new(()),
+            walk_outcome_writer: tokio::sync::Mutex::new(()),
             eligibility: Mutex::default(),
             sleep_cycle: tokio::sync::Mutex::new(()),
         }
@@ -286,7 +307,6 @@ impl MotorGate {
             }
             MotorMode::Propose => {
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                self.counters.proposed.fetch_add(1, Ordering::Relaxed);
                 tracing::info!(
                     "[motor] PROPOSE: queued #{} {} from {} (domain={})",
                     id, cmd.action, source, cmd.domain
@@ -296,8 +316,11 @@ impl MotorGate {
                     // Prefer evicting a decided entry; otherwise drop the oldest pending.
                     let idx = q
                         .iter()
-                        .position(|p| p.status != ProposalStatus::Pending)
-                        .unwrap_or(0);
+                        .position(|p| !matches!(p.status, ProposalStatus::Pending | ProposalStatus::Sending))
+                        .or_else(|| q.iter().position(|p| p.status == ProposalStatus::Pending));
+                    let Some(idx) = idx else {
+                        return DispatchOutcome::Dropped;
+                    };
                     if let Some(old) = q.remove(idx)
                         && old.status == ProposalStatus::Pending
                     {
@@ -320,6 +343,7 @@ impl MotorGate {
                     send_result: None,
                     timeout,
                 });
+                self.counters.proposed.fetch_add(1, Ordering::Relaxed);
                 DispatchOutcome::Queued(id)
             }
             MotorMode::Live => match send(base_url, &cmd, timeout).await {
@@ -373,11 +397,12 @@ impl MotorGate {
                 ProposalStatus::Expired => return Err(GateError::Expired),
                 _ => return Err(GateError::AlreadyDecided),
             }
-            p.status = ProposalStatus::ApprovedSendFailed; // provisional until the send returns
+            p.status = ProposalStatus::Sending;
             p.decided_at = Some(now);
             p.send_result = Some("sending".into());
             (p.target.clone(), p.command.clone(), p.timeout)
         };
+        let _in_flight = ApprovalInFlight { gate: self, id };
         self.counters.approved.fetch_add(1, Ordering::Relaxed);
 
         let (status, result) = match send(&target, &cmd, timeout).await {
@@ -408,7 +433,6 @@ impl MotorGate {
                 p.send_result = Some(result);
                 Ok(p.clone())
             }
-            // Evicted while sending (queue overflow); report what happened anyway.
             None => Err(GateError::NotFound),
         }
     }
@@ -502,7 +526,7 @@ pub fn missing_send_credential(mode: MotorMode, bearer: Option<&str>, key: Optio
 }
 
 static GATE: OnceLock<Arc<MotorGate>> = OnceLock::new();
-static FALLBACK_GATE: OnceLock<MotorGate> = OnceLock::new();
+static FALLBACK_GATE: OnceLock<Arc<MotorGate>> = OnceLock::new();
 
 /// Install the process-wide gate (once, from api::serve). Returns the installed gate.
 pub fn install_gate(mode: MotorMode) -> Arc<MotorGate> {
@@ -510,10 +534,16 @@ pub fn install_gate(mode: MotorMode) -> Arc<MotorGate> {
 }
 
 /// The process-wide gate. Uninitialised (examples, tests) → a Shadow gate.
+pub(crate) fn shared_gate() -> Arc<MotorGate> {
+    GATE.get().unwrap_or_else(|| {
+        FALLBACK_GATE.get_or_init(|| Arc::new(MotorGate::new(MotorMode::Shadow)))
+    }).clone()
+}
+
 pub fn gate() -> &'static MotorGate {
     match GATE.get() {
         Some(g) => g.as_ref(),
-        None => FALLBACK_GATE.get_or_init(|| MotorGate::new(MotorMode::Shadow)),
+        None => FALLBACK_GATE.get_or_init(|| Arc::new(MotorGate::new(MotorMode::Shadow))),
     }
 }
 
@@ -544,15 +574,15 @@ fn delivery(status: u16, body: &str) -> Result<(), String> {
 }
 
 pub(crate) fn motor_url() -> String {
-    std::env::var("RGW_MOTOR_URL").or_else(|_| std::env::var("JULIAN_URL")).unwrap_or_default()
+    std::env::var("RGW_MOTOR_URL").unwrap_or_default()
 }
 
 pub(crate) fn motor_bearer() -> Option<String> {
-    std::env::var("RGW_MOTOR_BEARER").or_else(|_| std::env::var("RGW_JULIAN_BEARER")).ok()
+    std::env::var("RGW_MOTOR_BEARER").ok()
 }
 
 pub(crate) fn motor_key() -> Option<String> {
-    std::env::var("RGW_MOTOR_KEY").or_else(|_| std::env::var("RGW_JULIAN_KEY")).ok()
+    std::env::var("RGW_MOTOR_KEY").ok()
 }
 
 /// POST a motor command. Crate-private: only MotorGate calls this.
@@ -964,7 +994,7 @@ mod correlation_tests {
 
 fn motor_request(base_url: &str, cmd: &MotorCommand, timeout: Duration,
     bearer: Option<&str>, key: Option<&str>) -> reqwest::RequestBuilder {
-    let mut request = reqwest::Client::new()
+    let mut request = crate::provider::http_client()
         .post(format!("{}/api/admin/rgw/execute", base_url.trim_end_matches('/')))
         .json(cmd).timeout(timeout);
     if let Some(value) = bearer.filter(|s| !s.trim().is_empty()) {
@@ -1139,14 +1169,13 @@ impl MotorGate {
         model: &tokio::sync::Mutex<crate::core::SelfModel>,
         callback: crate::consolidation::WalkCallback,
     ) -> Result<bool, OutcomeError> {
-        let _writer = self.outcome_writer.lock().await;
+        let _writer = self.walk_outcome_writer.lock().await;
         let trace = self.eligibility.lock().unwrap_or_else(|e| e.into_inner()).get(callback.id);
         let Some(trace) = trace else {
             return crate::db::wake_feedback_exists(pool, callback.id).await
                 .map_err(|error| OutcomeError::Storage(error.into()));
         };
-        let mut model = model.lock().await;
-        if !trace.eligible() || model.mode == crate::core::CognitiveMode::Compliant {
+        if !trace.eligible() || model.lock().await.mode == crate::core::CognitiveMode::Compliant {
             return Ok(true);
         }
         let now = crate::core::now();
@@ -1154,6 +1183,7 @@ impl MotorGate {
         let inserted = crate::db::persist_wake_feedback(pool, callback.id, &feedback).await
             .map_err(|error| OutcomeError::Storage(error.into()))?;
         if inserted {
+            let mut model = model.lock().await;
             trace.apply(feedback, &mut model, now);
         }
         Ok(true)

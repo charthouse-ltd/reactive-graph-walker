@@ -51,7 +51,8 @@ struct DeepSeekChoice {
 
 #[derive(Debug, Deserialize)]
 struct DeepSeekMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 /// The `usage` object DeepSeek returns (OpenAI-compatible shape).
@@ -85,7 +86,7 @@ impl LlmEngine {
             api_key: api_key.to_string(),
             model: model.to_string(),
             base_url: "https://api.deepseek.com".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::provider::http_client().clone(),
         };
 
         tracing::info!("[llm] DeepSeek engine ready: model={}", model);
@@ -166,7 +167,7 @@ impl LlmEngine {
         let url = format!("{}/v1/chat/completions", self.base_url);
 
         tracing::info!("[llm] POST {} model={} max_tokens={:?} temp={:.2} ({} turns)",
-            url, model, max_tokens, temperature, history.len());
+            url.split('?').next().unwrap_or_default(), model, max_tokens, temperature, history.len());
 
         let resp = self
             .client
@@ -177,32 +178,29 @@ impl LlmEngine {
             .timeout(std::time::Duration::from_secs(60))
             .send()
             .await
-            .inspect_err(|_| crate::metrics::record_failure())?;
+            .inspect_err(|_| crate::metrics::record_failure())
+            .map_err(reqwest::Error::without_url)?;
 
         tracing::info!("[llm] DeepSeek response: HTTP {} ({} bytes)",
             resp.status().as_u16(), resp.content_length().unwrap_or(0));
 
-        if !resp.status().is_success() {
+        let status = resp.status();
+        let bytes = crate::provider::read_response_body(resp).await
+            .inspect_err(|_| crate::metrics::record_failure())?;
+        if !status.is_success() {
             crate::metrics::record_failure();
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let preview: String = text.chars().take(300).collect();
-            anyhow::bail!("DeepSeek {} — {}", status, preview);
+            anyhow::bail!("DeepSeek returned HTTP {status}");
         }
 
-        let data: DeepSeekResponse = resp.json().await.inspect_err(|_| crate::metrics::record_failure())?;
+        let data: DeepSeekResponse = serde_json::from_slice(&bytes)
+            .inspect_err(|_| crate::metrics::record_failure())?;
         let reported = data.usage.unwrap_or_default();
         let content = data
             .choices
             .into_iter()
             .next()
-            .map(|c| c.message.content)
+            .and_then(|c| c.message.content)
             .unwrap_or_default();
-
-        if content.is_empty() {
-            crate::metrics::record_failure();
-            anyhow::bail!("DeepSeek returned empty response");
-        }
 
         // Prefer the API's real token counts; fall back to a char/4 estimate
         // so cost accounting is never blind even if `usage` is absent.
@@ -220,6 +218,11 @@ impl LlmEngine {
         };
 
         crate::metrics::record_call(model, usage.prompt_tokens as u64, usage.completion_tokens as u64);
+
+        if content.trim().is_empty() {
+            crate::metrics::record_failure();
+            anyhow::bail!("DeepSeek returned empty response");
+        }
 
         Ok((content, usage))
     }

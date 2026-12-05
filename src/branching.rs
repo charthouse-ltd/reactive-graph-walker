@@ -130,6 +130,7 @@ impl Scout {
                 bias,
                 path: vec![node],
                 domains_visited: Vec::new(),
+                domain_counts: Default::default(),
                 edge_types_used: Vec::new(),
                 total_weight: 0.0,
                 surprises: 0,
@@ -140,6 +141,23 @@ impl Scout {
                 step_stats: Default::default(),
             },
         }
+    }
+
+    fn restart(
+        &mut self,
+        plan: &crate::seeding::SeedPlan,
+        cache: &EdgeCache,
+        collective: &mut WalkerCollective,
+        refractory: &HashSet<i32>,
+    ) -> bool {
+        let Some(node) = crate::walker::restart_at_seed(&mut self.result, plan, &mut self.rng, refractory) else {
+            return false;
+        };
+        let domain = cache.get_domain(node).unwrap_or_default();
+        collective.transition(&self.domain, &domain);
+        collective.arrive(node, self.root_lineage_id);
+        self.domain = domain;
+        true
     }
 
     fn finish(self, collective: &mut WalkerCollective) -> Trail {
@@ -232,32 +250,32 @@ pub(crate) async fn traverse(
             budget -= 1;
         }
         let current = *scout.result.path.last().expect("scout has a start node");
-        let restart = plan
-            .filter(|_| scout.step > 1 && scout.rng.random::<f32>() < crate::seeding::RESTART_PROB);
-        if let Some(plan) = restart
-            && let Some(node) = crate::walker::restart_at_seed(&mut scout.result, plan, &mut scout.rng, &refractory_nodes)
+        let root_plan = plan.filter(|_| scout.generation == 0 && scout.remaining > 0);
+        if let Some(plan) = root_plan
+            && scout.step > 1
+            && scout.rng.random::<f32>() < crate::seeding::RESTART_PROB
+            && scout.restart(plan, cache, &mut collective, &refractory_nodes)
         {
-            let domain = cache.get_domain(node).unwrap_or_default();
-            collective.transition(&scout.domain, &domain);
-            collective.arrive(node, scout.id);
-            scout.domain = domain;
-            if scout.remaining == 0 {
-                finished.insert(scout.id, scout.finish(&mut collective));
-            } else {
-                queue.push_back(scout);
-            }
+            queue.push_back(scout);
             continue;
         }
-        if refractory_nodes.contains(&current) || !cache.load_lazy(current).await? {
-            scout.result.step_stats.cache_miss_stops += 1;
-            finished.insert(scout.id, scout.finish(&mut collective));
-            continue;
-        }
-        let edges = cache.try_get(current);
+        let loaded = !refractory_nodes.contains(&current) && cache.load_lazy(current).await?;
+        let edges = if loaded { cache.try_get(current) } else { Vec::new() };
         if edges.is_empty() {
-            collective.dead_end_nodes.insert(current);
-            scout.result.dead_ends += 1;
-            finished.insert(scout.id, scout.finish(&mut collective));
+            if loaded {
+                collective.dead_end_nodes.insert(current);
+                scout.result.dead_ends += 1;
+                if phase == Phase::Wake {
+                    crate::walker::record_dead_end(&mut scout.model, current, &scout.domain);
+                }
+            } else {
+                scout.result.step_stats.cache_miss_stops += 1;
+            }
+            if root_plan.is_some_and(|plan| scout.restart(plan, cache, &mut collective, &refractory_nodes)) {
+                queue.push_back(scout);
+            } else {
+                finished.insert(scout.id, scout.finish(&mut collective));
+            }
             continue;
         }
 
@@ -270,7 +288,7 @@ pub(crate) async fn traverse(
         scout.result.step_stats.steps += 1;
         scout.result.step_stats.branching_sum += edges
             .iter()
-            .filter(|edge| edge.weight >= 0.1 * heaviest)
+            .filter(|edge| edge.weight >= (heaviest - 0.1).max(0.0))
             .count() as u32;
 
         let from = cache.node(current);
@@ -344,7 +362,7 @@ pub(crate) async fn traverse(
                     model.active_audience_id.as_deref(),
                 )
             };
-            score *= collective.beacon_multiplier(node, scout.id);
+            score *= collective.beacon_multiplier(node, scout.root_lineage_id);
             if collective.vetoed_edges.contains(&edge.id)
                 && !collective.vetoed_nodes.contains(&node)
             {
@@ -368,7 +386,15 @@ pub(crate) async fn traverse(
             (score > 0.0 && draw <= 0.0).then_some(edge)
         }) else {
             scout.result.dead_ends += 1;
-            finished.insert(scout.id, scout.finish(&mut collective));
+            collective.dead_end_nodes.insert(current);
+            if phase == Phase::Wake {
+                crate::walker::record_dead_end(&mut scout.model, current, &scout.domain);
+            }
+            if root_plan.is_some_and(|plan| scout.restart(plan, cache, &mut collective, &refractory_nodes)) {
+                queue.push_back(scout);
+            } else {
+                finished.insert(scout.id, scout.finish(&mut collective));
+            }
             continue;
         };
         let node = destination(edge, current);
@@ -390,8 +416,11 @@ pub(crate) async fn traverse(
         scout.result.edge_types_used.push(edge.edge_type.clone());
         scout.result.total_weight += edge.weight;
         scout.result.surprises += usize::from(cross_domain);
-        if !to.domain.is_empty() && !scout.result.domains_visited.contains(&to.domain) {
-            scout.result.domains_visited.push(to.domain.clone());
+        if !to.domain.is_empty() {
+            *scout.result.domain_counts.entry(to.domain.clone()).or_default() += 1;
+            if !scout.result.domains_visited.contains(&to.domain) {
+                scout.result.domains_visited.push(to.domain.clone());
+            }
         }
         scout.hops.push(Hop {
             edge_id: edge.id,
@@ -415,11 +444,11 @@ pub(crate) async fn traverse(
                     edge_type: edge.edge_type.clone(),
                     salience: edge.weight.max(edge.emotional_charge.abs()),
                     claims: HashSet::new(),
-                    publisher: scout.id,
+                    publisher: scout.root_lineage_id,
                 });
         }
         collective.transition(&scout.domain, &to.domain);
-        collective.arrive(node, scout.id);
+        collective.arrive(node, scout.root_lineage_id);
         scout.domain = to.domain.clone();
         if phase == Phase::Wake && (!scout.domain.is_empty() || scout.model.mode == CognitiveMode::Autonomous) {
             let mut signal = Signal::new(
@@ -572,10 +601,10 @@ mod tests {
         };
         let mut ring = TraceRing::default();
         let id = uuid::Uuid::from_u128(2);
-        ring.register(id, Some(&session), &[], &HashSet::new());
+        ring.register(id, &session, &[], &HashSet::new(), &HashSet::from([3, 4]));
         let trace = ring.get(id).unwrap();
         let suppressed_id = uuid::Uuid::from_u128(3);
-        ring.register(suppressed_id, Some(&session), &[], &HashSet::from([2]));
+        ring.register(suppressed_id, &session, &[], &HashSet::from([2]), &HashSet::from([3, 4]));
         assert_eq!(ring.get(suppressed_id).unwrap().feedback(true, String::new(), None, &[], 100.0).edge_ids, vec![3]);
         let failure = |nodes: &[i32]| trace.feedback(false, String::new(), Some(ErrorKind::OperatorReject), nodes, 100.0);
         assert_eq!(trace.feedback(true, String::new(), None, &[], 100.0).edge_ids, vec![1, 2, 3]);

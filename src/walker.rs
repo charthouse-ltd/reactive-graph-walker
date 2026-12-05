@@ -8,7 +8,7 @@
 //! for each other (visited nodes, dead ends, surprise domains) and
 //! modulate edge scoring based on what other walkers have discovered.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -228,6 +228,7 @@ pub(crate) fn walk_single_scoped(
         bias,
         path: vec![seed_id],
         domains_visited: Vec::new(),
+        domain_counts: Default::default(),
         edge_types_used: Vec::new(),
         total_weight: 0.0,
         surprises: 0,
@@ -298,39 +299,23 @@ pub(crate) fn walk_single_scoped(
             let cache_miss = !cache.is_loaded(current_id);
             if cache_miss {
                 result.step_stats.cache_miss_stops += 1;
-            }
-            if let Some(p) = plan {
-                // Under a seed plan an unloaded node is the edge of the preloaded
-                // neighbourhood, not a dead end: no dead-end count, signal or mark.
-                if !cache_miss {
-                    result.dead_ends += 1;
-                    if let Ok(mut c) = collective.try_lock() {
-                        c.dead_end_nodes.insert(current_id);
-                    }
-                    let signal = Signal::new("dead_end", &format!("No edges from node {}", current_id))
-                        .with_intensity(0.2);
-                    core::process(signal, self_model);
+            } else {
+                result.dead_ends += 1;
+                if let Ok(mut c) = collective.try_lock() {
+                    c.dead_end_nodes.insert(current_id);
                 }
-                let Some(seed) = restart_at_seed(&mut result, p, &mut rng, refractory) else { break };
-                current_id = seed;
-                let domain = cache.get_domain(current_id).unwrap_or_default();
-                if let Ok(mut c) = collective.lock() {
-                    c.transition(&prev_domain, &domain);
-                }
-                prev_domain = domain;
-                depth = 0;
-                continue;
+                record_dead_end(self_model, current_id, &prev_domain);
             }
-            result.dead_ends += 1;
-            // Write dead end to collective so other walkers avoid this node
-            if let Ok(mut c) = collective.try_lock() {
-                c.dead_end_nodes.insert(current_id);
+            let Some(p) = plan else { break };
+            let Some(seed) = restart_at_seed(&mut result, p, &mut rng, refractory) else { break };
+            current_id = seed;
+            let domain = cache.get_domain(current_id).unwrap_or_default();
+            if let Ok(mut c) = collective.lock() {
+                c.transition(&prev_domain, &domain);
             }
-            // Self-model notices: dead end
-            let signal = Signal::new("dead_end", &format!("No edges from node {}", current_id))
-                .with_intensity(0.2);
-            core::process(signal, self_model);
-            break;
+            prev_domain = domain;
+            depth = 0;
+            continue;
         }
 
         // Score each edge — mode determines whether emotion participates
@@ -339,7 +324,7 @@ pub(crate) fn walk_single_scoped(
         // Telemetry: how many candidates are within 0.1 of the heaviest one.
         result.step_stats.steps += 1;
         let max_weight = edges.iter().map(|e| e.weight).fold(0.0f32, f32::max);
-        result.step_stats.branching_sum += edges.iter().filter(|e| e.weight >= 0.1 * max_weight).count() as u32;
+        result.step_stats.branching_sum += edges.iter().filter(|e| e.weight >= (max_weight - 0.1).max(0.0)).count() as u32;
 
         let mut scored: Vec<(&db::MemoryEdge, f32)> = if self_model.mode == core::CognitiveMode::Compliant {
             // Compliant: pure weight-based scoring, no emotional/collective influence
@@ -400,6 +385,8 @@ pub(crate) fn walk_single_scoped(
                         Some(&self_model.audience_model), self_model.active_audience_id.as_deref(),
                         Some(&context),
                     )
+                } else if bias == WalkerBias::Random {
+                    rng.random::<f32>() * collective_ref.map_or(1.0, |c| c.multiplier(next_id, next_domain))
                 } else {
                     // Fallback: hardcoded WalkerBias with full context
                     bias.score_edge_with_context(
@@ -438,6 +425,10 @@ pub(crate) fn walk_single_scoped(
         let total: f32 = scored.iter().map(|(_, s)| s).sum();
         if total < f32::EPSILON {
             result.dead_ends += 1;
+            if let Ok(mut c) = collective.try_lock() {
+                c.dead_end_nodes.insert(current_id);
+            }
+            record_dead_end(self_model, current_id, &prev_domain);
             if let Some(p) = plan {
                 let Some(seed) = restart_at_seed(&mut result, p, &mut rng, refractory) else { break };
                 current_id = seed;
@@ -491,6 +482,7 @@ pub(crate) fn walk_single_scoped(
             if is_surprise {
                 result.surprises += 1;
             }
+            *result.domain_counts.entry(next_domain.clone()).or_default() += 1;
             if !result.domains_visited.contains(&next_domain) {
                 result.domains_visited.push(next_domain.clone());
             }
@@ -546,14 +538,44 @@ pub(crate) fn walk_single_scoped(
         c.transition(&prev_domain, "");
     }
 
-    // Signal the self-model: walk complete
-    let end_signal = Signal::new("walk_end", &format!(
-        "Walk complete: {} hops, {} surprises, domains: {:?}",
-        result.path.len(), result.surprises, result.domains_visited
-    )).with_intensity(0.4);
-    core::process(end_signal, self_model);
-
     result
+}
+
+pub(crate) fn record_dead_end(model: &mut SelfModel, node: i32, domain: &str) {
+    core::process(
+        Signal::new("dead_end", &format!("No eligible edges from node {node}"))
+            .with_domain(domain)
+            .with_intensity(0.2),
+        model,
+    );
+}
+
+pub(crate) fn record_walk_end<'a>(
+    model: &mut SelfModel,
+    results: impl IntoIterator<Item = &'a WalkerResult>,
+) {
+    if model.mode != core::CognitiveMode::Autonomous {
+        return;
+    }
+    let mut domains = HashMap::<&str, usize>::new();
+    let mut hops = 0;
+    for result in results {
+        hops += result.hops();
+        for (domain, count) in &result.domain_counts {
+            *domains.entry(domain).or_default() += count;
+        }
+    }
+    let mut domains: Vec<_> = domains.into_iter().collect();
+    domains.sort_unstable_by_key(|&(domain, count)| (std::cmp::Reverse(count), domain));
+    let mut top: Vec<_> = domains.into_iter().take(3).map(|(domain, _)| domain).collect();
+    top.sort_unstable();
+    let signature = top.join(",");
+    core::process(
+        Signal::new("walk_end", &format!("Walk complete: {hops} hops, domains: {signature}"))
+            .with_domain(&signature)
+            .with_intensity(0.4),
+        model,
+    );
 }
 
 /// Run multiple walkers in parallel and aggregate results.
@@ -793,10 +815,6 @@ pub(crate) async fn try_walk_with_session(
 
     // Save base counter values — merge deltas, not absolute values
     // (each walker_sm starts from base, so absolute values would count base N times)
-    let base_surprise_count = base_sm.surprise_count;
-    let base_dead_ends: HashMap<String, u32> = base_sm.dead_ends_by_domain.clone();
-    let base_signals: HashMap<String, u32> = base_sm.signals_by_source.clone();
-    let base_total_signals = base_sm.total_signals_processed;
     let learned_len = base_sm.learned_biases.len();
     let learned_rotation = base_sm.learned_bias_rotation as usize;
     let base_pool_generation = base_sm.pool_generation; // detect a Stage-1 cull/breed mid-walk
@@ -890,55 +908,8 @@ pub(crate) async fn try_walk_with_session(
                 merge_walk_affect(&mut sm, &base_sm, results.iter().map(|(_, model)| model), 0.5);
             }
 
-            for (_, walker_sm) in &results {
-                for (kind, &timestamp) in &walker_sm.last_structural_notice_at {
-                    sm.record_structural_notice(kind, timestamp);
-                }
-                // Merge noticings from all walkers
-                for n in &walker_sm.noticings {
-                    if !sm.noticings.iter().any(|existing| existing.observation == n.observation) {
-                        sm.noticings.push(n.clone());
-                    }
-                }
-                // Merge attention patterns
-                for (domain, &count) in &walker_sm.attention_patterns {
-                    let delta = count - base_sm.attention_patterns.get(domain).copied().unwrap_or(0.0);
-                    if delta > 0.0 {
-                        sm.adjust_attention(domain, delta);
-                    }
-                }
-                // Merge structural tracking — add deltas, not absolutes
-                sm.surprise_count += walker_sm.surprise_count.saturating_sub(base_surprise_count);
-                for (domain, &count) in &walker_sm.dead_ends_by_domain {
-                    let delta = count.saturating_sub(*base_dead_ends.get(domain).unwrap_or(&0));
-                    if delta > 0 {
-                        *sm.dead_ends_by_domain.entry(domain.clone()).or_insert(0) += delta;
-                    }
-                }
-                for (source, &count) in &walker_sm.signals_by_source {
-                    let delta = count.saturating_sub(*base_signals.get(source).unwrap_or(&0));
-                    if delta > 0 {
-                        *sm.signals_by_source.entry(source.clone()).or_insert(0) += delta;
-                    }
-                }
-                // Merge predictions from walkers
-                for (domain, pred) in &walker_sm.predictions {
-                    sm.predictions.entry(domain.clone()).or_insert_with(|| pred.clone());
-                }
-                // Merge working memory (deduplicate by content prefix)
-                for wm_slot in &walker_sm.working_memory {
-                    let key = safe_truncate(&wm_slot.content, 30);
-                    if !sm.working_memory.iter().any(|s| s.content.starts_with(key)) {
-                        sm.working_memory.push_back(wm_slot.clone());
-                    }
-                }
-                while sm.working_memory.len() > 5 {
-                    sm.working_memory.pop_front();
-                }
-            }
-            sm.total_signals_processed += results.iter()
-                .map(|(_, s)| s.total_signals_processed.saturating_sub(base_total_signals))
-                .sum::<u64>();
+            merge_walk_memory(&mut sm, &base_sm, results.iter().map(|(_, model)| model));
+            record_walk_end(&mut sm, results.iter().map(|(result, _)| result));
 
             // Signal: integration complete
             let signal = crate::core::Signal::new("integration", &format!(
@@ -1133,44 +1104,90 @@ pub fn integrate_background_walk(shared: &mut SelfModel, base: &SelfModel, walke
     }
     merge_walk_affect(shared, base, std::iter::once(walked), 0.20);
 
-    for (kind, &timestamp) in &walked.last_structural_notice_at {
-        shared.record_structural_notice(kind, timestamp);
-    }
+    merge_walk_memory(shared, base, std::iter::once(walked));
+}
 
-    // New noticings the walk produced (dedup by observation text).
-    for n in &walked.noticings {
-        if !shared.noticings.iter().any(|e| e.observation == n.observation) {
-            shared.noticings.push(n.clone());
+fn merge_walk_memory<'a>(
+    shared: &mut SelfModel,
+    base: &SelfModel,
+    models: impl IntoIterator<Item = &'a SelfModel>,
+) {
+    let mut evidence = std::collections::BTreeSet::new();
+    for model in models {
+        for (kind, &timestamp) in &model.last_structural_notice_at {
+            shared.record_structural_notice(kind, timestamp);
         }
-    }
-    // Bound the buffer the same way core::process does (keep most significant).
-    if shared.noticings.len() > 100 {
-        shared.noticings.sort_by(|a, b| {
-            b.significance.partial_cmp(&a.significance).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        shared.noticings.truncate(50);
-    }
-
-    // Attention deltas (what the walk paid attention to).
-    for (domain, &count) in &walked.attention_patterns {
-        let prev = base.attention_patterns.get(domain).copied().unwrap_or(0.0);
-        let delta = count - prev;
-        if delta > 0.0 {
-            shared.adjust_attention(domain, delta);
+        for notice in &model.noticings {
+            if !shared.noticings.iter().any(|existing| existing.observation == notice.observation) {
+                shared.noticings.push(notice.clone());
+            }
         }
-    }
-
-    // Structural counters: add only the deltas this walk produced.
-    shared.surprise_count += walked.surprise_count.saturating_sub(base.surprise_count);
-    for (domain, &count) in &walked.dead_ends_by_domain {
-        let delta = count.saturating_sub(base.dead_ends_by_domain.get(domain).copied().unwrap_or(0));
-        if delta > 0 {
-            *shared.dead_ends_by_domain.entry(domain.clone()).or_insert(0) += delta;
+        for (domain, &count) in &model.attention_patterns {
+            let delta = count - base.attention_patterns.get(domain).copied().unwrap_or_default();
+            if delta > 0.0 {
+                shared.adjust_attention(domain, delta);
+                evidence.insert(domain);
+            }
         }
+        shared.surprise_count += model.surprise_count.saturating_sub(base.surprise_count);
+        for (domain, &count) in &model.dead_ends_by_domain {
+            let delta = count.saturating_sub(base.dead_ends_by_domain.get(domain).copied().unwrap_or_default());
+            if delta > 0 {
+                *shared.dead_ends_by_domain.entry(domain.clone()).or_default() += delta;
+                evidence.insert(domain);
+            }
+        }
+        for (source, &count) in &model.signals_by_source {
+            let delta = count.saturating_sub(base.signals_by_source.get(source).copied().unwrap_or_default());
+            if delta > 0 {
+                *shared.signals_by_source.entry(source.clone()).or_default() += delta;
+            }
+        }
+        for (domain, pred) in &base.predictions {
+            if !model.predictions.contains_key(domain)
+                && shared.predictions.get(domain).is_some_and(|p| p.predicted_at == pred.predicted_at)
+            {
+                shared.predictions.remove(domain);
+                shared.predictions_resolved_total += 1;
+            }
+        }
+        for (domain, pred) in &model.predictions {
+            if !base.predictions.contains_key(domain) && !shared.predictions.contains_key(domain) {
+                shared.predictions.insert(domain.clone(), pred.clone());
+                shared.predictions_made_total += 1;
+            }
+        }
+        if model.last_prediction_error > shared.last_prediction_error {
+            shared.last_prediction_error = model.last_prediction_error;
+            shared.plasticity_gate = shared.plasticity_gate.max(model.plasticity_gate);
+        }
+        for slot in &model.working_memory {
+            if !shared.working_memory.iter().any(|entry| {
+                entry.domain == slot.domain && safe_truncate(&entry.content, 80) == safe_truncate(&slot.content, 80)
+            }) {
+                shared.working_memory.push_back(slot.clone());
+            }
+        }
+        for question in &model.open_questions {
+            if !base.open_questions.contains(question) && !shared.open_questions.contains(question) {
+                shared.open_questions.push(question.clone());
+            }
+        }
+        shared.total_signals_processed += model.total_signals_processed.saturating_sub(base.total_signals_processed);
     }
-    shared.total_signals_processed += walked
-        .total_signals_processed
-        .saturating_sub(base.total_signals_processed);
+    while shared.working_memory.len() > 5 {
+        shared.working_memory.pop_front();
+    }
+    let excess = shared.open_questions.len().saturating_sub(20);
+    shared.open_questions.drain(..excess);
+    shared.prune_abandoned_hashes();
+    shared.cap_noticings();
+    let now = core::now();
+    for domain in evidence {
+        core::detect_patterns(shared, Some(domain), now);
+    }
+    core::detect_patterns(shared, None, now);
+    shared.cap_maps();
 }
 
 /// Classify visited nodes into (consensus, divergent, blind_spots) by how many
@@ -1195,6 +1212,9 @@ fn classify_votes(
         } else {
             blind_spots.push(node); // votes == 1
         }
+    }
+    for bucket in [&mut consensus, &mut divergent, &mut blind_spots] {
+        bucket.sort_unstable_by_key(|id| (std::cmp::Reverse(node_votes[id]), *id));
     }
     (consensus, divergent, blind_spots)
 }
@@ -1256,14 +1276,10 @@ fn domain_agreement(results: &[WalkerResult]) -> f32 {
     let mut dominant_counts: HashMap<String, usize> = HashMap::new();
     let mut voters = 0usize;
     for r in results {
-        let mut per: HashMap<&str, usize> = HashMap::new();
-        for d in &r.domains_visited {
-            if !d.is_empty() {
-                *per.entry(d.as_str()).or_insert(0) += 1;
-            }
-        }
-        if let Some((dom, _)) = per.into_iter().max_by(|(a, av), (b, bv)| av.cmp(bv).then_with(|| b.cmp(a))) {
-            *dominant_counts.entry(dom.to_string()).or_insert(0) += 1;
+        if let Some((dom, _)) = r.domain_counts.iter()
+            .max_by(|(a, av), (b, bv)| av.cmp(bv).then_with(|| b.cmp(a)))
+        {
+            *dominant_counts.entry(dom.clone()).or_default() += 1;
             voters += 1;
         }
     }
@@ -1437,10 +1453,10 @@ pub fn ppr_push(
     neighbours: &dyn Fn(i32) -> Vec<(i32, f32)>,
 ) -> Vec<(i32, f32)> {
     let restart = crate::seeding::RESTART_PROB;
-    let r: HashMap<i32, f32> = plan.seeds.iter().copied().collect();
+    let r: BTreeMap<i32, f32> = plan.seeds.iter().copied().collect();
     let mut p = r.clone();
     for _ in 0..steps {
-        let mut next: HashMap<i32, f32> = HashMap::new();
+        let mut next = BTreeMap::new();
         for (&node, &mass) in &r {
             *next.entry(node).or_insert(0.0) += restart * mass;
         }
@@ -1501,7 +1517,7 @@ struct LineageStats {
 
 fn lineage_stats(session: &crate::branching::Session, suppressed: &HashSet<i32>) -> LineageStats {
     let mut mass_by_root = std::collections::BTreeMap::<(usize, i32), f32>::new();
-    let mut visits_by_root = HashMap::<usize, HashSet<(i32, &str)>>::new();
+    let mut visits_by_root = HashMap::<usize, HashMap<&str, usize>>::new();
     let mut bridges = HashSet::new();
     for trail in &session.trails {
         let root = trail.root_lineage_id;
@@ -1513,7 +1529,7 @@ fn lineage_stats(session: &crate::branching::Session, suppressed: &HashSet<i32>)
         for hop in trail.hops.iter().filter(|hop| !suppressed.contains(&hop.from)
             && !suppressed.contains(&hop.to) && !session.collective.vetoed_edges.contains(&hop.edge_id)) {
             if !hop.domain.is_empty() {
-                visits_by_root.entry(root).or_default().insert((hop.to, &hop.domain));
+                *visits_by_root.entry(root).or_default().entry(&hop.domain).or_default() += 1;
             }
             if hop.cross_domain {
                 bridges.insert((root, hop.edge_id));
@@ -1530,15 +1546,11 @@ fn lineage_stats(session: &crate::branching::Session, suppressed: &HashSet<i32>)
     stats.ranked = rank_mass(mass);
 
     let mut dominant = HashMap::<&str, usize>::new();
-    for visits in visits_by_root.values() {
-        let mut per_root = HashMap::<&str, usize>::new();
-        for &(_, domain) in visits {
-            *per_root.entry(domain).or_default() += 1;
-        }
+    for per_root in visits_by_root.values() {
         if let Some((&domain, _)) = per_root.iter().max_by(|(a, av), (b, bv)| av.cmp(bv).then_with(|| b.cmp(a))) {
             *dominant.entry(domain).or_default() += 1;
         }
-        for domain in per_root.into_keys() {
+        for &domain in per_root.keys() {
             *stats.domains.entry(domain.to_owned()).or_default() += 1;
         }
     }
@@ -1565,16 +1577,15 @@ async fn aggregate(
     let (mut votes, domain_counts, domain_agree, ranked_all, novel_connections) =
         if let Some(session) = session {
             let stats = lineage_stats(session, suppressed);
-            let mut consensus: Vec<_> = stats.votes.iter().filter_map(|(&node, &roots)| (roots >= 2).then_some(node)).collect();
-            consensus.sort_by_key(|node| (std::cmp::Reverse(stats.votes[node]), *node));
-            let mut blind_spots: Vec<_> = stats.votes.iter().filter_map(|(&node, &roots)| (roots == 1).then_some(node)).collect();
-            blind_spots.sort_unstable();
+            let root_count = session.trails.iter().map(|trail| trail.root_lineage_id)
+                .collect::<HashSet<_>>().len();
+            let (consensus, divergent, blind_spots) = classify_votes(&stats.votes, root_count);
             let nodes = stats.votes.len().max(1) as f32;
             let votes = VoteStats {
                 agreement: consensus.len() as f32 / nodes,
                 novelty: (stats.cross_domain_hops as f32 / nodes).min(1.0),
                 total_hops: results.iter().map(WalkerResult::hops).sum(),
-                node_votes: stats.votes, consensus, divergent: Vec::new(), blind_spots,
+                node_votes: stats.votes, consensus, divergent, blind_spots,
             };
             (votes, stats.domains, stats.domain_agreement, stats.ranked, stats.cross_domain_hops)
         } else {
@@ -2023,7 +2034,7 @@ pub async fn format_walk_narrative(output: &WalkOutput, pool: &PgPool) -> String
     render_walk_narrative(output, &texts)
 }
 
-fn empty_output() -> WalkOutput {
+pub(crate) fn empty_output() -> WalkOutput {
     WalkOutput {
         recommended_action: "rest".to_string(),
         primary_domain: String::new(),
@@ -2228,6 +2239,7 @@ mod tests {
             bias: WalkerBias::Curiosity,
             path,
             domains_visited: Vec::new(),
+            domain_counts: Default::default(),
             edge_types_used: Vec::new(),
             total_weight,
             surprises: 0,
@@ -2275,6 +2287,10 @@ mod tests {
             bias: WalkerBias::Curiosity,
             path,
             domains_visited: domains.iter().map(|s| s.to_string()).collect(),
+            domain_counts: domains.iter().fold(HashMap::new(), |mut counts, domain| {
+                *counts.entry((*domain).to_owned()).or_default() += 1;
+                counts
+            }),
             edge_types_used: Vec::new(),
             total_weight: 1.0,
             surprises: 0,
@@ -2552,6 +2568,10 @@ mod tests {
     fn skewed_cache() -> EdgeCache {
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused").unwrap();
         let cache = EdgeCache::new(pool);
+        cache.cache_test_node(crate::db::GraphNode {
+            id: 1, domain: "fixture".into(), source_type: "manual".into(), occurred_at: String::new(),
+            access_count: 0, valence: 0.0, arousal: 0.25,
+        });
         for (i, target) in (10..16).enumerate() {
             cache.cache_new_edge(&db::MemoryEdge {
                 id: i as i32 + 1, source_id: 1, target_id: target, edge_type: "type_a".into(),

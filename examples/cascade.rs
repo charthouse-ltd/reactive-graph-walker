@@ -19,7 +19,7 @@
 //!   DATABASE_URL=postgresql:///rgw_test?host=/tmp RUST_LOG=info,rgw=debug ./target/release/examples/cascade
 //!
 //! Run (with DeepSeek):
-//!   DEEPSEEK_API_KEY=sk-... DATABASE_URL=... RUST_LOG=info,rgw=debug ./target/release/examples/cascade
+//!   DEEPSEEK_API_KEY=your-key DATABASE_URL=... RUST_LOG=info,rgw=debug ./target/release/examples/cascade
 
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -301,10 +301,31 @@ fn seed_edges() -> Vec<(usize, usize, &'static str, f32, f32)> {
 // ── Database ─────────────────────────────────────────────────────
 
 async fn ensure_schema(pool: &PgPool) -> anyhow::Result<()> {
-    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector").execute(pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS memory_vectors (id SERIAL PRIMARY KEY, content TEXT NOT NULL, domain VARCHAR(100) DEFAULT '', embedding vector(768), importance REAL DEFAULT 5.0, valence REAL DEFAULT 0.0, arousal REAL DEFAULT 0.5, access_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW())").execute(pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS memory_edges (id SERIAL PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES memory_vectors(id) ON DELETE CASCADE, target_id INTEGER NOT NULL REFERENCES memory_vectors(id) ON DELETE CASCADE, edge_type VARCHAR(50) NOT NULL DEFAULT 'related', weight REAL DEFAULT 0.5, emotional_charge REAL DEFAULT 0.0, traversal_count INTEGER DEFAULT 0, last_traversed TIMESTAMPTZ DEFAULT NOW(), created_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE(source_id, target_id, edge_type))").execute(pool).await?;
+    sqlx::raw_sql(include_str!("../tests/schema.sql")).execute(pool).await?;
     Ok(())
+}
+
+async fn insert_fixture_node(
+    pool: &PgPool, document: &str, domain: &str, embedding: &[f32], importance: f32, valence: f32,
+) -> anyhow::Result<i32> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO memory_vectors
+         (doc_id, document, embedding, post_id, title, mood, persona, location, source_type,
+          domain, published_at, month, word_count, stored_at, access_count, last_accessed,
+          importance, valence, arousal, created_at, updated_at)
+         VALUES ($1, $2, $3::vector, 0, '', '', '', '', 'manual',
+                 $4, '', '', 0, 0, 0, 0, $5, $6, 0.5,
+                 timezone('UTC', now()), timezone('UTC', now()))
+         RETURNING id",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(document)
+    .bind(rgw::db::format_vector(embedding))
+    .bind(domain)
+    .bind(f64::from(importance))
+    .bind(f64::from(valence))
+    .fetch_one(pool)
+    .await?)
 }
 
 async fn seed_graph(pool: &PgPool) -> anyhow::Result<Vec<i32>> {
@@ -315,7 +336,7 @@ async fn seed_graph(pool: &PgPool) -> anyhow::Result<Vec<i32>> {
     println!("Seeding {} nodes...", nodes.len());
     for node in &nodes {
         let emb = rgw::embed::embed_text(node.content)?;
-        let id = rgw::db::create_memory_node(pool, node.content, node.domain, &emb, node.importance, node.valence, 0.5).await?;
+        let id = insert_fixture_node(pool, node.content, node.domain, &emb, node.importance, node.valence).await?;
         ids.push(id);
     }
 
@@ -580,9 +601,9 @@ async fn run_cascade(pool: &PgPool, node_ids: &[i32]) -> anyhow::Result<()> {
             }
             // Create graph node from insight
             let insight_embedding = rgw::embed::embed_text(core::safe_truncate(&response1, 500))?;
-            let insight_node_id = rgw::db::create_memory_node(
+            let insight_node_id = insert_fixture_node(
                 pool, core::safe_truncate(&response1, 500),
-                "integration", &insight_embedding, 7.0, 0.3, 0.5
+                "integration", &insight_embedding, 7.0, 0.3
             ).await?;
             for &bridge_idx in &[74, 76, 77, 78] {
                 if bridge_idx < node_ids.len() {

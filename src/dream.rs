@@ -147,6 +147,8 @@ async fn consolidate(
             seeds.push(node);
         }
     }
+    let refractory = base.refractory_nodes(core::now());
+    seeds.retain(|id| !refractory.contains(id));
     if seeds.is_empty() || config.n_walks == 0 {
         return Ok(DreamReport::default());
     }
@@ -189,8 +191,9 @@ async fn consolidate(
                     let salience = distance as f32 * dormancy_bonus * tension_alignment / (1.0 + hub_popularity);
                     let key = (id.min(other), id.max(other));
                     if pairs.get(&key).is_none_or(|candidate| candidate.salience < salience) {
+                        let (from, to) = if id < other { (&a, &b) } else { (&b, &a) };
                         pairs.insert(key, Candidate { a: key.0, b: key.1,
-                            from_domain: a.domain.clone(), to_domain: b.domain.clone(), salience });
+                            from_domain: from.domain.clone(), to_domain: to.domain.clone(), salience });
                     }
                 }
             }
@@ -240,7 +243,11 @@ async fn consolidate(
             anchor_a: anchor(c.a)?, anchor_b: anchor(c.b)?, bridge_tension: c.salience,
             wake_mood_shift, expires_at: core::now() + 86_400.0,
         })).collect();
-        sm.dream_residues = residues;
+        if residues.is_empty() {
+            sm.prune_consolidation_memory(core::now());
+        } else {
+            sm.dream_residues = residues;
+        }
     }
     Ok(report)
 }
@@ -362,7 +369,7 @@ pub fn selection_observe(sm: &mut SelfModel, report: &DreamReport) {
     let fitness_variance = crate::graph::pool_fitness_variance(&sm.learned_biases);
     let diversity = crate::graph::pool_diversity(&sm.learned_biases);
     let cheap = crate::graph::pool_cheap_signal(&sm.learned_biases);
-    let kept = report.connections_kept as u32 + report.edges_created as u32 + belief_formed;
+    let kept = report.edges_created as u32 + belief_formed;
     let energy = sm.energy;
     let eligible_walks = crate::graph::pool_eligible_walks(&sm.learned_biases);
 
@@ -450,6 +457,7 @@ pub fn start_dream_loop(
     motor_gate: Arc<crate::motor::MotorGate>,
 ) {
     tokio::spawn(async move {
+        let mut last_dream_date = None;
         loop {
             let now = Local::now();
             let next = (0..=2).filter_map(|days| {
@@ -458,6 +466,15 @@ pub fn start_dream_loop(
             }).find(|date| *date > now);
             let delay = next.and_then(|date| (date - now).to_std().ok()).unwrap_or(std::time::Duration::from_secs(3600));
             tokio::time::sleep(delay).await;
+            let woke = Local::now();
+            let date = woke.date_naive();
+            if next.is_none_or(|target| woke < target)
+                || last_dream_date.is_some_and(|last| date <= last)
+            {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                continue;
+            }
+            last_dream_date = Some(date);
             let report = dream(&pool, &self_model, &motor_gate, DreamConfig::default()).await;
             let mut sm = self_model.lock().await;
             if sm.mode == core::CognitiveMode::Autonomous {

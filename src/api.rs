@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use axum::{
     extract::{Path, Query, Request, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
 };
@@ -109,13 +109,16 @@ impl SelfModelPersistence {
     ) -> Result<Option<u64>, sqlx::Error> {
         // Capture snapshots in write order without holding the model lock during I/O.
         let _save = self.save_lock.lock().await;
-        let model = {
+        let mut model = {
             let model = model.lock().await;
             if periodic && model.total_signals_processed == 0 && model.dream_residues.is_empty() {
                 return Ok(None);
             }
             model.clone()
         };
+        if periodic {
+            model.sanitize_floats();
+        }
         db::save_self_model_with_floor(pool, &model, self.restored_signals).await?;
         Ok(Some(model.total_signals_processed))
     }
@@ -160,7 +163,7 @@ pub async fn serve(
     }
 
     // Create the Diverger with shared self-model + motor URL for motor commands
-    let diverger = Diverger::with_energy_limit(pool.clone(), self_model.clone(), motor_url, admission.limits.energy_nodes);
+    let diverger = Diverger::with_motor_gate(pool.clone(), self_model.clone(), motor_url, admission.limits.energy_nodes, motor_gate.clone());
     if let Some(e) = &tension_engine {
         e.attach_inbox(diverger.stimulus_sender());
         e.attach_energy_view(diverger.energy_view());
@@ -176,19 +179,7 @@ pub async fn serve(
     diverger.seed_energy(seeds, 0.3).await;
 
     // Try to initialize the intelligent provider router
-    let provider = {
-        let config = crate::provider::ProviderConfig::default();
-        match crate::provider::Provider::new(config) {
-            Ok(p) => {
-                tracing::info!("[rgw] Provider router initialized");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::info!("[rgw] Provider router unavailable ({}), using Ollama fallback", e);
-                None
-            }
-        }
-    };
+    let provider = crate::provider::Provider::with_ollama(Some((ollama_url, expression_model)));
 
     let state = Arc::new(AppState {
         admission,
@@ -481,7 +472,11 @@ async fn walk(
         let mut traces = state.motor_gate.eligibility.lock().unwrap_or_else(|error| error.into_inner());
         if persistent && let Some(session) = &session {
             state.diverger.suppress_walk_seeds(session);
-            traces.register(eligibility_trace_id, Some(session), &residues, &model.refractory_nodes(crate::core::now()));
+            let surfaced = output.consensus_nodes.iter().chain(&output.divergent_nodes)
+                .chain(output.ranked_nodes.iter().map(|(id, _)| id))
+                .chain(output.context_chains.iter().flatten()).copied().collect();
+            traces.register(eligibility_trace_id, session, &residues,
+                &model.refractory_nodes(crate::core::now()), &surfaced);
         } else {
             traces.register_noop(eligibility_trace_id);
         }
@@ -516,9 +511,11 @@ async fn walk(
 
             // Genuine difficulty routes to the reasoner; periodic calibration stays on chat.
             drop(sm);
-            let result = provider.generate(&system, &user, 0.5, escalate, Some(256), 0.3).await;
+            let result = provider.generate(&system, &user, 0.5, escalate, Some(if escalate { 2048 } else { 512 }), 0.3).await;
             let mut sm = self_model.lock().await;
-            crate::metacog::run_llm_critic(&diagnosis, &summary, &mut sm, &result.text).await;
+            if sm.mode == CognitiveMode::Autonomous {
+                crate::metacog::run_llm_critic(&diagnosis, &summary, &mut sm, &result.text).await;
+            }
         }
     }
 
@@ -826,15 +823,18 @@ async fn tom_record_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TomRecordRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    if req.audience_id.is_empty() {
+    if req.audience_id.trim().is_empty() || !crate::core::valid_label(&req.audience_id)
+        || !crate::core::valid_label(&req.domain)
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let ignored = || Ok(Json(serde_json::json!({"status": "ignored_compliant"})));
     if state.self_model.lock().await.mode != CognitiveMode::Autonomous {
         return ignored();
     }
-    let response = req.response.as_deref().filter(|r| !r.is_empty());
-    let (response_embedding, message_embedding) = crate::openai::audience_embeddings(response, &req.message).await;
+    let response = req.response.as_deref().filter(|r| !r.is_empty()).map(|r| crate::core::safe_truncate(r, 500));
+    let message = crate::core::safe_truncate(&req.message, 500);
+    let (response_embedding, message_embedding) = crate::openai::audience_embeddings(response, message).await;
     let mut sm = state.self_model.lock().await;
     if sm.mode != CognitiveMode::Autonomous {
         return ignored();
@@ -847,7 +847,7 @@ async fn tom_record_endpoint(
         sm.cap_noticings();
     }
     crate::metacog::record_audience_output_with_embedding(
-        &mut sm, &req.audience_id, &req.message, &req.domain, message_embedding);
+        &mut sm, &req.audience_id, message, &req.domain, message_embedding);
     let interactions = sm
         .audience_model
         .get(&req.audience_id)
@@ -877,7 +877,7 @@ async fn execute_tool_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ToolExecRequest>,
 ) -> (StatusCode, Json<crate::tools::ToolResult>) {
-    let result = crate::tools::execute_tool(&req.tool, req.params, &state.pool).await;
+    let result = crate::tools::execute_tool_with_motor(&req.tool, req.params, &state.pool, &state.motor_url, &state.motor_gate).await;
 
     // Feed tool result through self-model
     {
@@ -969,7 +969,7 @@ fn default_duration() -> u32 { 15 }
 async fn music_generate_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MusicGenRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Response, StatusCode> {
     let prompt = if req.prompt.is_empty() {
         let sm = state.self_model.lock().await;
         crate::music::emotion_to_prompt(&sm)
@@ -981,7 +981,7 @@ async fn music_generate_endpoint(
 
     let duration_secs = req.duration_secs.clamp(1, state.admission.limits.music_seconds as u32);
     match crate::music::generate_musicgen(&prompt, duration_secs).await {
-        Ok(path) => {
+        Ok(wav) => {
             // Notify self-model: the agent created music
             {
                 let signal = crate::core::Signal::new("music_created", &format!(
@@ -990,12 +990,10 @@ async fn music_generate_endpoint(
                 process_signal(&state, signal).await;
             }
 
-            Ok(Json(serde_json::json!({
-                "status": "ok",
-                "path": path,
-                "prompt": prompt,
-                "duration_secs": duration_secs,
-            })))
+            Ok(([
+                (header::CONTENT_TYPE, "audio/wav"),
+                (header::CONTENT_DISPOSITION, "attachment; filename=\"rgw_music.wav\""),
+            ], wav).into_response())
         }
         Err(e) => {
             let signal = crate::friction::motor_friction_signal("music_generate", &e);
@@ -1125,11 +1123,14 @@ async fn diverger_notify(
     State(state): State<Arc<AppState>>,
     Json(req): Json<NotifyRequest>,
 ) -> StatusCode {
+    if !req.delta.is_finite() {
+        return StatusCode::BAD_REQUEST;
+    }
     state.diverger.notify_edge_change(EdgeChange {
         edge_id: req.edge_id,
         source_id: req.source_id,
         target_id: req.target_id,
-        delta: req.delta,
+        delta: req.delta.clamp(-1.0, 1.0),
         edge_type: req.edge_type,
     });
     StatusCode::ACCEPTED
@@ -1175,6 +1176,8 @@ async fn create_edge_endpoint(
             });
             Ok(Json(serde_json::json!({"status": "ok", "edge_id": edge_id})))
         }
+        Err(sqlx::Error::RowNotFound) => Err(StatusCode::NOT_FOUND),
+        Err(sqlx::Error::Protocol(_)) => Err(StatusCode::BAD_REQUEST),
         Err(e) => {
             tracing::error!("[edge] Creation failed: {}", e);
             Err(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1240,6 +1243,9 @@ async fn ingest_signal_endpoint(
     if !req.intensity.is_finite() || req.valence.is_some_and(|valence| !valence.is_finite()) {
         return Err((StatusCode::BAD_REQUEST, "intensity and valence must be finite"));
     }
+    if req.kind.trim().is_empty() || !crate::core::valid_label(&req.kind) || !crate::core::valid_label(&req.domain) {
+        return Err((StatusCode::BAD_REQUEST, "invalid kind or domain"));
+    }
     let domain = if req.domain.is_empty() { &req.kind } else { &req.domain };
     let mut signal = crate::core::Signal::new(&req.kind, &req.content)
         .with_domain(domain)
@@ -1253,7 +1259,7 @@ async fn ingest_signal_endpoint(
                     state.diverger.notify_edge_change(EdgeChange {
                         edge_id: 0,
                         source_id: id,
-                        target_id: id,
+                        target_id: 0,
                         delta: similarity * signal.intensity,
                         edge_type: "activated_by".into(),
                     });
@@ -1422,6 +1428,9 @@ async fn set_mode_endpoint(
 async fn benchmark(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let mut snapshot = state.self_model.lock().await.clone();
+    snapshot.mode = CognitiveMode::Compliant;
+    let snapshot = Arc::new(tokio::sync::Mutex::new(snapshot));
     let emotion = EmotionalState::default();
     let mut results = Vec::new();
 
@@ -1436,7 +1445,7 @@ async fn benchmark(
                 &emotion,
                 n_walkers,
                 steps,
-                &state.self_model,
+                &snapshot,
                 walker::WalkOptions::default(),
             )
             .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1445,8 +1454,9 @@ async fn benchmark(
         }
 
         let avg_ms = times.iter().map(|(t, _)| t).sum::<f64>() / times.len() as f64;
-        let total_hops = n_walkers * steps;
-        let hops_per_sec = total_hops as f64 / (avg_ms / 1000.0);
+        let avg_hops = times.iter().map(|(_, hops)| hops).sum::<usize>() as f64 / times.len() as f64;
+        let total_hops = avg_hops as usize;
+        let hops_per_sec = avg_hops * 1000.0 / avg_ms;
 
         results.push(serde_json::json!({
             "walkers": n_walkers,
@@ -1737,7 +1747,7 @@ mod tests {
     async fn auth_normalizes_configured_key_like_backend_sender() {
         let _guard = ApiKeyGuard::set(Some("  test-key  "));
         let (base, server) = spawn_auth_test_app().await;
-        let client = reqwest::Client::new();
+        let client = crate::provider::http_client();
         let response = client.get(format!("{base}/metacog/config"))
             .header("X-RGW-Key", "test-key").send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1751,7 +1761,7 @@ mod tests {
     async fn metacog_config_auth_respects_rgw_api_key() {
         let guard = ApiKeyGuard::set(Some("test-key"));
         let (base_url, server) = spawn_auth_test_app().await;
-        let client = reqwest::Client::new();
+        let client = crate::provider::http_client();
 
         // Missing key should be rejected when RGW_API_KEY is set.
         let res = client
@@ -1845,7 +1855,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        let client = reqwest::Client::new();
+        let client = crate::provider::http_client();
 
         // No key → 401.
         let res = client.get(format!("{}/motor/proposals", base)).send().await.unwrap();
@@ -2296,7 +2306,7 @@ fn route_scope(method: &str, path: &str) -> Scope {
     if method == "POST" && path.starts_with("/motor/proposals/")
         && (path.ends_with("/approve") || path.ends_with("/reject")) {
         Scope::Approve
-    } else if method == "GET" && path != "/benchmark" {
+    } else if matches!(method, "GET" | "HEAD") && path != "/benchmark" {
         Scope::Read
     } else if method == "POST" && matches!(path,
         "/ingest/signal" | "/diverger/notify" | "/diverger/outcome" | "/outcomes" | "/tom/record") {
@@ -2386,7 +2396,9 @@ mod outcome_tests {
         })).unwrap();
         assert_eq!(outcome_endpoint(State(state.clone()), Json(request)).await.0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(serde_json::from_value::<OutcomeRequest>(serde_json::json!({"correlation_id":"invalid", "outcome":"ok"})).is_err());
-        for (outcome, lesson) in [("".to_string(), "".to_string()), ("ok".into(), "x".repeat(501)), ("x".repeat(501), "".into())] {
+        let empty = OutcomeRequest { correlation_id: Some(id), trace_id: None, outcome: String::new(), lesson: None, success: None, error_kind: None, offending_node_ids: vec![] };
+        assert_eq!(outcome_endpoint(State(state.clone()), Json(empty)).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        for (outcome, lesson) in [("ok".into(), "x".repeat(501)), ("x".repeat(501), "".into())] {
             let req = OutcomeRequest { correlation_id: Some(id), trace_id: None, outcome, lesson: Some(lesson), success: None, error_kind: None, offending_node_ids: vec![] };
             assert_eq!(outcome_endpoint(State(state.clone()), Json(req)).await.0, StatusCode::BAD_REQUEST);
         }
@@ -2451,7 +2463,11 @@ async fn outcome_endpoint(
         };
     }
     if req.outcome.trim().is_empty() {
-        return bad("outcome is required");
+        return match crate::db::wake_feedback_exists(&state.pool, id).await {
+            Ok(true) => accepted(),
+            Ok(false) => bad("outcome is required"),
+            Err(_) => unavailable(),
+        };
     }
     let result = state.motor_gate.record_outcome(&state.pool, &state.self_model,
         crate::motor::MotorOutcome { correlation_id: id,
@@ -2459,10 +2475,10 @@ async fn outcome_endpoint(
     match result {
         Ok(()) => accepted(),
         Err(crate::motor::OutcomeError::Unmatched) => {
-            if crate::db::wake_feedback_exists(&state.pool, id).await.unwrap_or(false) {
-                accepted()
-            } else {
-                (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"no sent command matches correlation_id"})))
+            match crate::db::wake_feedback_exists(&state.pool, id).await {
+                Ok(true) => accepted(),
+                Ok(false) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"no sent command matches correlation_id"}))),
+                Err(_) => unavailable(),
             }
         }
         Err(crate::motor::OutcomeError::Storage(_)) => unavailable(),

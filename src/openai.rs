@@ -142,6 +142,9 @@ pub async fn chat_completions(
     Json(mut req): Json<ChatRequest>,
 ) -> Result<Json<ChatResponse>, ModeError> {
     crate::api::validate_emotion(req.rgw_emotion.as_ref())?;
+    if req.rgw_audience.as_deref().is_some_and(|id| id.trim().is_empty() || !crate::core::valid_label(id)) {
+        return Err((StatusCode::BAD_REQUEST, "invalid audience identifier"));
+    }
     (req.rgw_walkers, req.rgw_steps) = state.admission.limits.walk(req.rgw_walkers, req.rgw_steps);
     req.max_tokens = Some(req.max_tokens.unwrap_or(1024).clamp(1, state.admission.limits.completion_tokens as u32));
     let (self_model, autonomous) = chat_self_model(&state.self_model, req.rgw_mode.as_deref()).await?;
@@ -471,6 +474,9 @@ async fn express(
             );
             return Some(result.text);
         }
+        if provider.has_ollama() {
+            return None;
+        }
         tracing::warn!("[rgw] Provider returned empty, falling back to Ollama");
     }
     match forward_to_ollama(
@@ -493,7 +499,7 @@ async fn express(
 
 /// Forward the enriched prompt to Ollama (Qwen) for text generation.
 /// RGW did the thinking. Qwen does the writing.
-async fn forward_to_ollama(
+pub(crate) async fn forward_to_ollama(
     ollama_url: &str,
     model: &str,
     history: &[Message],
@@ -511,23 +517,23 @@ async fn forward_to_ollama(
         "stream": false,
     });
 
-    let client = reqwest::Client::new();
+    let client = crate::provider::http_client();
     let resp = client
         .post(format!("{}/v1/chat/completions", ollama_url))
         .json(&body)
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("Ollama request failed: {}", e))?;
+        .map_err(|e| format!("Ollama request failed: {}", e.without_url()))?;
 
-    if !resp.status().is_success() {
-        return Err(format!("Ollama returned {}", resp.status()));
+    let status = resp.status();
+    let body = crate::provider::read_response_body(resp).await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("Ollama returned {status}"));
     }
 
-    let data: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Ollama response parse failed: {}", e))?;
+    let data: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("Ollama response parse failed: {e}"))?;
 
     data["choices"][0]["message"]["content"]
         .as_str()

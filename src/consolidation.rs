@@ -36,71 +36,82 @@ pub(crate) struct EligibilityTrace {
     hops: Vec<crate::branching::Hop>,
     bridges: Vec<(i32, i32)>,
     residues: Vec<(Vec<i32>, f64)>,
+    seeds: BTreeSet<i32>,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct TraceRing(VecDeque<EligibilityTrace>, VecDeque<(Uuid, Instant)>);
+pub(crate) struct TraceRing {
+    entries: VecDeque<EligibilityTrace>,
+    noop_entries: VecDeque<(Uuid, Instant)>,
+}
 
 impl TraceRing {
     pub fn register(
         &mut self,
         id: Uuid,
-        session: Option<&Session>,
+        session: &Session,
         residues: &[crate::core::DreamResidue],
         refractory: &HashSet<i32>,
+        surfaced: &HashSet<i32>,
     ) {
         let created = Instant::now();
-        self.0
+        self.entries
             .retain(|trace| created.duration_since(trace.created) < TRACE_TTL);
         let mut hops = Vec::new();
         let mut bridges = BTreeSet::new();
-        if let Some(session) = session {
-            for hop in session.trails.iter().flat_map(|trail| &trail.hops) {
-                let allowed = !session.collective.vetoed_edges.contains(&hop.edge_id)
-                    && !session.collective.vetoed_nodes.contains(&hop.to)
-                    && !session.collective.vetoed_nodes.contains(&hop.from)
-                    && !refractory.contains(&hop.from) && !refractory.contains(&hop.to);
-                if allowed && hop.edge_type != "contradicts" {
-                    if hop.cross_domain {
-                        bridges.insert((hop.from.min(hop.to), hop.from.max(hop.to)));
-                    }
-                    hops.push(hop.clone());
+        let allowed_node = |node: i32| {
+            !session.collective.vetoed_nodes.contains(&node) && !refractory.contains(&node)
+        };
+        let seeds = session.trails.iter().flat_map(|trail| trail.result.segments())
+            .filter_map(|segment| segment.first().copied()).filter(|&node| allowed_node(node)).collect();
+        for hop in session.trails.iter().flat_map(|trail| &trail.hops) {
+            if allowed_node(hop.from) && allowed_node(hop.to)
+                && !session.collective.vetoed_edges.contains(&hop.edge_id)
+                && hop.edge_type != "contradicts"
+            {
+                if hop.cross_domain && hop.grounded
+                    && (surfaced.contains(&hop.from) || surfaced.contains(&hop.to))
+                {
+                    bridges.insert((hop.from.min(hop.to), hop.from.max(hop.to)));
                 }
+                hops.push(hop.clone());
             }
         }
-        self.0.push_back(EligibilityTrace {
+        self.entries.push_back(EligibilityTrace {
             id,
-            generation: session.map_or(0, |session| session.pool_generation),
+            generation: session.pool_generation,
+            seeds,
             hops,
             created,
             bridges: bridges.into_iter().collect(),
-            eligible: session.is_some(),
+            eligible: true,
             residues: residues
                 .iter()
                 .map(|r| (r.node_ids.clone(), r.expires_at))
                 .collect(),
         });
-        if self.0.len() > TRACE_CAPACITY {
-            self.0.pop_front();
+        if self.entries.len() > TRACE_CAPACITY {
+            self.entries.pop_front();
         }
     }
 
     /// Keep acknowledgment IDs apart from live learning traces and their capacity.
     pub fn register_noop(&mut self, id: Uuid) {
-        self.1.push_back((id, Instant::now()));
-        if self.1.len() > TRACE_CAPACITY {
-            self.1.pop_front();
+        self.noop_entries.push_back((id, Instant::now()));
+        if self.noop_entries.len() > TRACE_CAPACITY {
+            self.noop_entries.pop_front();
         }
     }
 
     pub fn get(&self, id: Uuid) -> Option<EligibilityTrace> {
-        if let Some(&(_, created)) = self.1.iter().find(|&&(candidate, created)| candidate == id && created.elapsed() < TRACE_TTL) {
-            return Some(EligibilityTrace {
-                id, created, eligible: false, generation: 0,
-                hops: Vec::new(), bridges: Vec::new(), residues: Vec::new(),
-            });
+        if let Some(trace) = self.entries.iter().find(|trace| trace.id == id && trace.created.elapsed() < TRACE_TTL) {
+            return Some(trace.clone());
         }
-        self.0.iter().find(|trace| trace.id == id && trace.created.elapsed() < TRACE_TTL).cloned()
+        let &(_, created) = self.noop_entries.iter().find(|&&(candidate, created)| candidate == id && created.elapsed() < TRACE_TTL)?;
+        Some(EligibilityTrace {
+            id, created, eligible: false, generation: 0,
+            hops: Vec::new(), bridges: Vec::new(), residues: Vec::new(), seeds: BTreeSet::new(),
+        })
     }
 
 }
@@ -135,9 +146,13 @@ impl EligibilityTrace {
                 }
             })
             .collect();
+        let residue_nodes = self.residues.iter()
+            .flat_map(|(ids, _)| ids.iter().copied());
         let node_ids = targeted
             .iter()
             .flat_map(|hop| [hop.from, hop.to])
+            .chain(self.seeds.iter().copied())
+            .chain(residue_nodes)
             .filter(|node| offending.contains(node))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -207,7 +222,8 @@ impl EligibilityTrace {
             if model.mistake_lessons.len() > 256 {
                 model.mistake_lessons.remove(0);
             }
-        } else if feedback.success && feedback.outcome.starts_with("published:") {
+        }
+        if !feedback.success || feedback.outcome.starts_with("published:") {
             model.dream_residues.retain(|residue| {
                 !self.residues.iter().any(|(ids, expires_at)| {
                     residue.node_ids == *ids && residue.expires_at == *expires_at
@@ -233,9 +249,38 @@ mod tests {
     fn eligibility_ring_expires_traces_after_two_hours() {
         let mut ring = TraceRing::default();
         let id = Uuid::from_u128(1);
-        ring.register(id, None, &[], &HashSet::new());
+        let session = Session {
+            pool_generation: 0,
+            trails: Vec::new(),
+            collective: crate::graph::WalkerCollective::new(),
+        };
+        ring.register(id, &session, &[], &HashSet::new(), &HashSet::new());
+        let noop = Uuid::from_u128(2);
+        ring.register_noop(noop);
         assert!(ring.get(id).is_some());
-        ring.0[0].created = Instant::now() - TRACE_TTL;
+        assert!(!ring.get(noop).unwrap().eligible());
+        ring.entries[0].created = Instant::now() - TRACE_TTL;
+        ring.noop_entries[0].1 = Instant::now() - TRACE_TTL;
+        assert!(ring.get(noop).is_none());
         assert!(ring.get(id).is_none());
+    }
+
+    #[test]
+    fn compliant_acknowledgments_cannot_displace_live_traces() {
+        let mut ring = TraceRing::default();
+        let id = Uuid::from_u128(1);
+        let session = Session {
+            pool_generation: 0,
+            trails: Vec::new(),
+            collective: crate::graph::WalkerCollective::new(),
+        };
+        ring.register(id, &session, &[], &HashSet::new(), &HashSet::new());
+        ring.register_noop(id);
+        assert!(ring.get(id).unwrap().eligible());
+        for id in 2..=(TRACE_CAPACITY as u128 + 1) {
+            ring.register_noop(Uuid::from_u128(id));
+        }
+        assert_eq!(ring.noop_entries.len(), TRACE_CAPACITY);
+        assert!(ring.get(id).unwrap().eligible());
     }
 }

@@ -11,11 +11,11 @@
 //!
 //! All thresholds are env-overridable so operators can tune without a rebuild.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dashmap::DashMap;
 
 /// ~4 chars per token is the standard rough heuristic for English/code.
 pub fn approx_tokens(s: &str) -> usize {
@@ -73,9 +73,11 @@ fn dedup_ttl_secs() -> f64 {
     env_f64("RGW_DEDUP_TTL_SECS", 60.0)
 }
 
+type DedupCache = HashMap<[u8; 32], (f64, String)>;
+
 lazy_static::lazy_static! {
     /// prompt_hash → (unix_secs_stored, completion_text)
-    static ref DEDUP: DashMap<u64, (f64, String)> = DashMap::new();
+    static ref DEDUP: Mutex<DedupCache> = Mutex::new(HashMap::new());
 }
 
 fn now_secs() -> f64 {
@@ -91,43 +93,42 @@ pub fn prompt_hash(
     user: &str,
     max_tokens: Option<u32>,
     temperature: f32,
-) -> u64 {
-    let mut h = DefaultHasher::new();
-    model.hash(&mut h);
-    system.hash(&mut h);
-    user.hash(&mut h);
-    max_tokens.hash(&mut h);
-    temperature.to_bits().hash(&mut h);
-    h.finish()
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for field in [model, system, user] {
+        hash.update(field.len().to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.update([u8::from(max_tokens.is_some())]);
+    hash.update(max_tokens.unwrap_or_default().to_le_bytes());
+    hash.update(temperature.to_bits().to_le_bytes());
+    hash.finalize().into()
 }
 
 /// Return a cached completion for this prompt if one was stored within the TTL.
 /// A hit means an identical call can be skipped entirely.
-pub fn dedup_lookup(hash: u64) -> Option<String> {
+pub fn dedup_lookup(hash: [u8; 32]) -> Option<String> {
     let ttl = dedup_ttl_secs();
     if ttl <= 0.0 {
         return None; // dedup disabled
     }
-    if let Some(entry) = DEDUP.get(&hash) {
-        let (stored_at, text) = entry.value();
-        if now_secs() - stored_at < ttl {
-            return Some(text.clone());
-        }
-    }
-    None
+    let cache = DEDUP.lock().unwrap_or_else(|e| e.into_inner());
+    let (stored_at, text) = cache.get(&hash)?;
+    (now_secs() - stored_at < ttl).then(|| text.clone())
 }
 
 /// Store a completion so identical near-future prompts can reuse it.
-pub fn dedup_store(hash: u64, text: &str) {
+pub fn dedup_store(hash: [u8; 32], text: &str) {
     if dedup_ttl_secs() <= 0.0 || text.is_empty() {
         return;
     }
-    DEDUP.insert(hash, (now_secs(), text.to_string()));
-    // Opportunistic eviction so the map can't grow without bound.
-    if DEDUP.len() > 512 {
-        let cutoff = now_secs() - dedup_ttl_secs();
-        DEDUP.retain(|_, (ts, _)| *ts >= cutoff);
+    let mut cache = DEDUP.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 256 && !cache.contains_key(&hash)
+        && let Some(oldest) = cache.iter().min_by(|a, b| a.1.0.total_cmp(&b.1.0)).map(|(key, _)| *key)
+    {
+        cache.remove(&oldest);
     }
+    cache.insert(hash, (now_secs(), text.to_owned()));
 }
 
 // ── Model routing: chat vs reasoner ──────────────────────────────

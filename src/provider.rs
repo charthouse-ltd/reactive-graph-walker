@@ -65,6 +65,7 @@ pub struct Provider {
     /// DeepSeek engine, wired from DEEPSEEK_API_KEY when present. This is the
     /// primary path: one engine that routes between chat and reasoner tiers.
     deepseek: Option<LlmEngine>,
+    ollama: Option<(String, String)>,
     /// Model name for the cheap/fast tier (default "deepseek-chat").
     chat_model: String,
     /// Model name for the expensive reasoning tier (default "deepseek-reasoner").
@@ -91,7 +92,51 @@ pub struct GenerateResult {
     pub elapsed_ms: f64,
 }
 
+/// Shared transport for requests that do not need a per-host DNS pin.
+pub(crate) fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new)
+}
+
+pub(crate) async fn read_response_body(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let size = response.content_length().unwrap_or_default();
+    anyhow::ensure!(size <= MAX_BYTES as u64, "response body exceeds 2 MiB");
+    let mut body = Vec::with_capacity(size as usize);
+    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
+        anyhow::ensure!(chunk.len() <= MAX_BYTES - body.len(), "response body exceeds 2 MiB");
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn cloud_json(response: reqwest::Response) -> Result<serde_json::Value, String> {
+    let status = response.status();
+    let result = async {
+        let body = read_response_body(response).await?;
+        anyhow::ensure!(status.is_success(), "provider returned HTTP {status}");
+        Ok(serde_json::from_slice(&body)?)
+    }.await;
+    result.map_err(|error: anyhow::Error| {
+        crate::metrics::record_failure();
+        error.to_string()
+    })
+}
+
 impl Provider {
+    pub fn from_env() -> Option<Self> {
+        let model = std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "llama3.2".into());
+        Self::with_ollama(std::env::var("OLLAMA_URL").ok().as_deref().map(|url| (url, model.as_str())))
+    }
+
+    pub(crate) fn with_ollama(ollama: Option<(&str, &str)>) -> Option<Self> {
+        let mut provider = Self::new(ProviderConfig::default()).ok()?;
+        provider.ollama = ollama.filter(|(url, _)| !url.trim().is_empty())
+            .map(|(url, model)| (url.to_owned(), model.to_owned()));
+        (provider.deepseek.is_some() || !provider.config.cloud_models.is_empty()
+            || provider.local.is_some() || provider.ollama.is_some()).then_some(provider)
+    }
+
     /// Initialize the provider — load local model if path given
     pub fn new(config: ProviderConfig) -> anyhow::Result<Self> {
         let local = if let Some(ref path) = config.local_model_path {
@@ -136,7 +181,7 @@ impl Provider {
             }
         };
 
-        Ok(Self { local, deepseek, chat_model, reasoner_model, config })
+        Ok(Self { local, deepseek, ollama: None, chat_model, reasoner_model, config })
     }
 
     /// Generate text — routes between local and cloud based on complexity.
@@ -168,23 +213,29 @@ impl Provider {
         temperature: f32,
     ) -> GenerateResult {
         let start = std::time::Instant::now();
-        let system = crate::budget::budget_prompt(system);
+        let raw_system = system;
+        let raw_history = serde_json::to_string(messages).expect("message strings serialize");
+        let system = crate::budget::budget_prompt(raw_system);
         let history = recent_messages(messages);
-
-        // ── Cost circuit breaker: hard stop when a spend ceiling is hit ──
-        // Dedup/cadence reduce calls but don't cap absolute spend. This does:
-        // above RGW_MAX_CALLS_PER_MIN or RGW_MAX_DAILY_USD, skip the paid call
-        // entirely and return empty (callers fall back to Ollama / walker text).
-        if let Err(reason) = crate::metrics::spend_allows() {
+        let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.0;
+        let cloud_allowed = || crate::metrics::spend_allows().map_err(|reason| {
             crate::metrics::record_throttle();
-            tracing::warn!("[provider] LLM call throttled ({}); returning empty.", reason);
-            return GenerateResult {
-                text: String::new(),
-                model_used: ModelUsed::Fallback,
-                tokens_generated: 0,
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            };
-        }
+            tracing::warn!(%reason, "Cloud generation throttled");
+        }).is_ok();
+        let cache_key = |model: &str| {
+            crate::budget::prompt_hash(model, raw_system, &raw_history, max_tokens, temperature)
+        };
+        let cached_result = |hash, model: &str| {
+            crate::budget::dedup_lookup(hash).map(|text| {
+                crate::metrics::record_dedup_hit();
+                GenerateResult {
+                    tokens_generated: crate::budget::approx_tokens(&text) as u32,
+                    text,
+                    model_used: ModelUsed::Cloud(model.to_owned()),
+                    elapsed_ms: elapsed_ms(),
+                }
+            })
+        };
 
         // ── DeepSeek primary path: route, dedup, call, account ──
         if let Some(ref ds) = self.deepseek {
@@ -194,37 +245,30 @@ impl Provider {
                 self.chat_model.as_str()
             };
 
-            // Idempotency: identical cognition states hash equal — reuse the
-            // cached completion instead of paying for the same call again.
-            let serialized_history = serde_json::to_string(&history).expect("message strings serialize");
-            let hash = crate::budget::prompt_hash(model, &system, &serialized_history, max_tokens, temperature);
-            if let Some(cached) = crate::budget::dedup_lookup(hash) {
-                crate::metrics::record_dedup_hit();
-                tracing::info!("[provider] DeepSeek dedup hit (model={}) — call skipped", model);
-                return GenerateResult {
-                    tokens_generated: crate::budget::approx_tokens(&cached) as u32,
-                    text: cached,
-                    model_used: ModelUsed::Cloud(format!("deepseek:{} (dedup)", model)),
-                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                };
+            let label = format!("deepseek:{model}");
+            let hash = cache_key(&label);
+            if let Some(hit) = cached_result(hash, &label) {
+                return hit;
             }
 
-            match ds.chat_messages_with_model(model, &system, &history, max_tokens, temperature).await {
-                Ok((text, usage)) => {
-                    crate::budget::dedup_store(hash, &text);
-                    tracing::info!(
-                        "[provider] DeepSeek {} (complexity={:.2} difficult={})",
-                        model, complexity, difficult
-                    );
-                    return GenerateResult {
-                        tokens_generated: usage.completion_tokens,
-                        text,
-                        model_used: ModelUsed::Cloud(format!("deepseek:{}", model)),
-                        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    };
-                }
-                Err(e) => {
-                    tracing::warn!("[provider] DeepSeek failed: {}. Trying fallbacks.", e);
+            if cloud_allowed() {
+                match ds.chat_messages_with_model(model, &system, &history, max_tokens, temperature).await {
+                    Ok((text, usage)) => {
+                        crate::budget::dedup_store(hash, &text);
+                        tracing::info!(
+                            "[provider] DeepSeek {} (complexity={:.2} difficult={})",
+                            model, complexity, difficult
+                        );
+                        return GenerateResult {
+                            tokens_generated: usage.completion_tokens,
+                            text,
+                            model_used: ModelUsed::Cloud(format!("deepseek:{}", model)),
+                            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        };
+                    }
+                    Err(e) => {
+                        tracing::warn!("[provider] DeepSeek failed: {}. Trying fallbacks.", e);
+                    }
                 }
             }
         }
@@ -267,6 +311,14 @@ impl Provider {
         });
 
         for model_cfg in &models {
+            let label = format!("{}:{}", model_cfg.provider, model_cfg.model);
+            let hash = cache_key(&label);
+            if let Some(hit) = cached_result(hash, &label) {
+                return hit;
+            }
+            if !cloud_allowed() {
+                continue;
+            }
             let result = match model_cfg.provider.as_str() {
                 "gemini" => generate_gemini(&model_cfg.api_key, &model_cfg.model, system, &history, max_tokens, temperature).await,
                 "anthropic" => generate_anthropic(&model_cfg.api_key, &model_cfg.model, system, &history, max_tokens, temperature).await,
@@ -290,6 +342,7 @@ impl Provider {
 
             match result {
                 Ok(text) => {
+                    crate::budget::dedup_store(hash, &text);
                     tracing::info!(
                         "[provider] Cloud: {}:{} (strength={}, task={})",
                         model_cfg.provider, model_cfg.model, model_cfg.strength, task_strength
@@ -309,7 +362,8 @@ impl Provider {
         }
 
         // Fallback: local even if complex (better than nothing)
-        if let Some(ref llm) = self.local
+        if complexity >= self.config.cloud_threshold
+            && let Some(ref llm) = self.local
             && let Ok((text, _)) = llm.chat_messages_with_model(llm.model_name(), system, &history, max_tokens, temperature).await {
                 return GenerateResult {
                     tokens_generated: text.split_whitespace().count() as u32,
@@ -319,12 +373,29 @@ impl Provider {
                 };
             }
 
+        if let Some((url, model)) = &self.ollama
+            && let Ok(text) = crate::openai::forward_to_ollama(
+                url, model, &history, system, temperature, max_tokens,
+            ).await
+        {
+            return GenerateResult {
+                tokens_generated: crate::budget::approx_tokens(&text) as u32,
+                text,
+                model_used: ModelUsed::Local(model.clone()),
+                elapsed_ms: elapsed_ms(),
+            };
+        }
+
         GenerateResult {
             text: String::new(),
             model_used: ModelUsed::Fallback,
             tokens_generated: 0,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         }
+    }
+
+    pub(crate) fn has_ollama(&self) -> bool {
+        self.ollama.is_some()
     }
 }
 
@@ -401,7 +472,7 @@ async fn generate_anthropic(
         "temperature": temperature,
     });
 
-    let client = reqwest::Client::new();
+    let client = http_client();
     let resp = client
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", api_key)
@@ -410,19 +481,9 @@ async fn generate_anthropic(
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("Anthropic request failed: {}", e))?;
+        .map_err(|e| format!("Anthropic request failed: {}", e.without_url()))?;
 
-    if !resp.status().is_success() {
-        crate::metrics::record_failure();
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Anthropic {} — {}", status, crate::core::safe_truncate(&body, 200)));
-    }
-
-    let data: serde_json::Value = resp.json().await.map_err(|e| {
-        crate::metrics::record_failure();
-        format!("Parse failed: {}", e)
-    })?;
+    let data = cloud_json(resp).await?;
     let text = data["content"][0]["text"]
         .as_str()
         .map(|s| s.to_string())
@@ -459,7 +520,7 @@ async fn generate_openai_compat(
         "temperature": temperature,
     });
 
-    let client = reqwest::Client::new();
+    let client = http_client();
     let resp = client
         .post(format!("{}/v1/chat/completions", base_url))
         .header("Authorization", format!("Bearer {}", api_key))
@@ -467,19 +528,9 @@ async fn generate_openai_compat(
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("OpenAI-compat request failed: {}", e))?;
+        .map_err(|e| format!("OpenAI-compat request failed: {}", e.without_url()))?;
 
-    if !resp.status().is_success() {
-        crate::metrics::record_failure();
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("OpenAI-compat {} — {}", status, crate::core::safe_truncate(&body, 200)));
-    }
-
-    let data: serde_json::Value = resp.json().await.map_err(|e| {
-        crate::metrics::record_failure();
-        format!("Parse failed: {}", e)
-    })?;
+    let data = cloud_json(resp).await?;
     let text = data["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
@@ -509,8 +560,8 @@ async fn generate_gemini(
     }
 
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        model, api_key
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        model
     );
 
     let body = serde_json::json!({
@@ -527,29 +578,17 @@ async fn generate_gemini(
         }
     });
 
-    let client = reqwest::Client::new();
+    let client = http_client();
     let resp = client
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("Gemini request failed: {}", e))?;
+        .map_err(|e| format!("Gemini request failed: {}", e.without_url()))?;
 
-    if !resp.status().is_success() {
-        crate::metrics::record_failure();
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Gemini {} — {}", status, crate::core::safe_truncate(&body, 200)));
-    }
-
-    let data: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| {
-            crate::metrics::record_failure();
-            format!("Gemini parse failed: {}", e)
-        })?;
+    let data = cloud_json(resp).await?;
 
     let text = data["candidates"][0]["content"]["parts"][0]["text"]
         .as_str()

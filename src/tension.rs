@@ -248,7 +248,8 @@ static ENGINE: OnceLock<Option<Arc<TensionEngine>>> = OnceLock::new();
 pub struct TensionEngine {
     pub mode: TensionMode,
     inner: tokio::sync::Mutex<EngineInner>,
-    inbox: OnceLock<mpsc::Sender<crate::diverger::Stimulus>>,
+    inbox: OnceLock<mpsc::WeakSender<crate::diverger::Stimulus>>,
+    release_cycle: tokio::sync::Mutex<()>,
     /// Read-only view of the reactor's node energies, so non-emitting modes can
     /// count pulses that would actually cross a threshold, not just be emitted.
     energy_view: OnceLock<crate::diverger::EnergyView>,
@@ -273,6 +274,7 @@ pub fn install(mode: TensionMode) -> Option<Arc<TensionEngine>> {
                     mode,
                     inner: tokio::sync::Mutex::new(EngineInner::new(mode, crate::core::now())),
                     inbox: OnceLock::new(),
+                    release_cycle: tokio::sync::Mutex::new(()),
                     energy_view: OnceLock::new(),
                     would_fatigue: AtomicU64::new(0),
                     would_budget: AtomicU64::new(0),
@@ -336,7 +338,7 @@ pub async fn after_walk(
 impl TensionEngine {
     /// Give the engine the diverger's inbox so `live` can emit.
     pub fn attach_inbox(&self, tx: mpsc::Sender<crate::diverger::Stimulus>) {
-        let _ = self.inbox.set(tx);
+        let _ = self.inbox.set(tx.downgrade());
     }
 
     /// Give the engine a view of the reactor's node energies (observe/brakes
@@ -352,26 +354,48 @@ impl TensionEngine {
         pool: &sqlx::PgPool,
         sm: &Arc<tokio::sync::Mutex<crate::core::SelfModel>>,
     ) -> usize {
+        let _cycle = self.release_cycle.lock().await;
         let now = crate::core::now();
-        let pending = {
+        let (pending, mut resolution) = {
             let mut sm = sm.lock().await;
             let mut inner = self.inner.lock().await;
             record_resolution_sample(&mut inner, sm.predictions_made_total, sm.predictions_resolved_total, now);
-            plan_release(&mut inner, &mut sm, now)
+            let pending = plan_release(&mut inner, &mut sm, now);
+            if pending.is_empty() {
+                return 0;
+            }
+            let mut resolution = EngineInner::new(inner.mode, now);
+            for item in &pending {
+                match &item.source {
+                    TensionSource::Prediction { domain } => {
+                        if let Some(targets) = inner.prediction_targets.get(domain) {
+                            resolution.prediction_targets.insert(domain.clone(), targets.clone());
+                        }
+                    }
+                    TensionSource::Question { .. } => {
+                        let hash = u64::from_str_radix(&item.key, 16).unwrap_or(0);
+                        if let Some(question) = inner.questions.get(&hash) {
+                            resolution.questions.insert(hash, question.clone());
+                        }
+                    }
+                }
+            }
+            (pending, resolution)
         };
-        if pending.is_empty() {
-            return 0;
-        }
+        let pulses = resolve_targets(pool, &mut resolution, pending).await;
         let charged = {
-            let mut inner = self.inner.lock().await;
-            let pulses = resolve_targets(pool, &mut inner, pending).await;
-            charge(&mut inner, pulses, now)
-        }; // `inner` released before `sm` is taken: the only lock order is sm → inner
-        {
             let mut sm = sm.lock().await;
+            if sm.mode != crate::core::CognitiveMode::Autonomous {
+                return 0;
+            }
             let mut inner = self.inner.lock().await;
+            inner.prediction_targets.extend(resolution.prediction_targets);
+            inner.questions.extend(resolution.questions);
+            inner.unmapped += resolution.unmapped;
+            let charged = charge(&mut inner, pulses, now);
             settle(&mut inner, &mut sm, &charged.accepted_keys, now);
-        }
+            charged
+        };
         // Would any would-fire pulse have lifted its target over the threshold?
         // Needs the reactor's energies (its own lock), so it runs with no engine
         // lock held and the count is folded in below.
@@ -382,7 +406,7 @@ impl TensionEngine {
         let mut inner = self.inner.lock().await;
         inner.pulses_would_cross += would_cross;
         let mut sent = 0;
-        if let Some(tx) = self.inbox.get() {
+        if let Some(tx) = self.inbox.get().and_then(mpsc::WeakSender::upgrade) {
             for p in charged.emit {
                 let stim = crate::diverger::Stimulus {
                     kind: crate::diverger::StimulusKind::Tension(p),

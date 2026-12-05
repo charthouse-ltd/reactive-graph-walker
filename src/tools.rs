@@ -194,25 +194,30 @@ pub fn available_tools() -> Vec<Tool> {
     ]
 }
 
-/// Execute a tool by name.
-///
-/// Motor-delegated tools (image_generate, post_social, blog_publish)
-/// require a `motor_url` in the params to reach the execution backend.
-/// If absent, they return a "no backend configured" error, which the
-/// friction system converts into a capability wound.
+/// Execute a tool with the process defaults.
 pub async fn execute_tool(
     name: &str,
     params: serde_json::Value,
     pool: &sqlx::PgPool,
+) -> ToolResult {
+    execute_tool_with_motor(name, params, pool, &crate::motor::motor_url(), crate::motor::gate()).await
+}
+
+pub(crate) async fn execute_tool_with_motor(
+    name: &str,
+    params: serde_json::Value,
+    pool: &sqlx::PgPool,
+    motor_url: &str,
+    gate: &crate::motor::MotorGate,
 ) -> ToolResult {
     match name {
         "web_search" => web_search(params).await,
         "web_fetch" => web_fetch(params).await,
         "memory_store" => memory_store(params, pool).await,
         "edge_create" => edge_create(params, pool).await,
-        "image_generate" => motor_tool("image_generate", params).await,
-        "post_social" => motor_tool("post_social", params).await,
-        "blog_publish" => motor_tool("blog_publish", params).await,
+        "image_generate" | "post_social" | "blog_publish" => {
+            motor_tool_via(gate, motor_url, name, params).await
+        }
         _ => ToolResult {
             tool: name.into(),
             success: false,
@@ -222,22 +227,7 @@ pub async fn execute_tool(
     }
 }
 
-/// Delegate a tool invocation to the motor cortex backend.
-///
-/// The tool params are forwarded as `MotorCommand.params`. The motor
-/// backend is responsible for routing to the correct API (ComfyUI,
-/// Twitter, WordPress, etc).
-///
-/// The backend is taken ONLY from the server-side `RGW_MOTOR_URL` env var.
-/// A caller-supplied `motor_url` is deliberately ignored (and stripped before
-/// forwarding) — trusting it would let LLM/tool input point our outbound POST
-/// at arbitrary internal services (SSRF). See the security audit (C2).
-async fn motor_tool(action: &str, params: serde_json::Value) -> ToolResult {
-    let motor_url = crate::motor::motor_url();
-    motor_tool_via(crate::motor::gate(), &motor_url, action, params).await
-}
-
-/// Testable core of [`motor_tool`]: takes the gate and the server-side URL.
+/// Delegate through the server-configured motor backend.
 pub(crate) async fn motor_tool_via(
     gate: &crate::motor::MotorGate,
     motor_url: &str,
@@ -335,7 +325,7 @@ async fn web_search(params: serde_json::Value) -> ToolResult {
         urlencoding::encode(query)
     );
 
-    match reqwest::Client::new()
+    match crate::provider::http_client()
         .get(&url)
         .timeout(std::time::Duration::from_secs(5))
         .send()
@@ -468,8 +458,8 @@ enum FetchError {
 
 /// Production resolver: the system's DNS answers for `host:port`.
 async fn system_resolve(host: String, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
-    tokio::net::lookup_host((host.as_str(), port))
-        .await
+    tokio::time::timeout(std::time::Duration::from_secs(5), tokio::net::lookup_host((host.as_str(), port)))
+        .await.map_err(|_| "DNS lookup timed out".to_string())?
         .map(|addrs| addrs.collect())
         .map_err(|e| e.to_string())
 }
@@ -544,7 +534,7 @@ where
         other => return Err(format!("scheme '{}' not allowed", other)),
     }
     let host = url.host_str().ok_or_else(|| "URL has no host".to_string())?;
-    let name = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let name = host.trim_end_matches('.').trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     if name == "localhost" || name.ends_with(".localhost") || name.ends_with(".internal") {
         return Err("internal host blocked".into());
     }
@@ -556,7 +546,7 @@ where
             Ok(None)
         };
     }
-    let addrs = resolve(host.to_string(), port)
+    let addrs = resolve(name, port)
         .await
         .map_err(|e| format!("DNS resolution failed ({})", e))?;
     if addrs.is_empty() {
@@ -722,8 +712,15 @@ async fn memory_store(_params: serde_json::Value, _pool: &sqlx::PgPool) -> ToolR
 
 /// Create an edge between nodes
 async fn edge_create(params: serde_json::Value, pool: &sqlx::PgPool) -> ToolResult {
-    let source = params["source_id"].as_i64().unwrap_or(0) as i32;
-    let target = params["target_id"].as_i64().unwrap_or(0) as i32;
+    let node_id = |key: &str| params[key].as_i64().and_then(|id| i32::try_from(id).ok()).filter(|id| *id > 0);
+    let (Some(source), Some(target)) = (node_id("source_id"), node_id("target_id")) else {
+        return ToolResult {
+            tool: "edge_create".into(),
+            success: false,
+            content: "Invalid edge endpoints".into(),
+            metadata: serde_json::json!({}),
+        };
+    };
     let edge_type = params["edge_type"].as_str().unwrap_or("related");
     let weight = params["weight"].as_f64().filter(|n| n.is_finite())
         .map_or(0.5, |n| n.clamp(0.01, 1.0) as f32);
@@ -737,10 +734,10 @@ async fn edge_create(params: serde_json::Value, pool: &sqlx::PgPool) -> ToolResu
             content: format!("Edge {} → {} (type: {}, id: {})", source, target, edge_type, edge_id),
             metadata: serde_json::json!({"edge_id": edge_id}),
         },
-        Err(e) => ToolResult {
+        Err(_) => ToolResult {
             tool: "edge_create".into(),
             success: false,
-            content: format!("Edge creation failed: {}", e),
+            content: "Edge creation failed".into(),
             metadata: serde_json::json!({}),
         },
     }

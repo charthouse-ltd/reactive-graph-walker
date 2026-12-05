@@ -192,7 +192,7 @@ impl Admission {
     fn acquire(&self, path: &str) -> Result<Vec<OwnedSemaphorePermit>, ()> {
         let class = match path {
             "/walk" | "/v1/chat/completions" | "/benchmark" | "/dream" => Some(&self.walks),
-            "/ingest/signal" | "/tools/execute" | "/stats" | "/recall" => Some(&self.work),
+            "/ingest/signal" | "/tools/execute" | "/stats" | "/recall" | "/tom/record" | "/outcomes" | "/diverger/outcome" => Some(&self.work),
             "/prune" | "/music/generate" | "/speak" => Some(&self.maintenance),
             p if p.starts_with("/motor/proposals/") && p.ends_with("/approve") => Some(&self.work),
             _ => None,
@@ -224,7 +224,7 @@ fn rejection(status: StatusCode, message: &str, retry: Option<u64>) -> Response 
 }
 
 /// Mounted inside authentication: unknown keys cannot allocate buckets or reserve work.
-/// No semaphore waiters are created. Permits cover body reading and the full handler.
+/// No semaphore waiters are created. Permits cover the handler after the request body has been buffered.
 pub async fn admit(
     State(admission): State<Arc<Admission>>,
     mut req: Request,
@@ -233,16 +233,34 @@ pub async fn admit(
     use axum::http::Method;
     let database_read = matches!(*req.method(), Method::GET | Method::HEAD)
         && matches!(req.uri().path(), "/stats" | "/recall");
-    let permits = if req.method() == Method::POST || database_read {
-        if let Err(retry) = admission.take_token(admission.identity(&req), Instant::now()) {
-            crate::metrics::ADMISSION_RATE_REJECTED.fetch_add(1, Ordering::Relaxed);
-            return rejection(
-                StatusCode::TOO_MANY_REQUESTS,
-                "request rate exceeded",
-                Some(retry),
-            );
+    let limited = req.method() == Method::POST || database_read;
+    if limited && let Err(retry) = admission.take_token(admission.identity(&req), Instant::now()) {
+        crate::metrics::ADMISSION_RATE_REJECTED.fetch_add(1, Ordering::Relaxed);
+        return rejection(StatusCode::TOO_MANY_REQUESTS, "request rate exceeded", Some(retry));
+    }
+
+    // Count bytes actually received, including chunked bodies and handlers that ignore bodies.
+    DefaultBodyLimit::max(admission.limits.body_bytes).apply(&mut req);
+    let (parts, body) = req.into_parts();
+    let body = Bytes::from_request(Request::from_parts(parts.clone(), body), &());
+    let bytes = match tokio::time::timeout(std::time::Duration::from_secs(10), body).await {
+        Ok(Ok(bytes)) => bytes,
+        Err(_) => return rejection(StatusCode::REQUEST_TIMEOUT, "request body timed out", None),
+        Ok(Err(error)) => {
+            let oversized = error.status() == StatusCode::PAYLOAD_TOO_LARGE;
+            if oversized {
+                crate::metrics::ADMISSION_BODY_REJECTED.fetch_add(1, Ordering::Relaxed);
+                return rejection(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large",
+                    None,
+                );
+            }
+            return rejection(StatusCode::BAD_REQUEST, "cannot read request body", None);
         }
-        match admission.acquire(req.uri().path()) {
+    };
+    let permits = if limited {
+        match admission.acquire(parts.uri.path()) {
             Ok(permits) => permits,
             Err(()) => {
                 crate::metrics::ADMISSION_CONCURRENCY_REJECTED.fetch_add(1, Ordering::Relaxed);
@@ -257,24 +275,6 @@ pub async fn admit(
         Vec::new()
     };
 
-    // Count bytes actually received, including chunked bodies and handlers that ignore bodies.
-    DefaultBodyLimit::max(admission.limits.body_bytes).apply(&mut req);
-    let (parts, body) = req.into_parts();
-    let bytes = match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let oversized = error.status() == StatusCode::PAYLOAD_TOO_LARGE;
-            if oversized {
-                crate::metrics::ADMISSION_BODY_REJECTED.fetch_add(1, Ordering::Relaxed);
-                return rejection(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body too large",
-                    None,
-                );
-            }
-            return rejection(StatusCode::BAD_REQUEST, "cannot read request body", None);
-        }
-    };
     let request = Request::from_parts(parts, Body::from(bytes));
     // An abandoned HTTP request must not free capacity while its blocking work continues.
     // The admitted task keeps its permits until the handler actually finishes.

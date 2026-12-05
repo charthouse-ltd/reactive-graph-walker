@@ -13,36 +13,51 @@
 \endif
 
 BEGIN;
+CREATE TEMP TABLE scoped_dream_edges ON COMMIT DROP AS
 WITH scope AS (
     SELECT ARRAY(SELECT lower(trim(label)) FROM unnest(string_to_array(:'allowed_personas', ',')) label
                  WHERE trim(label) <> '') AS allowed,
            ARRAY(SELECT lower(trim(label)) FROM unnest(string_to_array(:'excluded_personas', ',')) label
                  WHERE trim(label) <> '') AS excluded
+), endpoints AS (
+    SELECT e.id,
+           COALESCE(lower(trim(source.persona)), '') AS source_persona,
+           COALESCE(lower(trim(target.persona)), '') AS target_persona,
+           lower(trim(source.source_type)) AS source_type,
+           lower(trim(target.source_type)) AS target_type
+    FROM memory_edges e
+    JOIN memory_vectors source ON source.id = e.source_id
+    JOIN memory_vectors target ON target.id = e.target_id
+    WHERE e.edge_type = 'dream_insight'
 )
-DELETE FROM memory_edges e
-USING memory_vectors source, memory_vectors target, scope
-WHERE e.edge_type = 'dream_insight' AND source.id = e.source_id AND target.id = e.target_id
-  AND EXISTS (
-    SELECT 1 FROM (VALUES (source.persona, source.source_type), (target.persona, target.source_type))
-    AS endpoint(persona, source_type)
-    WHERE lower(trim(endpoint.source_type)) LIKE 'trade%'
-       OR lower(trim(endpoint.source_type)) IN
-          ('oracle_consultation', 'mistake_lesson', 'negotiation', 'capture', 'brain_dump')
-       OR lower(trim(endpoint.persona)) = ANY(scope.excluded)
-       OR (cardinality(scope.allowed) > 0 AND COALESCE(trim(endpoint.persona), '') <> ''
-           AND lower(trim(endpoint.persona)) <> ALL(scope.allowed))
-  );
+SELECT id,
+       cardinality(scope.allowed) = 0 OR
+           (source_persona = '' OR source_persona = ANY(scope.allowed)) AND
+           (target_persona = '' OR target_persona = ANY(scope.allowed)) AS included,
+       source_persona = ANY(scope.excluded) OR target_persona = ANY(scope.excluded) AS excluded,
+       EXISTS (
+           SELECT 1 FROM (VALUES (source_type), (target_type)) AS endpoint(kind)
+           WHERE kind LIKE 'trade%' OR kind IN
+              ('oracle_consultation', 'mistake_lesson', 'negotiation', 'capture', 'brain_dump')
+       ) AS quarantined
+FROM endpoints CROSS JOIN scope;
 
--- Keep existing analogies and a single canonical copy of a legacy pair.
+DELETE FROM memory_edges e
+USING scoped_dream_edges scope
+WHERE e.id = scope.id AND (scope.excluded OR (scope.included AND scope.quarantined));
+
+-- Keep an existing association, or one canonical legacy edge for each pair.
 DELETE FROM memory_edges legacy
-USING memory_edges other
-WHERE legacy.edge_type = 'dream_insight'
+USING scoped_dream_edges scope, memory_edges other
+WHERE legacy.id = scope.id AND scope.included
   AND least(legacy.source_id, legacy.target_id) = least(other.source_id, other.target_id)
   AND greatest(legacy.source_id, legacy.target_id) = greatest(other.source_id, other.target_id)
-  AND (other.edge_type = 'analogous_to' OR (other.edge_type = 'dream_insight' AND other.id < legacy.id));
+  AND (other.edge_type IN ('analogous_to', 'verified_bridge', 'contradicts')
+       OR (other.edge_type = 'dream_insight' AND other.id < legacy.id));
 
-UPDATE memory_edges
+UPDATE memory_edges e
 SET edge_type = 'analogous_to',
-    weight = least(weight, 0.25)
-WHERE edge_type = 'dream_insight';
+    weight = least(e.weight, 0.25)
+FROM scoped_dream_edges scope
+WHERE e.id = scope.id AND scope.included;
 COMMIT;
