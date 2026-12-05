@@ -15,7 +15,7 @@ cargo run --locked --bin rgw
 
 The default bind address is `127.0.0.1:11435`. Send credentials in `X-RGW-Key`. Only `/health` and `/ready` are public. CORS is closed.
 
-Startup restores the self-model from the `rgw_self_model` row before starting writers. A database or snapshot decoding error stops startup and leaves the saved rows intact. An absent row starts a fresh model. `GET /self` reports the boot outcome as `restore_status` (`restored` or `fresh_empty`). Startup resets process uptime, drops predictions older than 24 hours, keeps the newest five working-memory slots, and applies `RGW_COGNITIVE_MODE` (default `compliant`). The 60-second saver, graceful shutdown, and `POST /self/save` share a signal-count regression guard. Each overwrite copies the prior snapshot into `rgw_self_model_prev` in the same transaction.
+Startup restores the self-model from `rgw_self_model:<persona_id>` (with legacy `rgw_self_model` fallback for `default` or when `RGW_MIGRATE_LEGACY_SELF_MODEL=1`) before starting writers. A database or snapshot decoding error stops startup and leaves the saved rows intact. An absent row starts a fresh model. `GET /self` reports the boot outcome as `restore_status` (`restored` or `fresh_empty`). Startup resets process uptime, drops predictions older than 24 hours, keeps the newest five working-memory slots, and applies `RGW_COGNITIVE_MODE` (default `compliant`). The 60-second saver, graceful shutdown, and `POST /self/save` share a signal-count regression guard and reject non-finite floats before serialization. Each overwrite copies the prior snapshot into `rgw_self_model:<persona_id>:prev` in the same transaction.
 
 Production defaults are **compliant cognition**, **dream loop disabled**, **critic application disabled**, **motor shadow**, and **tension observe**. These prevent autonomous background graph writes. Explicit requests such as walks, edge creation and pruning can still mutate graph dynamics; compliant mode is not a database read-only role. Walk edge deltas are flushed at the end of that walk.
 
@@ -127,6 +127,15 @@ Autonomous sleep runs via `POST /dream` or an enabled daily schedule at 03:30 in
 Walker context labels lived episodes, archival flashbacks, reading notes, and metaphors. Excluded sources and disallowed personas are filtered before graph traversal. Each `RGW_PERSONA_ID` stores its snapshot at `rgw_self_model:<persona_id>` and the previous snapshot at `rgw_self_model:<persona_id>:prev`. The default persona can bootstrap from the legacy unscoped row. Compliant walks use deterministic traversal with frozen consolidation, and Compliant sleep is disabled. A seed or `RGW_DETERMINISTIC=1` also disables automatic Wake reinforcement so repeated traversal can use the same graph snapshot.
 
 See [the legacy dream edge migration](docs/migrate-dream-insights.sql) for optional cleanup of existing installations.
+
+### Recent audit & hardening fixes
+
+A pre-release audit resolved the following correctness, security, and concurrency issues:
+
+- **Signal & grounding correctness:** Separated internal lifecycle plumbing signals from `kind = "external"` signals so external events with valid domains update attention and beliefs; unified canonical `source_type` classification across grounding checks, Wake consensus reinforcement, and contextual headers; kept unattributed (`persona = ''`) shared graph nodes visible when `RGW_ALLOWED_PERSONAS` is set and added `RGW_EXCLUDED_PERSONAS` for targeted exclusion.
+- **Dream verification & plasticity:** Built `dream_residues` strictly from Pass-3 verified pairs with SQL `happened_before` chronology validation; fixed child-walker `SelfModel` delta multiplication and lineage deduplication across `domain_agreement`, `merge_mass`, and `novelty_score`; bounded Mistake-LTD to match both `hop.from` and `hop.to`, preserve Welford `fitness_mean`, and never raise weak edges on failure.
+- **Persistence & startup safety:** Validated/sanitized all `SelfModel` floats before JSON serialization so `NaN`/`Infinity` cannot persist as `null`; isolated legacy `rgw_self_model` bootstrap fallback to `persona_id == "default"` (or explicit migration opt-in); logged and skipped malformed `mistake_lesson` rows on boot instead of failing startup.
+- **Security, async concurrency & SQL:** Removed rate-limit admission from unauthenticated `/health` and `/ready` probes; moved blocking ONNX embeddings off Tokio async worker threads and skipped embedding synthetic walk-step signals; released the `self_model` lock before full-table sleep SQL; enforced UTC session handling and wildcard escaping in `/recall`; bounded outbound HTTP response reads, UTF-8 truncation, and audio subprocess timeouts; and enforced `GraphScope` and `Compliant`-mode immutability consistently across secondary routes.
 
 ## Configuration
 

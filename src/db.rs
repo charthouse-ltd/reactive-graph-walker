@@ -576,7 +576,11 @@ pub async fn find_similar_documents(
     excluded: &[String],
 ) -> Result<Vec<(i32, f32, String)>, sqlx::Error> {
     let mut scope = GraphScope::from_env();
-    scope.excluded.extend(excluded.iter().map(|value| value.trim().to_lowercase()));
+    scope.excluded = excluded
+        .iter()
+        .map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
     let filter = GraphScope::predicate("n", 4);
     let emb_str = format!("[{}]", embedding.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
     let rows = sqlx::query(&format!(
