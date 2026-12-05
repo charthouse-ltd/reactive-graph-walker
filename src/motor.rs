@@ -31,7 +31,7 @@ use std::time::Duration;
 ///   - tweet:          {"text": "...", "reply_to": "...", "media_ids": [...]}
 ///   - email:          {"to": "...", "subject": "...", "body": "..."}
 ///
-/// The `audience_id` field enables theory of mind: Julian records
+/// The `audience_id` field enables theory of mind: the agent records
 /// what was said and to whom, building an audience model over time.
 #[derive(Debug, Clone, Serialize)]
 pub struct MotorCommand {
@@ -516,7 +516,7 @@ pub fn gate() -> &'static MotorGate {
 /// Whether a backend response means the action was taken on.
 ///
 /// A non-2xx is a failure. A 2xx is a failure only when its JSON body carries an
-/// explicit `"status"` of `"error"` or `"unknown"`: Julian's router answers
+/// explicit `"status"` of `"error"` or `"unknown"`: the host router answers
 /// HTTP 200 with `"unknown"` for an action it has no handler for and `"error"`
 /// when the handler raised. Every other body (no JSON, no `status`, or any
 /// other value such as `"ok"` or `"skipped"`) keeps the plain 2xx meaning.

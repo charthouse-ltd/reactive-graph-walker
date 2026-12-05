@@ -8,7 +8,7 @@
 //!   - Dream chimera creation (vector math on embeddings)
 //!
 //! Model: nomic-ai/nomic-embed-text-v1.5 (768-dim) — matches
-//! Julian's pgvector embeddings (nomic-embed-text via Ollama).
+//! pgvector embeddings (nomic-embed-text via Ollama).
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -26,8 +26,8 @@ lazy_static::lazy_static! {
 
 /// Initialize the embedding model (call once on startup)
 pub fn init() -> anyhow::Result<()> {
-    // Use NomicEmbedTextV15 (768-dim) to match Julian's pgvector embeddings.
-    // This is the same model Julian's Python uses via Ollama (nomic-embed-text).
+    // Use NomicEmbedTextV15 (768-dim) to match stored pgvector embeddings.
+    // Matches the Ollama nomic-embed-text embedding model.
     let model = TextEmbedding::try_new(
         InitOptions::new(EmbeddingModel::NomicEmbedTextV15).with_show_download_progress(true),
     )?;
@@ -40,7 +40,7 @@ pub fn init() -> anyhow::Result<()> {
 
 /// Embed a single text string. Returns a 768-dim vector.
 /// Prepends "search_document:" prefix for pgvector compatibility
-/// (matches Julian's Python-embedded memory_vectors format).
+/// (matches Python-embedded memory_vectors format).
 pub fn embed_text(text: &str) -> anyhow::Result<Vec<f32>> {
     embed_text_traced(text, true).map(|(embedding, _)| embedding)
 }
@@ -63,9 +63,9 @@ pub fn embed_text_traced(text: &str, use_cache: bool) -> anyhow::Result<(Vec<f32
     let model = lock.as_mut().ok_or_else(|| anyhow::anyhow!("Embedder not initialized"))?;
 
     // Do NOT prepend a prefix manually: fastembed auto-applies the nomic
-    // "search_document:" passage prefix inside `.embed()`, like Julian's
+    // "search_document:" passage prefix inside `.embed()`, matching the host
     // Python `model.embed()`. Prepending here double-prefixes and collapses
-    // cosine similarity against Julian's stored vectors → 0 matches.
+    // cosine similarity against stored vectors → 0 matches.
     let embeddings = model.embed(vec![text], None)?;
     let embedding = embeddings
         .into_iter()

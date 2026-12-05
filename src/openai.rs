@@ -1,6 +1,6 @@
 //! OpenAI-compatible API layer.
 //!
-//! Makes RGW a drop-in replacement for Ollama/OpenAI. Julian's code
+//! Makes RGW a drop-in replacement for Ollama/OpenAI. Host application code
 //! calls POST /v1/chat/completions and gets a response. Internally:
 //! 1. Parse the prompt → extract stimulus
 //! 2. Graph walk (parallel, emotionally biased)
@@ -45,7 +45,7 @@ pub struct ChatRequest {
     #[serde(default)]
     pub rgw_mode: Option<String>,
     /// Audience identifier for Theory of Mind (e.g. "user:alice", "twitter:bob").
-    /// When set, Julian conditions his expression on his model of this audience
+    /// When set, the agent conditions its expression on its model of this audience
     /// and updates that model from the exchange.
     #[serde(default)]
     pub rgw_audience: Option<String>,

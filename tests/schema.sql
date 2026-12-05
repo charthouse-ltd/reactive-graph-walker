@@ -1,4 +1,4 @@
--- Julian Alembic contract: 0001_baseline + 0006_add_rgw_episodes.
+-- Host database schema contract: baseline memory graph + rgw_episodes.
 -- Python/ORM defaults deliberately are NOT database defaults.
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE TABLE IF NOT EXISTS memory_vectors (

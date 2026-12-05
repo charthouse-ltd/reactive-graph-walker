@@ -1,6 +1,6 @@
 {
   "base_url": "http://localhost:11435",
-  "brand_rubric": "REPLACE ME with Julian's actual voice. e.g. 'Julian: a sharp, contrarian markets-and-philosophy persona. Specific and opinionated, takes positions, never hedges, never sounds like a generic AI assistant. References his own prior thinking.'",
+  "brand_rubric": "REPLACE ME with your agent's actual voice. e.g. 'A sharp, contrarian domain persona. Specific and opinionated, takes positions, never hedges, never sounds like a generic AI assistant. References prior thinking.'",
   "_note": "Copy to ab_scenarios.json and fill with real, representative prompts. Include continuity probes (referencing earlier outputs) and adversarial generics — those are where a stateful substrate should pull ahead of plain retrieval.",
   "scenarios": [
     { "id": "voice-markets",      "stimulus": "What do you make of the latest selloff?" },

@@ -1,4 +1,4 @@
-//! Music — Julian composes from emotional state.
+//! Music — compose from emotional state.
 //!
 //! Maps the self-model's emotional vector to musical parameters:
 //!   valence  → key (major/minor), harmony
@@ -34,7 +34,7 @@ pub fn emotion_to_prompt(sm: &SelfModel) -> String {
     parts.push(format!("{} tempo around {} BPM", tempo_desc, params.tempo_bpm));
     parts.push(format!("{} in {}", density_desc, params.key));
 
-    // Add context from what Julian is thinking about
+    // Add context from what the agent is thinking about
     if !sm.current_focus.is_empty() {
         parts.push(format!("inspired by themes of {}", sm.current_focus));
     }
@@ -165,7 +165,7 @@ pub struct MusicParams {
     pub duration_bars: u16,
 }
 
-/// Generate music parameters from Julian's emotional state
+/// Generate music parameters from the agent's emotional state
 pub fn emotion_to_music(sm: &SelfModel) -> MusicParams {
     let v = sm.valence;   // -1 to 1
     let a = sm.arousal;   // 0 to 1

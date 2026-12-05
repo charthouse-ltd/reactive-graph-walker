@@ -3,7 +3,7 @@
 //! Tools:
 //!   - web_search: search the internet, results become graph nodes
 //!   - web_fetch: scrape a URL, content becomes a graph node
-//!   - memory_store: disabled (Julian owns node content)
+//!   - memory_store: disabled (host application owns node content)
 //!   - edge_create: connect two nodes
 //!   - code_exec: REMOVED — was an unauthenticated RCE (python3 -c). Needs a real sandbox before it can return.
 //!   - speech_say: speak text via TTS (future)
@@ -123,7 +123,7 @@ pub fn available_tools() -> Vec<Tool> {
         },
         Tool {
             name: "memory_store".into(),
-            description: "Disabled: Julian owns memory node content and embeddings.".into(),
+            description: "Disabled: host application owns memory node content and embeddings.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -675,12 +675,12 @@ fn extract_readable_text(html: &str) -> String {
     lines.join("\n")
 }
 
-/// Node content is owned by Julian and must go through its ingestion pipeline.
+/// Node content is owned by the host application and must go through its ingestion pipeline.
 async fn memory_store(_params: serde_json::Value, _pool: &sqlx::PgPool) -> ToolResult {
     ToolResult {
         tool: "memory_store".into(),
         success: false,
-        content: "memory_store is disabled; Julian owns memory node content and embeddings".into(),
+        content: "memory_store is disabled; host application owns memory node content and embeddings".into(),
         metadata: serde_json::json!({"disabled": true}),
     }
 }

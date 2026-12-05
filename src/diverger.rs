@@ -132,7 +132,7 @@ pub struct Diverger {
     cascades_total: Arc<AtomicU64>,
     edges_changed: Arc<AtomicU64>,
 
-    /// Julian's Python backend URL (for motor commands)
+    /// Host backend URL (for motor commands)
     julian_url: String,
 
     /// Threshold/decay the reactor runs with, for `energy_view()`.
@@ -693,7 +693,7 @@ impl Diverger {
                                 node_id, hops, surprises, domains,
                             );
 
-                            // ── MOTOR CORTEX: if walk produced actionable result, command Julian ──
+                            // ── MOTOR CORTEX: if walk produced actionable result, dispatch motor command ──
                             // Only act on walks with enough substance (3+ hops, has domains)
                             if hops >= 3 && !domains.is_empty() {
                                 let dead_ends = result.dead_ends;

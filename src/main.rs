@@ -63,7 +63,7 @@ struct Args {
     #[arg(long, default_value = "qwen3:14b", env = "EXPRESSION_MODEL")]
     expression_model: String,
 
-    /// Julian's Python backend URL (for motor commands: brain → body)
+    /// Host backend URL (for motor commands: brain → body)
     #[arg(long, default_value = "http://localhost:8000", env = "JULIAN_URL")]
     julian_url: String,
 }
@@ -130,7 +130,7 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("{}:{}", args.host, args.port);
     tracing::info!("Listening on {}", addr);
     tracing::info!("Expression: {} via {}", args.expression_model, args.ollama_url);
-    tracing::info!("Motor cortex: Julian at {}", args.julian_url);
+    tracing::info!("Motor cortex backend at {}", args.julian_url);
     api::serve(pool, self_model, &addr, &args.ollama_url, &args.expression_model, &args.julian_url).await?;
 
     Ok(())

@@ -1,7 +1,7 @@
 //! Speech — TTS and STT for RGW.
 //!
-//! TTS: text → audio (Julian speaks)
-//! STT: audio → text (Julian listens)
+//! TTS: text → audio (agent speaks)
+//! STT: audio → text (agent listens)
 //!
 //! Backends (planned):
 //!   - Apple TTS (macOS native, free, low latency)

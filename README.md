@@ -1,10 +1,10 @@
 # RGW — Reactive Graph Walker
 
-RGW traverses Julian's PostgreSQL memory graph with parallel Rust walkers, maintains a persistent self-model, and can use an LLM to express the result. One process owns one self-model. Julian owns memory documents, embeddings and database migrations.
+RGW traverses a PostgreSQL memory graph with parallel Rust walkers, maintains a persistent self-model, and can use an LLM to express the result. One process owns one self-model. The host application owns memory documents, embeddings and database migrations.
 
 ## Running
 
-Requires Rust 1.88+, PostgreSQL with pgvector, and Julian's schema. The embedding model may download on first startup.
+Requires Rust 1.88+, PostgreSQL with pgvector, and the host schema (`tests/schema.sql`). The embedding model may download on first startup.
 
 ```sh
 export DATABASE_URL='postgresql://test-user:test-password@127.0.0.1:5432/test-db'
@@ -78,12 +78,12 @@ Outbound authentication is optional and separate from inbound API keys:
 
 - `RGW_JULIAN_BEARER` sends `Authorization: Bearer …`.
 - `RGW_JULIAN_KEY` sends `X-RGW-Key: …`.
-- Both may be configured; neither is sent by default. Julian must support the chosen header.
+- Both may be configured; neither is sent by default. The host backend must support the chosen header.
 - In `live` or `propose` mode with neither set, startup logs one warning. It does not refuse to start.
 
 A command counts as sent on a 2xx response, except when the JSON body carries an explicit `"status"` of `"error"` or `"unknown"` (the backend had no handler, or the handler raised). Those are recorded as a failed send; tools report failure and an approved proposal becomes `approved_send_failed`. Any other body, including `"status": "skipped"`, keeps the 2xx meaning.
 
-Julian's existing callback and the shorter `/outcomes` route accept:
+Both `/diverger/outcome` and the shorter `/outcomes` route accept:
 
 ```json
 {
@@ -94,7 +94,7 @@ Julian's existing callback and the shorter `/outcomes` route accept:
 }
 ```
 
-`success` and `lesson` are optional. The UUID must be non-nil; outcome must contain 1–500 characters and lesson at most 500. Accepted callbacks return 202. Both routes write on the request to Julian's existing `rgw_episodes` table, using `kind = source_type = 'motor_outcome'` and `source_ref = correlation_id`. The existing unique provenance constraint makes repeats update one episode. `headline` contains the outcome; `detail` is JSON containing `correlation_id`, `outcome`, nullable `success` and `lesson`, `origin`, `received_at` (Unix seconds), and `reflected` (learning receipt). `occurred_at` tracks the latest callback in UTC; `created_at` retains the original insert time. No new table or Alembic migration is required.
+`success` and `lesson` are optional. The UUID must be non-nil; outcome must contain 1–500 characters and lesson at most 500. Accepted callbacks return 202. Both routes write on the request to the host `rgw_episodes` table, using `kind = source_type = 'motor_outcome'` and `source_ref = correlation_id`. The existing unique provenance constraint makes repeats update one episode. `headline` contains the outcome; `detail` is JSON containing `correlation_id`, `outcome`, nullable `success` and `lesson`, `origin`, `received_at` (Unix seconds), and `reflected` (learning receipt). `occurred_at` tracks the latest callback in UTC; `created_at` retains the original insert time. No new table or Alembic migration is required.
 
 `origin` records the server's action, domain and target only after a command is actually sent: a `live` send succeeds or a `propose` proposal becomes `approved_sent`. Previously persisted outcome metadata remains available on later callbacks even after restart or eviction from the inspection ring. Unknown or unsent correlation IDs, including shadowed, pending, rejected, expired, or send-failed commands, return 404 and are never inserted into `rgw_episodes`. Sent origins and proposals remain process-local: a first callback after restart may therefore be unknown unless an outcome was already persisted. Callback bodies cannot supply trusted origin metadata.
 
@@ -102,9 +102,9 @@ The latest 100 outcome rows are reloaded at startup into the bounded `/motor/pro
 
 Matched outcomes with explicit `success` feed the existing metacognitive `reflect` hook, including the action and domain. This requires **autonomous cognition and the existing critic-application gate**; compliant mode always records observations only. Missing success is unknown, never inferred from outcome text. Supplied lessons are retained in the outcome record, not installed as executable rules. Failed persistence prevents reflection; learning is deferred if a walk holds the self-model lock, but a busy self-model does not prevent storing the outcome. The first eligible callback records a learning receipt; retries and corrected callbacks update the episode without repeatedly training the self-model. Startup reload never replays learning.
 
-Database writes and startup reads have a 750 ms budget. Missing tables, database errors and timeouts are logged without connection details; failed or timed-out callback writes return 503 without retaining the new outcome in memory or reflecting it. There is no background writer or automatic retry: Julian must retry to recover an unpersisted callback. `schema_ready` (used by `/ready`) verifies `rgw_episodes.source_type`, `source_ref`, and a valid non-partial unique index on exactly `(source_type, source_ref)` that supports `ON CONFLICT`; a missing or incompatible schema causes 503.
+Database writes and startup reads have a 750 ms budget. Missing tables, database errors and timeouts are logged without connection details; failed or timed-out callback writes return 503 without retaining the new outcome in memory or reflecting it. There is no background writer or automatic retry: the caller must retry to recover an unpersisted callback. `schema_ready` (used by `/ready`) verifies `rgw_episodes.source_type`, `source_ref`, and a valid non-partial unique index on exactly `(source_type, source_ref)` that supports `ON CONFLICT`; a missing or incompatible schema causes 503.
 
-The learning receipt is committed before reflection, while self-state retains its existing periodic/shutdown persistence. A crash between these operations can lose a learning update; durable outcomes remain available, but are not replayed automatically. This favors avoiding duplicate learning over exactly-once learning. Chris should confirm the new `motor_outcome` episode kind/source and permanent timeline retention with Julian before promotion.
+The learning receipt is committed before reflection, while self-state retains its existing periodic/shutdown persistence. A crash between these operations can lose a learning update; durable outcomes remain available, but are not replayed automatically. This favors avoiding duplicate learning over exactly-once learning.
 
 ## Configuration
 
@@ -172,17 +172,17 @@ Walk and chat counts clamp to `1..=RGW_MAX_WALKERS` and `1..=RGW_MAX_STEPS` befo
 
 Every diverger energy-map insertion is bounded, including notification endpoints, startup seeds and exploration pulses. Nonpositive IDs and new IDs arriving at capacity are dropped; retained IDs continue receiving updates. Entries are not evicted to admit new IDs, so this cap may need tuning for the graph size. Notification acceptance still means queued, not guaranteed activation.
 
-The new configuration values are positive integers, read once at startup; zero, malformed or out-of-range values stop startup without echoing their contents. Defaults accommodate Julian's current 4-walker/5-step calls (including 2/3 callers), 500-character stimuli, 2,000-character bridge content and up to five recall notifications. The client accepts arbitrary `context` objects, so unusually large custom contexts remain subject to the body ceiling.
+The new configuration values are positive integers, read once at startup; zero, malformed or out-of-range values stop startup without echoing their contents. Defaults accommodate 4-walker/5-step calls, 500-character stimuli, 2,000-character bridge content and up to five recall notifications. The client accepts arbitrary `context` objects, so unusually large custom contexts remain subject to the body ceiling.
 
 `/metrics` exposes cumulative `admission_concurrency_rejected`, `admission_rate_rejected`, `admission_body_rejected` and `admission_energy_rejected` counters, without key or client labels.
 
 ## Schema contract and tests
 
-Julian's Alembic migrations remain authoritative. RGW does not migrate production databases. `RGW_SCHEMA_CONTRACT = "julian-rgw-1"` identifies the subset checked by readiness, not an entire Julian migration revision.
+Host database migrations remain authoritative. RGW does not migrate production databases. `RGW_SCHEMA_CONTRACT = "julian-rgw-1"` identifies the subset checked by readiness, not a full host migration revision.
 
-Required tables are `memory_vectors` (including `document` and `embedding vector(768)`), `memory_edges`, `runtime_settings` (`value TEXT`, `description`, `category`), and `rgw_episodes`. `tests/schema.sql` mirrors the relevant Julian baseline and episode migration, including NOT NULL columns and cascading edge foreign keys. ORM-only defaults are deliberately absent. Optional knowledge grounding reads `knowledge_vectors`.
+Required tables are `memory_vectors` (including `document` and `embedding vector(768)`), `memory_edges`, `runtime_settings` (`value TEXT`, `description`, `category`), and `rgw_episodes`. `tests/schema.sql` mirrors the required baseline and episode schema, including NOT NULL columns and cascading edge foreign keys. ORM-only defaults are deliberately absent. Optional knowledge grounding reads `knowledge_vectors`.
 
-The `memory_store` tool and legacy `db::create_memory_node` fail cleanly: node creation must go through Julian's content/embedding pipeline.
+The `memory_store` tool and legacy `db::create_memory_node` fail cleanly: node creation must go through the host application's content/embedding pipeline.
 
 For a disposable local PostgreSQL instance only:
 

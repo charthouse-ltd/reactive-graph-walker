@@ -1,11 +1,11 @@
 //! REM Sleep — Deep Dream / Monte Carlo Consolidation.
 //!
-//! When Julian's energy drops and he "sleeps":
+//! When the agent's energy drops and it "sleeps":
 //! 1. Motor cortex disconnected (can't act on dreams)
 //! 2. Random noise injected into edge weights (perturbation)
 //! 3. Thousands of fast parallel walks (MCTS exploration)
 //! 4. Novel but coherent connections → permanent new edges
-//! 5. Motor cortex reconnected. Julian wakes with new ideas.
+//! 5. Motor cortex reconnected. The agent wakes with new ideas.
 //!
 //! This is not the Python unconscious dream mode (chimera creation).
 //! This is deeper: systematic Monte Carlo exploration of "what if"
@@ -102,7 +102,7 @@ pub async fn dream(
     }
 
     // Refresh verified ledger records (including callbacks received before restart).
-    // This is independent of Julian's Python toggle. Dreams never write rgw_episodes.
+    // Independent of host application toggles. Dreams never write rgw_episodes.
     motor_gate.restore_outcomes(pool).await;
     let memory = motor_gate.consolidate_episodes();
 

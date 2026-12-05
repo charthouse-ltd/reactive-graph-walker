@@ -113,7 +113,7 @@ pub async fn serve(
              a backend that requires authentication will reject every motor command");
     }
 
-    // Create the Diverger with shared self-model + Julian URL for motor commands
+    // Create the Diverger with shared self-model + motor backend URL
     let diverger = Diverger::with_energy_limit(pool.clone(), self_model.clone(), julian_url, admission.limits.energy_nodes);
     if let Some(e) = &tension_engine {
         e.attach_inbox(diverger.stimulus_sender());
@@ -422,7 +422,7 @@ async fn walk(
     .await.map_err(|e| { tracing::error!(%e, "walk failed"); (StatusCode::INTERNAL_SERVER_ERROR, "walk failed") })?;
 
     // Prompt-ready narrative for the caller's LLM. Measured 2026-11-04 on the
-    // Julian graph: injecting this beat no-context (61% vs 50%) while the old
+    // Reference graph: injecting this beat no-context (61% vs 50%) while the old
     // one-liner callers synthesised from action/novelty did not (45%).
     output.walker_context = walker::format_walk_narrative(&output, &state.pool).await;
 
@@ -723,13 +723,13 @@ async fn save_self_model_endpoint(State(state): State<Arc<AppState>>) -> Result<
 ///
 /// Lets the audience model populate even though the backends express through
 /// their OWN LLM and never hit `/v1/chat/completions` (where ToM is wired
-/// inline). They call this AFTER posting: `message` is what Julian said, and
+/// inline). They call this AFTER posting: `message` is what the agent said, and
 /// optional `response` is the audience's prior reply (drives ToM prediction
 /// error). Without this, A3 would be inert for those consumers.
 #[derive(Deserialize)]
 struct TomRecordRequest {
     audience_id: String,
-    /// What Julian just said to this audience.
+    /// What the agent just said to this audience.
     message: String,
     #[serde(default)]
     domain: String,
@@ -848,7 +848,7 @@ async fn music_midi_endpoint(
     )
 }
 
-/// GET /music/prompt — see what MusicGen prompt Julian's mood would produce
+/// GET /music/prompt — see what MusicGen prompt the agent's mood would produce
 async fn music_prompt_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Json<serde_json::Value> {
@@ -888,7 +888,7 @@ async fn music_generate_endpoint(
     let duration_secs = req.duration_secs.clamp(1, state.admission.limits.music_seconds as u32);
     match crate::music::generate_musicgen(&prompt, duration_secs).await {
         Ok(path) => {
-            // Notify self-model: Julian created music
+            // Notify self-model: the agent created music
             {
                 let mut sm = state.self_model.lock().await;
                 let signal = crate::core::Signal::new("music_created", &format!(
@@ -1840,7 +1840,7 @@ mod mode_ceiling_tests {
                     let sm = state.self_model.lock().await;
                     assert_eq!(sm.mode, configured);
                     // A lowered mode walks a request-local snapshot; the shared mind learns
-                    // only from walks at its own mode (absent or same, e.g. Renu's walks).
+                    // only from walks at its own mode (absent or same).
                     let lowered = requested == Some("compliant") && configured == CognitiveMode::Autonomous;
                     assert_eq!(sm.total_signals_processed > 0, !lowered, "{configured:?} {requested:?} chat={chat}");
                 }

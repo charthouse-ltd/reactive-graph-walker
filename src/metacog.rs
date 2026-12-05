@@ -212,7 +212,7 @@ pub fn metacognitive_loop(
         let phases = self_model.metacog_phase_order.clone();
         let evaluation = run_phases(&mut proposed, &phases, |p| critique(p, self_model));
 
-        // Feed through self-model (Julian notices his own deliberation)
+        // Feed through self-model (the agent notices its own deliberation)
         let signal = Signal::new(
             if evaluation.approved { "metacog_approved" } else { "metacog_rejected" },
             &format!(
@@ -860,7 +860,7 @@ pub async fn run_llm_critic(
 
 /// Build the LLM prompt for the critic from a diagnosis and summary.
 pub fn build_critic_llm_prompt(diagnosis: &CriticDiagnosis, summary: &WalkSessionSummary) -> (String, String) {
-    let system = "You are Julian's metacognitive critic. Evaluate this walk session. Output ONLY a JSON object with: verdict (string), plasticity_delta (float -0.3 to 0.3), bias_deltas (object mapping index string to float), attention_deltas (object mapping domain to float), spawn_bias_variants (int 0..2), critic_rule_delta (object with optional keys: min_energy, agreement_threshold_autonomous, agreement_threshold_compliant, max_attention_saturation, wound_guard_threshold, wound_confidence_floor, phase_order where phase_order is an array of [draft, reflective_pause, critique]). Be concise.".to_string();
+    let system = "You are the agent's metacognitive critic. Evaluate this walk session. Output ONLY a JSON object with: verdict (string), plasticity_delta (float -0.3 to 0.3), bias_deltas (object mapping index string to float), attention_deltas (object mapping domain to float), spawn_bias_variants (int 0..2), critic_rule_delta (object with optional keys: min_energy, agreement_threshold_autonomous, agreement_threshold_compliant, max_attention_saturation, wound_guard_threshold, wound_confidence_floor, phase_order where phase_order is an array of [draft, reflective_pause, critique]). Be concise.".to_string();
     let user = format_critic_prompt(summary, diagnosis);
     (system, user)
 }
@@ -2493,12 +2493,12 @@ mod tests {
     fn test_record_audience_response_creates_new_model() {
         let mut sm = test_sm();
         // Audience doesn't exist yet
-        let result = record_audience_response(&mut sm, "user:newcomer", "Hello Julian!");
+        let result = record_audience_response(&mut sm, "user:newcomer", "Hello there!");
 
         // Should create the model with interaction_count=1
         assert!(sm.audience_model.contains_key("user:newcomer"));
         assert_eq!(sm.audience_model["user:newcomer"].interaction_count, 1);
-        assert_eq!(sm.audience_model["user:newcomer"].last_message_received.as_deref(), Some("Hello Julian!"));
+        assert_eq!(sm.audience_model["user:newcomer"].last_message_received.as_deref(), Some("Hello there!"));
         assert!(result.is_none()); // No embedding to compare
     }
 

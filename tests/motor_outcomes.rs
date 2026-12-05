@@ -1,4 +1,4 @@
-//! Motor callbacks use Julian's existing episode schema and the real HTTP router.
+//! Motor callbacks use the host episode schema and the real HTTP router.
 mod common;
 
 use axum::{

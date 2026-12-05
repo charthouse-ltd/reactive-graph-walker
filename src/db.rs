@@ -317,12 +317,12 @@ pub async fn prune_edges(pool: &PgPool, decay_per_day: f32, min_weight: f32) -> 
     Ok((decayed, deleted))
 }
 
-/// Julian owns memory node content. Retained for source compatibility, but disabled.
+/// The host application owns memory node content. Retained for source compatibility, but disabled.
 pub async fn create_memory_node(
     _pool: &PgPool, _content: &str, _domain: &str, _embedding: &[f32],
     _importance: f32, _valence: f32, _arousal: f32,
 ) -> Result<i32, sqlx::Error> {
-    Err(sqlx::Error::Protocol("memory node creation is disabled; Julian owns node content".into()))
+    Err(sqlx::Error::Protocol("memory node creation is disabled; host owns node content".into()))
 }
 
 /// Update an existing node's embedding (memory reconsolidation).
@@ -612,9 +612,9 @@ async fn compute_knowledge_domains(pool: &PgPool) -> Result<std::collections::Ha
 
 // ── Autobiographical recall (read-only) ─────────────────────────
 // Date-anchored autobiography served from `rgw_episodes` — a table owned and
-// migrated by project_julian and read here via runtime `sqlx::query(...)`
+// migrated by the host application and read here via runtime `sqlx::query(...)`
 // strings (no `query!` macro), so the build never needs the table to exist.
-// Julian-owned autobiographical content stays strictly read-only. RGW appends
+// Host-owned autobiographical content stays strictly read-only. RGW appends
 // only `motor_outcome` rows via `save_motor_outcome`, using the
 // (source_type, source_ref) uniqueness contract for callback retries/updates.
 // The entire table remains prune-exempt: `prune_nodes`/`prune_edges` never touch it.
@@ -831,7 +831,7 @@ pub async fn restore_self_model(pool: &PgPool) -> Result<crate::core::SelfModel,
     Ok(load_self_model(pool).await?.unwrap_or_default())
 }
 
-/// Version of the columns/types RGW consumes, not Julian's entire Alembic head.
+/// Version of the columns/types RGW consumes, not the host's full migration head.
 pub const RGW_SCHEMA_CONTRACT: &str = "julian-rgw-1";
 
 pub async fn schema_ready(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -875,7 +875,7 @@ async fn episodes_outcome_schema_ready(pool: &PgPool) -> Result<(), sqlx::Error>
     Ok(())
 }
 
-// Julian's episode provenance constraint gives callbacks a durable idempotency key.
+// The episode provenance constraint gives callbacks a durable idempotency key.
 // `detail` is TEXT in Alembic; only our source_type contains this version's JSON.
 pub(crate) async fn save_motor_outcome(
     pool: &PgPool,

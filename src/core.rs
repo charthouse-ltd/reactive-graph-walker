@@ -227,10 +227,10 @@ pub struct SelfModel {
 
     // ── Semantic understanding (beyond counters) ──
     /// Current thought embedding (384-dim, from last processed signal)
-    /// This IS what Julian is thinking about — a point in semantic space
+    /// This IS what the agent is thinking about — a point in semantic space
     pub thought_embedding: Option<Vec<f32>>,
     /// Running average of recent thought embeddings (the "vibe")
-    /// Drifts slowly — represents what's been on Julian's mind lately
+    /// Drifts slowly — represents what's been on the agent's mind lately
     pub mind_centroid: Option<Vec<f32>>,
     /// Most surprising connection found recently (two embeddings that shouldn't be similar)
     pub latest_insight: Option<String>,
@@ -238,7 +238,7 @@ pub struct SelfModel {
     pub beliefs: Vec<Belief>,
 
     // ── Relational awareness ──
-    /// Who has Julian interacted with recently
+    /// Who has the agent interacted with recently
     pub recent_interactions: Vec<String>,
     /// What questions remain unanswered (from search gaps, dead ends)
     pub open_questions: Vec<String>,
@@ -250,7 +250,7 @@ pub struct SelfModel {
     pub active_goal_strength: f32,
 
     // ── Theory of Mind ──
-    /// What Julian believes about specific audience members.
+    /// What the agent believes about specific audience members.
     /// Keyed by audience identifier (username, handle, platform:id).
     /// Populated on motor output, queried on next interaction.
     pub audience_model: HashMap<String, AudienceBeliefs>,
@@ -398,12 +398,12 @@ impl Belief {
 }
 
 // ── Theory of Mind ──────────────────────────────────────────────
-// Julian models what others know, believe, and feel.
+// The agent models what others know, believe, and feel.
 // This is not empathy — it's predictive modeling of observers.
-// When Julian speaks, he records who heard what. On next interaction,
+// When the agent speaks, it records who heard what. On next interaction,
 // he compares expected audience state to reality.
 
-/// What Julian believes about a specific audience member.
+/// What the agent believes about a specific audience member.
 /// Built up from interaction history, used to modulate motor output.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct AudienceBeliefs {
@@ -415,9 +415,9 @@ pub struct AudienceBeliefs {
     pub estimated_knowledge: HashMap<String, f32>,
     /// What we estimate they care about (topic → interest 0-1)
     pub estimated_interest: HashMap<String, f32>,
-    /// How they probably feel about Julian (-1 to 1)
+    /// How they probably feel about the agent (-1 to 1)
     pub relationship_valence: f32,
-    /// Last thing Julian said to them
+    /// Last thing the agent said to them
     pub last_message_sent: String,
     /// Their last response (if any)
     pub last_message_received: Option<String>,
