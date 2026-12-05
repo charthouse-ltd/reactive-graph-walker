@@ -119,9 +119,21 @@ async fn consolidate(
         if sm.mode == core::CognitiveMode::Compliant {
             return Ok(DreamReport::default());
         }
+        if sm.last_affect_update_at == 0.0 {
+            sm.sync_affect_from_legacy();
+        }
         let previous_arousal = sm.arousal;
         sm.arousal = sm.arousal * 0.6 + 0.30 * 0.4;
-        sm.prune_consolidation_memory(core::now());
+        sm.phasic_arousal *= 0.25;
+        sm.mood_arousal = (sm.arousal - sm.phasic_arousal).clamp(0.10, 0.85);
+        sm.rpe_momentum *= 0.50;
+        sm.phasic_valence *= 0.25;
+        sm.mood_valence = core::BASELINE_VALENCE + (sm.mood_valence - core::BASELINE_VALENCE) * 0.70;
+        sm.valence = (sm.mood_valence + sm.phasic_valence).clamp(-1.0, 1.0);
+        sm.energy = (sm.energy + (0.80 - sm.energy) * 0.60).clamp(0.0, 1.0);
+        let now = core::now();
+        sm.last_affect_update_at = now;
+        sm.prune_consolidation_memory(now);
         (sm.clone(), sm.arousal - previous_arousal)
     };
     motor_gate.restore_outcomes(pool).await;

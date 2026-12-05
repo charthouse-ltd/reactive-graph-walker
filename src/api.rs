@@ -44,7 +44,7 @@ pub struct WalkRequest {
     #[serde(default)]
     pub stimulus: String,
     #[serde(default)]
-    pub emotional_state: EmotionalState,
+    pub emotional_state: Option<EmotionalState>,
     #[serde(default = "default_walkers")]
     pub n_walkers: usize,
     #[serde(default = "default_steps")]
@@ -438,6 +438,7 @@ async fn walk(
     State(state): State<Arc<AppState>>,
     Json(req): Json<WalkRequest>,
 ) -> Result<Json<WalkResponse>, ModeError> {
+    validate_emotion(req.emotional_state.as_ref())?;
     let (n, steps) = state.admission.limits.walk(req.n_walkers, req.steps);
 
     // Rejected before any walk and before the self-model is touched.
@@ -445,7 +446,7 @@ async fn walk(
 
     // A lowered mode belongs to this request, including its critic updates. It is
     // never exposed to concurrent walks, the diverger or the dream loop.
-    let self_model = request_self_model(&state.self_model, req.rgw_mode.as_deref()).await?;
+    let self_model = request_self_model(&state.self_model, req.rgw_mode.as_deref(), req.seed.is_some() || arm.is_some()).await?;
 
     // The query, embedded. Too short or not embeddable means a fixed-seed walk. The rollback
     // mode and the `fixed` arm do not embed at all; an eval arm embeds without the cache, so
@@ -459,7 +460,7 @@ async fn walk(
         cue_embedding,
         seed: req.seed,
         arm,
-        seed_mode: None,
+        ..Default::default()
     };
     let (mut output, walker_results, session) = walker::try_walk_with_session(
         &state.pool,
@@ -470,39 +471,26 @@ async fn walk(
     )
     .await.map_err(|e| { tracing::error!(%e, "walk failed"); (StatusCode::INTERNAL_SERVER_ERROR, "walk failed") })?;
 
-    if let Some(session) = &session {
-        state.diverger.suppress_walk_seeds(session);
-    }
     output.walker_context = walker::format_walk_narrative(&output, &state.pool).await;
-
-    let (mut residues, mut suppressed) = {
-        let model = self_model.lock().await;
-        (model.dream_residues.clone(), model.refractory_nodes(crate::core::now()))
-    };
-    if let Some(session) = &session {
-        suppressed.extend(session.collective.vetoed_nodes.iter().copied());
-    }
-    if session.is_some() && !residues.is_empty() {
-        let ids: Vec<_> = residues.iter().flat_map(|residue| residue.node_ids.iter().copied()).collect();
-        let visible = crate::db::graph_nodes(&state.pool, &ids, &crate::db::GraphScope::from_env())
-            .await.unwrap_or_default().into_iter().map(|node| node.id).collect::<std::collections::HashSet<_>>();
-        let now = crate::core::now();
-        residues.retain(|residue| residue.expires_at > now
-            && residue.node_ids.len() == 2 && residue.node_ids.iter().all(|id| visible.contains(id) && !suppressed.contains(id)));
-        residues.truncate(2);
-        crate::walker::append_dream_residues(&mut output.walker_context, &residues);
-    } else {
-        residues.clear();
-    }
+    let residues = visible_dream_residues(&state.pool, &self_model, session.as_ref()).await;
+    walker::append_dream_residues(&mut output.walker_context, &residues);
     let eligibility_trace_id = uuid::Uuid::new_v4();
-    state.motor_gate.eligibility.lock().unwrap_or_else(|error| error.into_inner())
-        .register(eligibility_trace_id, session.as_ref(), &residues);
+    let model = self_model.lock().await;
+    let persistent = Arc::ptr_eq(&self_model, &state.self_model) && model.mode == CognitiveMode::Autonomous;
+    {
+        let mut traces = state.motor_gate.eligibility.lock().unwrap_or_else(|error| error.into_inner());
+        if persistent && let Some(session) = &session {
+            state.diverger.suppress_walk_seeds(session);
+            traces.register(eligibility_trace_id, Some(session), &residues, &model.refractory_nodes(crate::core::now()));
+        } else {
+            traces.register_noop(eligibility_trace_id);
+        }
+    }
+    drop(model);
 
     // ── Metacognitive Critic: run after walk session ──
-    // Algorithmic diagnosis always runs. LLM escalates only when warranted.
-    // Not for an eval arm, and not when the query decided the result and no walker ran
-    // (below the floor): neither is a walk session.
-    if critic_applies(arm.is_some(), &output.seed_mode, walker_results.len()) {
+    // Diagnose completed persistent walk sessions and escalate when warranted.
+    if persistent && critic_applies(arm.is_some(), &output.seed_mode, walker_results.len()) {
         let mut sm = self_model.lock().await;
         let diagnosis = crate::metacog::run_critic(&output, &walker_results, &mut sm);
 
@@ -517,22 +505,51 @@ async fn walk(
             .unwrap_or(50);
         let periodic = sm.critic_sessions_since_llm > interval
             && diagnosis.primary_diagnosis != crate::metacog::DiagnosisLabel::Rest;
-        if sm.mode == CognitiveMode::Autonomous
-            && std::env::var("RGW_CRITIC_LLM_ENABLED").is_ok_and(|value| matches!(value.as_str(), "1" | "true"))
+        if crate::metacog::critic_enabled(&sm)
+            && std::env::var("RGW_CRITIC_LLM_ENABLED")
+                .is_ok_and(|value| matches!(value.as_str(), "1" | "true"))
             && (escalate || periodic)
-            && let Some(ref provider) = state.provider {
-                let summary = crate::metacog::build_session_summary(&output, &walker_results, &sm);
-                let (system, user) = crate::metacog::build_critic_llm_prompt(&diagnosis, &summary);
+            && let Some(ref provider) = state.provider
+        {
+            let summary = crate::metacog::build_session_summary(&output, &walker_results, &sm);
+            let (system, user) = crate::metacog::build_critic_llm_prompt(&diagnosis, &summary);
 
-                // Genuine difficulty routes to the reasoner; periodic calibration stays on chat.
-                drop(sm);
-                let result = provider.generate(&system, &user, 0.5, escalate, Some(256), 0.3).await;
-                let mut sm = self_model.lock().await;
-                crate::metacog::run_llm_critic(&diagnosis, &summary, &mut sm, &result.text).await;
-            }
+            // Genuine difficulty routes to the reasoner; periodic calibration stays on chat.
+            drop(sm);
+            let result = provider.generate(&system, &user, 0.5, escalate, Some(256), 0.3).await;
+            let mut sm = self_model.lock().await;
+            crate::metacog::run_llm_critic(&diagnosis, &summary, &mut sm, &result.text).await;
+        }
     }
 
     Ok(Json(WalkResponse { output, eligibility_trace_id }))
+}
+
+pub(crate) async fn visible_dream_residues(
+    pool: &sqlx::PgPool,
+    model: &SharedSelfModel,
+    session: Option<&crate::branching::Session>,
+) -> Vec<crate::core::DreamResidue> {
+    let Some(session) = session else { return Vec::new(); };
+    let now = crate::core::now();
+    let (mut residues, mut suppressed) = {
+        let model = model.lock().await;
+        if model.mode != CognitiveMode::Autonomous {
+            return Vec::new();
+        }
+        (model.dream_residues.clone(), model.refractory_nodes(now))
+    };
+    suppressed.extend(session.collective.vetoed_nodes.iter().copied());
+    residues.retain(|residue| residue.expires_at > now && residue.node_ids.len() == 2
+        && residue.node_ids.iter().all(|id| !suppressed.contains(id)));
+    if !residues.is_empty() {
+        let ids: Vec<_> = residues.iter().flat_map(|residue| residue.node_ids.iter().copied()).collect();
+        let visible: std::collections::HashSet<_> = db::graph_nodes(pool, &ids, &db::GraphScope::from_env())
+            .await.unwrap_or_default().into_iter().map(|node| node.id).collect();
+        residues.retain(|residue| residue.node_ids.iter().all(|id| visible.contains(id)));
+        residues.truncate(2);
+    }
+    residues
 }
 
 /// GET /self — current self-model state (consciousness introspection)
@@ -540,9 +557,11 @@ async fn self_state(
     State(state): State<Arc<AppState>>,
     Extension(persistence): Extension<SelfModelPersistence>,
 ) -> Json<serde_json::Value> {
-    let sm = state.self_model.lock().await;
-    let mut body = serde_json::to_value(&*sm).unwrap_or_default();
+    let mut sm = state.self_model.lock().await.clone();
+    sm.relax_affect(crate::core::now());
+    let mut body = serde_json::to_value(&sm).unwrap_or_default();
     if let Some(fields) = body.as_object_mut() {
+        fields.insert("derived_mood".into(), sm.derived_mood().into());
         fields.insert("restore_status".into(), persistence.restore_status.as_str().into());
     }
     Json(body)
@@ -810,9 +829,16 @@ async fn tom_record_endpoint(
     if req.audience_id.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let ignored = || Ok(Json(serde_json::json!({"status": "ignored_compliant"})));
+    if state.self_model.lock().await.mode != CognitiveMode::Autonomous {
+        return ignored();
+    }
     let response = req.response.as_deref().filter(|r| !r.is_empty());
     let (response_embedding, message_embedding) = crate::openai::audience_embeddings(response, &req.message).await;
     let mut sm = state.self_model.lock().await;
+    if sm.mode != CognitiveMode::Autonomous {
+        return ignored();
+    }
     if let Some(resp) = response
         && let Some(n) = crate::metacog::record_audience_response_with_embedding(
             &mut sm, &req.audience_id, resp, response_embedding.as_deref())
@@ -1183,6 +1209,8 @@ struct IngestSignalRequest {
     /// Signal strength (0.0-1.0, default 0.5)
     #[serde(default = "default_intensity")]
     intensity: f32,
+    #[serde(default)]
+    valence: Option<f32>,
 }
 fn default_intensity() -> f32 { 0.5 }
 
@@ -1208,15 +1236,18 @@ async fn signal_embedding(signal: &crate::core::Signal) -> Option<Vec<f32>> {
 async fn ingest_signal_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<IngestSignalRequest>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, ModeError> {
+    if !req.intensity.is_finite() || req.valence.is_some_and(|valence| !valence.is_finite()) {
+        return Err((StatusCode::BAD_REQUEST, "intensity and valence must be finite"));
+    }
     let domain = if req.domain.is_empty() { &req.kind } else { &req.domain };
-    let signal = crate::core::Signal::new(&req.kind, &req.content)
+    let mut signal = crate::core::Signal::new(&req.kind, &req.content)
         .with_domain(domain)
         .with_intensity(req.intensity.clamp(0.0, 1.0));
     let embedding = signal_embedding(&signal).await;
     let mut matched_nodes = Vec::new();
     if let Some(embedding) = &embedding {
-        match crate::db::find_similar_nodes(&state.pool, embedding, 5, 0.7).await {
+        match db::find_similar_nodes(&state.pool, embedding, 5, 0.7).await {
             Ok(nodes) => {
                 for (id, similarity, _) in nodes {
                     state.diverger.notify_edge_change(EdgeChange {
@@ -1232,10 +1263,25 @@ async fn ingest_signal_endpoint(
             Err(error) => tracing::debug!(%error, "similar-node lookup failed"),
         }
     }
+    let mut valence = req.valence.map(|value| value.clamp(-1.0, 1.0));
+    if valence.is_none() && req.kind == "external" && !matched_nodes.is_empty() {
+        let similarities: std::collections::HashMap<_, _> = matched_nodes.iter().copied().collect();
+        let ids: Vec<_> = matched_nodes.iter().map(|&(id, _)| id).collect();
+        match db::graph_nodes(&state.pool, &ids, &db::GraphScope::for_documents(&[])).await {
+            Ok(nodes) => valence = infer_neighborhood_valence(&nodes, &similarities, chrono::Utc::now()),
+            Err(error) => tracing::debug!(%error, "similar-node affect lookup failed"),
+        }
+    }
     let mut sm = state.self_model.lock().await;
+    if let Some(valence) = valence {
+        signal.meta.insert("valence".into(), valence.into());
+    }
+    let semantic_surprise = embedding.as_deref().zip(sm.mind_centroid.as_deref())
+        .map_or(0.5, |(cue, centroid)| (1.0 - crate::embed::cosine_similarity(cue, centroid)).clamp(0.0, 2.0));
+    signal.meta.insert("semantic_surprise".into(), semantic_surprise.into());
     let (output, noticing) = crate::core::process_with_embedding(signal, &mut sm, embedding);
 
-    Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "status": "ingested",
         "kind": req.kind,
         "output_intensity": output.intensity,
@@ -1246,13 +1292,31 @@ async fn ingest_signal_endpoint(
         })),
         "matched_nodes": matched_nodes.len(),
         "self_model": {
+            "derived_mood": sm.derived_mood(),
+            "mood_valence": sm.mood_valence,
+            "mood_arousal": sm.mood_arousal,
+            "rpe_momentum": sm.rpe_momentum,
             "valence": sm.valence,
             "arousal": sm.arousal,
             "energy": sm.energy,
             "focus": sm.current_focus,
             "mode": format!("{:?}", sm.mode),
         },
-    }))
+    })))
+}
+
+fn infer_neighborhood_valence(
+    nodes: &[db::GraphNode],
+    similarities: &std::collections::HashMap<i32, f32>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<f32> {
+    let (weighted, total) = nodes.iter().filter(|node| node.valence.is_finite())
+        .filter_map(|node| similarities.get(&node.id).map(|similarity| (node, similarity)))
+        .fold((0.0, 0.0), |(weighted, total), (node, similarity)| {
+            let weight = similarity * node.affect_weight(now);
+            (weighted + weight * node.valence, total + weight)
+        });
+    (total >= 1e-4).then(|| (weighted / total).clamp(-1.0, 1.0))
 }
 
 /// Fixed errors never echo caller-controlled values or request bodies.
@@ -1294,22 +1358,25 @@ pub(crate) fn validate_request_mode(
     Ok(Some(target))
 }
 
-/// The self-model a request walks against. No mode, or the instance's own mode,
-/// uses the shared model so the walk's learning persists. A lower mode runs on a
-/// request-local snapshot that nothing else can observe; nothing is restored
-/// afterwards, so a cancelled request or a concurrent operator change cannot be
-/// overwritten. Raising autonomy is rejected by `validate_request_mode`.
+pub(crate) fn validate_emotion(emotion: Option<&EmotionalState>) -> Result<(), ModeError> {
+    if emotion.is_some_and(|state| !state.is_finite()) {
+        return Err((StatusCode::BAD_REQUEST, "emotional_state values must be finite"));
+    }
+    Ok(())
+}
+
+/// Compliant and evaluation requests use a private snapshot for their entire walk.
 pub(crate) async fn request_self_model(
-    shared: &Arc<tokio::sync::Mutex<SelfModel>>, requested: Option<&str>,
-) -> Result<Arc<tokio::sync::Mutex<SelfModel>>, ModeError> {
+    shared: &SharedSelfModel, requested: Option<&str>, isolated: bool,
+) -> Result<SharedSelfModel, ModeError> {
     let sm = shared.lock().await;
-    match validate_request_mode(requested, &sm.mode)? {
-        Some(target) if target != sm.mode => {
-            let mut snapshot = sm.clone();
-            snapshot.mode = target;
-            Ok(Arc::new(tokio::sync::Mutex::new(snapshot)))
-        }
-        _ => Ok(Arc::clone(shared)),
+    let mode = validate_request_mode(requested, &sm.mode)?.unwrap_or_else(|| sm.mode.clone());
+    if mode == CognitiveMode::Compliant || isolated {
+        let mut snapshot = sm.clone();
+        snapshot.mode = mode;
+        Ok(Arc::new(tokio::sync::Mutex::new(snapshot)))
+    } else {
+        Ok(Arc::clone(shared))
     }
 }
 
@@ -1539,6 +1606,7 @@ mod tests {
             let mut body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body.as_object_mut().unwrap().remove("restore_status").unwrap(), expected);
             let model = state.self_model.lock().await;
+            assert_eq!(body.as_object_mut().unwrap().remove("derived_mood").unwrap(), model.derived_mood());
             // /self widens f32 fields to f64 (0.3f32 -> 0.30000001192...), so compare numbers
             // within a tolerance and everything else exactly.
             let expected = serde_json::from_str::<serde_json::Value>(
@@ -1901,6 +1969,89 @@ mod mode_ceiling_tests {
         })
     }
 
+    #[tokio::test]
+    async fn http_rejects_nonfinite_affect_and_ignores_finite_walk_emotion() {
+        let state = state(CognitiveMode::Autonomous).await;
+        let app = Router::new()
+            .route("/walk", post(walk))
+            .route("/v1/chat/completions", post(openai::chat_completions))
+            .route("/ingest/signal", post(ingest_signal_endpoint))
+            .with_state(state.clone());
+        let before = serde_json::to_value(&*state.self_model.lock().await).unwrap();
+        let send = |path: &str, body: &'static str| app.clone().oneshot(Request::post(path)
+            .header("content-type", "application/json").body(Body::from(body)).unwrap());
+
+        for path in ["/walk", "/v1/chat/completions"] {
+            let response = send(path, r#"{"messages":[],"emotional_state":{"valence":1e40,"arousal":0.2,"energy":0.5}}"#)
+                .await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+        let response = send("/v1/chat/completions", r#"{"messages":[],"rgw_emotion":{"valence":0,"arousal":1e40,"energy":0.5}}"#)
+            .await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        for body in [
+            r#"{"kind":"external","content":"note","intensity":1e40}"#,
+            r#"{"kind":"external","content":"note","valence":1e40}"#,
+        ] {
+            assert_eq!(send("/ingest/signal", body).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        }
+        let response = send("/walk", r#"{"rgw_mode":"compliant","emotional_state":{"valence":-0.9,"arousal":0.99,"energy":0.1}}"#)
+            .await.unwrap();
+        assert_ne!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(serde_json::to_value(&*state.self_model.lock().await).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn explicit_external_valence_moves_mood_and_tom_respects_compliant_mode() {
+        let state = state(CognitiveMode::Autonomous).await;
+        let app = Router::new()
+            .route("/ingest/signal", post(ingest_signal_endpoint))
+            .route("/tom/record", post(tom_record_endpoint))
+            .with_state(state.clone());
+        let send = |path: &str, body: &'static str| app.clone().oneshot(Request::post(path)
+            .header("content-type", "application/json").body(Body::from(body)).unwrap());
+        let response = send("/ingest/signal", r#"{"kind":"external","content":"note","intensity":1,"valence":-0.9}"#)
+            .await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["self_model"]["valence"].as_f64().unwrap() < 0.0);
+        assert!(body["self_model"]["derived_mood"].is_string());
+
+        state.self_model.lock().await.mode = CognitiveMode::Compliant;
+        let before = serde_json::to_value(&*state.self_model.lock().await).unwrap();
+        let response = send("/tom/record", r#"{"audience_id":"reader","message":"note","domain":"archive"}"#)
+            .await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["status"], "ignored_compliant");
+        assert_eq!(serde_json::to_value(&*state.self_model.lock().await).unwrap(), before);
+    }
+
+    #[test]
+    fn neighborhood_valence_weights_episodes_above_records() {
+        let now = chrono::Utc::now();
+        let node = |id, source_type: &str, valence| db::GraphNode {
+            id,
+            domain: "notes".into(),
+            source_type: source_type.into(),
+            occurred_at: now.to_rfc3339(),
+            access_count: 0,
+            valence,
+            arousal: 0.3,
+        };
+        let nodes = [
+            node(1, "manual", 0.8),
+            node(2, "record", -0.8),
+            node(3, "mistake_lesson", -1.0),
+        ];
+        let similarities = [(1, 0.8), (2, 0.5), (3, 1.0)].into();
+        let inferred = infer_neighborhood_valence(&nodes, &similarities, now).unwrap();
+        assert!((inferred - (0.8 * 0.8 - 0.5 * 0.2 * 0.8) / (0.8 + 0.5 * 0.2)).abs() < 1e-6);
+        assert_eq!(infer_neighborhood_valence(&nodes[2..], &similarities, now), None);
+    }
+
     #[test]
     fn mode_matrix() {
         for configured in [CognitiveMode::Compliant, CognitiveMode::Autonomous] {
@@ -1975,7 +2126,7 @@ mod mode_ceiling_tests {
                     let sm = state.self_model.lock().await;
                     assert_eq!(sm.mode, configured);
                     let lowered = requested == Some("compliant") && configured == CognitiveMode::Autonomous;
-                    let shared_learns = !(lowered || chat && configured == CognitiveMode::Compliant);
+                    let shared_learns = !lowered && configured == CognitiveMode::Autonomous;
                     if shared_learns {
                         assert!(sm.total_signals_processed > 0, "{configured:?} {requested:?} chat={chat}");
                     } else {
@@ -1990,8 +2141,8 @@ mod mode_ceiling_tests {
     async fn lowered_overrides_are_request_local_and_never_restored() {
         let shared = Arc::new(tokio::sync::Mutex::new(SelfModel::new()));
         let (first, second) = tokio::join!(
-            request_self_model(&shared, Some("compliant")),
-            request_self_model(&shared, Some("compliant")),
+            request_self_model(&shared, Some("compliant"), false),
+            request_self_model(&shared, Some("compliant"), false),
         );
         let (first, second) = (first.unwrap(), second.unwrap());
         assert!(!Arc::ptr_eq(&first, &shared) && !Arc::ptr_eq(&first, &second));
@@ -2004,10 +2155,18 @@ mod mode_ceiling_tests {
     }
 
     #[tokio::test]
+    async fn seeded_walks_take_independent_snapshots() {
+        let shared = Arc::new(tokio::sync::Mutex::new(SelfModel::new()));
+        let snapshot = request_self_model(&shared, None, true).await.unwrap();
+        snapshot.lock().await.learned_bias_rotation += 1;
+        assert_eq!(shared.lock().await.learned_bias_rotation, 0);
+    }
+
+    #[tokio::test]
     async fn absent_or_same_mode_walks_the_shared_model() {
         let shared = Arc::new(tokio::sync::Mutex::new(SelfModel::new()));
         for requested in [None, Some("autonomous"), Some("AUTONOMOUS")] {
-            assert!(Arc::ptr_eq(&request_self_model(&shared, requested).await.unwrap(), &shared));
+            assert!(Arc::ptr_eq(&request_self_model(&shared, requested, false).await.unwrap(), &shared));
         }
     }
 
@@ -2016,8 +2175,8 @@ mod mode_ceiling_tests {
         let shared = Arc::new(tokio::sync::Mutex::new(SelfModel::new()));
         shared.lock().await.mode = CognitiveMode::Compliant;
         let before = serde_json::to_value(&*shared.lock().await).unwrap();
-        assert_eq!(request_self_model(&shared, Some("autonomous")).await.unwrap_err().0, StatusCode::FORBIDDEN);
-        assert_eq!(request_self_model(&shared, Some("unknown")).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(request_self_model(&shared, Some("autonomous"), false).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(request_self_model(&shared, Some("unknown"), false).await.unwrap_err().0, StatusCode::BAD_REQUEST);
         assert_eq!(serde_json::to_value(&*shared.lock().await).unwrap(), before);
     }
 

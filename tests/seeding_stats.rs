@@ -33,7 +33,7 @@ async fn statistics_record_mode_walks_and_never_eval_arms() -> anyhow::Result<()
         let pool = pool.clone();
         let model = sm();
         async move {
-            let o = WalkOptions { cue_embedding: Some(cue), seed: Some(1), arm, seed_mode: Some(mode) };
+            let o = WalkOptions { cue_embedding: Some(cue), seed: Some(1), arm, seed_mode: Some(mode), override_emotion: None };
             walk_parallel_with(&pool, &Default::default(), 2, 2, &model, o).await.0
         }
     };

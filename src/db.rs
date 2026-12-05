@@ -73,6 +73,7 @@ pub async fn graph_stats(pool: &PgPool) -> Result<GraphStats, sqlx::Error> {
 
 pub(crate) struct GraphScope {
     pub excluded: Vec<String>,
+    pub exclude_trade_prefix: bool,
     pub personas: Option<Vec<String>>,
     pub excluded_personas: Vec<String>,
 }
@@ -82,6 +83,7 @@ impl GraphScope {
         let mut excluded = crate::walker::narrative_excluded_source_types();
         excluded.push("mistake_lesson".into());
         Self {
+            exclude_trade_prefix: excluded.iter().any(|source| source == "trade"),
             excluded,
             personas: std::env::var("RGW_ALLOWED_PERSONAS").ok().as_deref().and_then(persona_list),
             excluded_personas: std::env::var("RGW_EXCLUDED_PERSONAS").ok().as_deref()
@@ -89,13 +91,27 @@ impl GraphScope {
         }
     }
 
-    pub fn predicate(alias: &str, first: usize) -> String {
+    pub fn predicate(&self, alias: &str, first: usize) -> String {
         let second = first + 1;
         let third = first + 2;
         let persona = format!("COALESCE(lower(trim({alias}.persona)), '')");
+        let trade_filter = if self.exclude_trade_prefix {
+            format!(" AND COALESCE(lower(trim({alias}.source_type)), '') NOT LIKE 'trade%'")
+        } else {
+            String::new()
+        };
         format!("COALESCE(lower(trim({alias}.source_type)), '') <> ALL(${first}::text[]) \
                  AND (${second}::text[] IS NULL OR {persona} = '' OR {persona} = ANY(${second})) \
-                 AND {persona} <> ALL(${third}::text[])")
+                 AND {persona} <> ALL(${third}::text[]){trade_filter}")
+    }
+
+    pub fn for_documents(excluded: &[String]) -> Self {
+        let mut scope = Self::from_env();
+        scope.excluded = excluded.iter().map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty()).collect();
+        scope.exclude_trade_prefix = scope.excluded.iter().any(|source| source == "trade");
+        scope.excluded.push("mistake_lesson".into());
+        scope
     }
 }
 
@@ -107,9 +123,9 @@ fn persona_list(value: &str) -> Option<Vec<String>> {
 
 const EPISODIC_SOURCES: &[&str] = &[
     "travel", "autonomous", "manual", "tweet", "thread", "experience", "activity",
-    "record", "episode", "lived_episode",
+    "episode", "lived_episode",
 ];
-const REFERENCE_SOURCES: &[&str] = &["library", "reference", "ingestion", "article", "library_book"];
+const REFERENCE_SOURCES: &[&str] = &["library", "reference", "ingestion", "article", "library_book", "record"];
 const ASSOCIATIVE_SOURCES: &[&str] = &["dream_insight", "analogous_to", "analogy", "dream_residue"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,6 +137,8 @@ pub(crate) enum SourceClass {
     Other,
 }
 
+/// When narrative exclusions opt these sources in, records render as library reading
+/// notes and manual entries render as episodes.
 pub(crate) fn classify_source(source: &str) -> SourceClass {
     let source = source.trim().to_ascii_lowercase();
     match source.as_str() {
@@ -139,9 +157,21 @@ pub(crate) struct GraphNode {
     pub source_type: String,
     pub occurred_at: String,
     pub access_count: i32,
+    pub valence: f32,
+    pub arousal: f32,
 }
 
 impl GraphNode {
+    pub fn affect_weight(&self, now: chrono::DateTime<chrono::Utc>) -> f32 {
+        match classify_source(&self.source_type) {
+            SourceClass::Episodic if self.age_days(now).is_some_and(|age| (0..30).contains(&age)) => 1.0,
+            SourceClass::Episodic => 0.55,
+            SourceClass::Reference => 0.20,
+            SourceClass::Associative | SourceClass::Other => 0.15,
+            SourceClass::Mistake => 0.0,
+        }
+    }
+
     pub fn grounded(&self) -> bool {
         matches!(classify_source(&self.source_type), SourceClass::Episodic | SourceClass::Reference)
     }
@@ -172,16 +202,18 @@ pub(crate) fn age_days(value: &str, now: chrono::DateTime<chrono::Utc>) -> Optio
 }
 
 pub(crate) async fn graph_nodes(pool: &PgPool, ids: &[i32], scope: &GraphScope) -> Result<Vec<GraphNode>, sqlx::Error> {
-    let filter = GraphScope::predicate("n", 2);
+    let filter = scope.predicate("n", 2);
     let rows = sqlx::query(&format!(
         "SELECT id, COALESCE(domain, '') AS domain, COALESCE(lower(trim(source_type)), '') AS source_type,
-         published_at, created_at::text AS created_at, COALESCE(access_count, 0) AS access_count
+         published_at, created_at::text AS created_at, COALESCE(access_count, 0) AS access_count,
+         COALESCE(valence, 0.0)::real AS valence, COALESCE(arousal, 0.3)::real AS arousal
          FROM memory_vectors n WHERE id = ANY($1) AND {filter}"
     )).bind(ids).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).fetch_all(pool).await?;
     rows.into_iter().map(|row| Ok(GraphNode {
         id: row.try_get("id")?, domain: row.try_get("domain")?,
         source_type: row.try_get("source_type")?, occurred_at: node_occurrence(&row)?,
         access_count: row.try_get("access_count")?,
+        valence: row.try_get("valence")?, arousal: row.try_get("arousal")?,
     })).collect()
 }
 
@@ -194,8 +226,8 @@ fn node_occurrence(row: &sqlx::postgres::PgRow) -> Result<String, sqlx::Error> {
 pub(crate) async fn edge_neighborhoods(
     pool: &PgPool, ids: &[i32], scope: &GraphScope,
 ) -> Result<std::collections::HashMap<i32, Vec<MemoryEdge>>, sqlx::Error> {
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
     let rows = sqlx::query(&format!(
         "SELECT node, e.* FROM unnest($1::int[]) AS nodes(node)
          CROSS JOIN LATERAL (
@@ -228,7 +260,7 @@ pub async fn edges_from(pool: &PgPool, node_id: i32) -> Result<Vec<MemoryEdge>, 
 
 pub(crate) async fn node_texts(pool: &PgPool, ids: &[i32]) -> Result<std::collections::HashMap<i32, crate::walker::NodeText>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 3);
+    let filter = scope.predicate("n", 3);
     let rows = sqlx::query(&format!(
         "SELECT id, COALESCE(title, '') AS title, COALESCE(left(document, $2), '') AS excerpt,
          COALESCE(domain, '') AS domain, COALESCE(location, '') AS location,
@@ -247,7 +279,7 @@ pub(crate) async fn node_texts(pool: &PgPool, ids: &[i32]) -> Result<std::collec
 /// Get a node by ID (lightweight — no embedding)
 pub async fn get_node(pool: &PgPool, id: i32) -> Result<Option<MemoryNode>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 2);
+    let filter = scope.predicate("n", 2);
     let row = sqlx::query(
         &format!("SELECT id, COALESCE(domain, '') as domain, \
          COALESCE(valence, 0.0)::real as valence, COALESCE(arousal, 0.5)::real as arousal, \
@@ -275,7 +307,7 @@ pub async fn get_node(pool: &PgPool, id: i32) -> Result<Option<MemoryNode>, sqlx
 /// Get seed nodes — high importance, recently accessed
 pub async fn seed_nodes(pool: &PgPool, limit: i32) -> Result<Vec<i32>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 2);
+    let filter = scope.predicate("n", 2);
     let rows = sqlx::query_scalar::<_, i32>(
         &format!("SELECT id FROM memory_vectors n \
          WHERE importance >= 4.0 AND {filter} \
@@ -336,7 +368,7 @@ pub async fn strengthen_edges_each(pool: &PgPool, deltas: &[(i32, f32)]) -> Resu
 /// prediction in that domain is aimed at. Deterministic tie-break on id.
 pub async fn top_nodes_in_domain(pool: &PgPool, domain: &str, k: i64) -> Result<Vec<i32>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 3);
+    let filter = scope.predicate("n", 3);
     sqlx::query_scalar(
         &format!("SELECT id FROM memory_vectors n WHERE domain = $1 AND {filter} ORDER BY importance DESC, id ASC LIMIT $2"),
     )
@@ -353,7 +385,7 @@ pub async fn top_nodes_in_domain(pool: &PgPool, domain: &str, k: i64) -> Result<
 /// Selects only `id`, so it works on both the backends' schema and RGW's own.
 pub async fn nearest_node_ids(pool: &PgPool, embedding: &[f32], limit: i64, max_distance: f32) -> Result<Vec<i32>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 4);
+    let filter = scope.predicate("n", 4);
     let emb_str = format!("[{}]", embedding.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(","));
     sqlx::query_scalar(
         &format!("SELECT id FROM memory_vectors n \
@@ -376,7 +408,7 @@ pub async fn nearest_node_ids(pool: &PgPool, embedding: &[f32], limit: i64, max_
 /// schema alike. Errors (for example on a dimension mismatch) are returned, not hidden.
 pub async fn similar_node_ids(pool: &PgPool, embedding: &[f32], limit: i64) -> Result<Vec<(i32, f32)>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 3);
+    let filter = scope.predicate("n", 3);
     let emb_str = format!("[{}]", embedding.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(","));
     let rows = sqlx::query(
         &format!("SELECT id, (1.0 - (embedding <=> $1::vector))::real AS similarity \
@@ -401,8 +433,8 @@ pub async fn node_degrees(pool: &PgPool, ids: &[i32]) -> Result<std::collections
         return Ok(std::collections::HashMap::new());
     }
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
     let rows = sqlx::query(&format!(
         "SELECT n.id, count(visible.id) AS degree
          FROM unnest($1::int4[]) AS n(id)
@@ -432,8 +464,8 @@ pub async fn node_degrees(pool: &PgPool, ids: &[i32]) -> Result<std::collections
 /// Degree at percentile `pct` (0..1) over all nodes that have an edge; 0 for an empty graph.
 pub async fn degree_at_percentile(pool: &PgPool, pct: f64) -> Result<i64, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
     sqlx::query_scalar(&format!(
         "SELECT COALESCE(percentile_disc($1) WITHIN GROUP (ORDER BY d), 0)::int8
          FROM (SELECT count(*) AS d FROM memory_edges e
@@ -491,8 +523,8 @@ pub async fn create_edge(
 /// This prevents the graph from becoming a dense hairball.
 pub async fn prune_edges(pool: &PgPool, decay_per_day: f32, min_weight: f32) -> Result<(i64, i64), sqlx::Error> {
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 3);
-    let target = GraphScope::predicate("t", 3);
+    let source = scope.predicate("s", 3);
+    let target = scope.predicate("t", 3);
     let endpoints = format!("e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}
         AND e.edge_type NOT IN ('happened_before', 'co_occurred', 'verified_bridge')");
     let mut tx = pool.begin().await?;
@@ -504,8 +536,8 @@ pub async fn prune_edges(pool: &PgPool, decay_per_day: f32, min_weight: f32) -> 
         .bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
         .execute(&mut *tx).await?.rows_affected() as i64;
 
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
     let deleted = sqlx::query(&format!(
         "DELETE FROM memory_edges e USING memory_vectors s, memory_vectors t
          WHERE e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}
@@ -567,7 +599,8 @@ pub async fn find_similar_nodes(
     find_similar_documents(pool, embedding, limit, threshold, &[]).await
 }
 
-/// Retrieve graph-scoped documents, with optional additional source exclusions.
+/// Retrieve persona-scoped documents with the caller’s source exclusions.
+/// Mistake lessons are always excluded.
 pub async fn find_similar_documents(
     pool: &PgPool,
     embedding: &[f32],
@@ -575,13 +608,8 @@ pub async fn find_similar_documents(
     threshold: f32,
     excluded: &[String],
 ) -> Result<Vec<(i32, f32, String)>, sqlx::Error> {
-    let mut scope = GraphScope::from_env();
-    scope.excluded = excluded
-        .iter()
-        .map(|value| value.trim().to_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
-    let filter = GraphScope::predicate("n", 4);
+    let scope = GraphScope::for_documents(excluded);
+    let filter = scope.predicate("n", 4);
     let emb_str = format!("[{}]", embedding.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
     let rows = sqlx::query(&format!(
         "SELECT id, (1.0 - (embedding <=> $1::vector))::real AS similarity,
@@ -718,9 +746,9 @@ async fn self_model_snapshot(pool: &PgPool) -> Result<Option<(String, String)>, 
 /// Get detailed graph stats for API
 pub async fn detailed_stats(pool: &PgPool) -> Result<serde_json::Value, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let node = GraphScope::predicate("n", 1);
-    let source = GraphScope::predicate("s", 1);
-    let target = GraphScope::predicate("t", 1);
+    let node = scope.predicate("n", 1);
+    let source = scope.predicate("s", 1);
+    let target = scope.predicate("t", 1);
     let nodes: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM memory_vectors n WHERE {node}"
     )).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).fetch_one(pool).await?;
@@ -799,7 +827,7 @@ pub async fn all_knowledge_domains(pool: &PgPool) -> Result<std::collections::Ha
 
 async fn compute_knowledge_domains(pool: &PgPool) -> Result<std::collections::HashSet<String>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 1);
+    let filter = scope.predicate("n", 1);
     let domains: Vec<(String,)> = sqlx::query_as(&format!(
         "SELECT DISTINCT domain FROM memory_vectors n WHERE domain IS NOT NULL AND domain != '' AND {filter}"
     ))
@@ -1295,8 +1323,8 @@ pub(crate) async fn reinforce_wake_consensus(pool: &PgPool, ids: &[i32]) -> Resu
         return Ok(());
     }
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
     sqlx::query(&format!(
         "UPDATE memory_edges e SET weight = GREATEST(e.weight,
             LEAST(CASE WHEN e.edge_type = 'analogous_to' THEN 0.45 ELSE 1.0 END, e.weight + 0.015)),
@@ -1313,8 +1341,8 @@ pub(crate) async fn reinforce_wake_consensus(pool: &PgPool, ids: &[i32]) -> Resu
 
 pub(crate) async fn sleep_homeostasis(pool: &PgPool) -> Result<(), sqlx::Error> {
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 1);
-    let target = GraphScope::predicate("t", 1);
+    let source = scope.predicate("s", 1);
+    let target = scope.predicate("t", 1);
     let mut tx = pool.begin().await?;
     let endpoints = format!("e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}");
     let associative = "e.edge_type IN ('similar','reminds_of','dream_insight','analogous_to')
@@ -1336,8 +1364,8 @@ pub(crate) async fn sleep_homeostasis(pool: &PgPool) -> Result<(), sqlx::Error> 
 
 pub(crate) async fn dream_verification(pool: &PgPool, a: i32, b: i32) -> Result<Option<f32>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 3);
-    let target = GraphScope::predicate("t", 3);
+    let source = scope.predicate("s", 3);
+    let target = scope.predicate("t", 3);
     let occurrence = |alias: &str| format!(
         "CASE WHEN trim({alias}.published_at) ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}($|[T ])'
                 AND pg_input_is_valid(trim({alias}.published_at), 'timestamp with time zone')
@@ -1370,8 +1398,8 @@ pub(crate) async fn persist_dream_bridges(pool: &PgPool, pairs: &[(i32, i32)], l
         return Ok(0);
     }
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 3);
-    let target = GraphScope::predicate("t", 3);
+    let source = scope.predicate("s", 3);
+    let target = scope.predicate("t", 3);
     let mut tx = pool.begin().await?;
     let mut inserted = 0;
     for &(a, b) in pairs {
@@ -1417,8 +1445,8 @@ pub(crate) async fn persist_wake_feedback(
         tx.rollback().await?;
         return Ok(false);
     }
-    let source = GraphScope::predicate("s", 3);
-    let target = GraphScope::predicate("t", 3);
+    let source = scope.predicate("s", 3);
+    let target = scope.predicate("t", 3);
     sqlx::query(&format!(
         "UPDATE memory_edges e SET weight = CASE WHEN $2 THEN
             GREATEST(e.weight, LEAST(CASE WHEN e.edge_type = 'analogous_to' THEN 0.45 ELSE 1.0 END, e.weight + 0.05))
@@ -1487,13 +1515,28 @@ mod audit_db_tests {
     }
 
     #[test]
+    fn trade_exclusion_matches_the_prefix_only_when_enabled() {
+        let mut scope = GraphScope {
+            excluded: Vec::new(), exclude_trade_prefix: false, personas: None, excluded_personas: Vec::new(),
+        };
+        assert!(!scope.predicate("n", 2).contains("NOT LIKE"));
+        scope.excluded.push("trade".into());
+        scope.exclude_trade_prefix = true;
+        assert!(scope.predicate("n", 2).contains("lower(trim(n.source_type)), '') NOT LIKE 'trade%'"));
+        assert!(classify_source("record") == SourceClass::Reference);
+        assert!(classify_source("manual") == SourceClass::Episodic);
+        let excluded = crate::walker::DEFAULT_NARRATIVE_EXCLUDED_SOURCE_TYPES;
+        assert!(excluded.contains(&"record") && excluded.contains(&"manual"));
+    }
+
+    #[test]
     fn canonical_source_classes_drive_grounding() {
         for (sources, grounded) in [(EPISODIC_SOURCES, true), (REFERENCE_SOURCES, true),
                                     (ASSOCIATIVE_SOURCES, false), (&["mistake_lesson", "fixture"][..], false)] {
             for source in sources {
                 let node = GraphNode {
                     id: 1, domain: "travel".into(), source_type: format!(" {source} ").to_ascii_uppercase(),
-                    occurred_at: String::new(), access_count: 0,
+                    occurred_at: String::new(), access_count: 0, valence: 0.0, arousal: 0.3,
                 };
                 assert_eq!(node.grounded(), grounded, "{source}");
             }

@@ -65,6 +65,8 @@ pub struct WalkOptions {
     pub arm: Option<EvalArm>,
     /// `None` uses `seeding::seed_mode()`.
     pub seed_mode: Option<crate::seeding::SeedMode>,
+    /// Optional affect for standalone walks. HTTP requests never set this.
+    pub override_emotion: Option<EmotionalState>,
 }
 
 /// RNG seed of walker `walker_index` under base seed `base`.
@@ -164,13 +166,21 @@ fn walker_profiles(
         .collect()
 }
 
-/// Start a new segment at a seed drawn from the plan; returns the seed.
-pub(crate) fn restart_at_seed(result: &mut WalkerResult, plan: &crate::seeding::SeedPlan, rng: &mut StdRng) -> i32 {
-    let seed = crate::seeding::draw_seed(plan, rng);
+/// Start a new segment at an eligible seed drawn from the plan.
+pub(crate) fn restart_at_seed(
+    result: &mut WalkerResult, plan: &crate::seeding::SeedPlan, rng: &mut StdRng, refractory: &HashSet<i32>,
+) -> Option<i32> {
+    let seeds = || plan.seeds.iter().filter(|(id, _)| !refractory.contains(id));
+    let total: f32 = seeds().map(|seed| seed.1).sum();
+    let mut draw = rng.random::<f32>() * total;
+    let seed = seeds().find(|seed| {
+        draw -= seed.1;
+        draw <= 0.0
+    }).or_else(|| seeds().next_back())?.0;
     result.segment_starts.push(result.path.len());
     result.path.push(seed);
     result.depths.push(0);
-    seed
+    Some(seed)
 }
 
 /// Run a single walker through the graph.
@@ -182,7 +192,7 @@ pub fn walk_single(
     cache: &EdgeCache,
     seed_id: i32,
     bias: WalkerBias,
-    _emotion: &EmotionalState,
+    emotion: &EmotionalState,
     steps: usize,
     self_model: &mut SelfModel,
     collective: &Arc<Mutex<WalkerCollective>>,
@@ -190,6 +200,29 @@ pub fn walk_single(
     knowledge_domains: &std::collections::HashSet<String>,
     plan: Option<&crate::seeding::SeedPlan>,
     rng_seed: Option<u64>,
+) -> WalkerResult {
+    let refractory = self_model.refractory_nodes(core::now());
+    if !refractory.contains(&seed_id) {
+        self_model.relax_affect(core::now());
+        self_model.initialize_walk_emotion(emotion);
+    }
+    walk_single_scoped(cache, seed_id, bias, steps, self_model, collective,
+        learned_bias, knowledge_domains, plan, rng_seed, &refractory)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_single_scoped(
+    cache: &EdgeCache,
+    seed_id: i32,
+    bias: WalkerBias,
+    steps: usize,
+    self_model: &mut SelfModel,
+    collective: &Arc<Mutex<WalkerCollective>>,
+    learned_bias: Option<&crate::graph::LearnedBias>,
+    knowledge_domains: &std::collections::HashSet<String>,
+    plan: Option<&crate::seeding::SeedPlan>,
+    rng_seed: Option<u64>,
+    refractory: &HashSet<i32>,
 ) -> WalkerResult {
     let mut result = WalkerResult {
         bias,
@@ -204,6 +237,13 @@ pub fn walk_single(
         segment_starts: vec![0],
         step_stats: Default::default(),
     };
+
+    if refractory.contains(&seed_id) {
+        result.path.clear();
+        result.depths.clear();
+        result.segment_starts.clear();
+        return result;
+    }
 
     // Signal the self-model: walk is starting
     let start_signal = Signal::new("walk_start", &format!("Walking from node {} with {:?} bias", seed_id, bias))
@@ -224,13 +264,17 @@ pub fn walk_single(
     let mut depth: u8 = 0;
 
     for step in 0..steps {
+        if refractory.contains(&current_id) {
+            break;
+        }
         // Stage 1 rule: before each step after the first, restart at a seed with
         // probability RESTART_PROB. The restart uses up the step.
         if let Some(p) = plan
             && step > 0
             && rng.random::<f32>() < crate::seeding::RESTART_PROB
+            && let Some(seed) = restart_at_seed(&mut result, p, &mut rng, refractory)
         {
-            current_id = restart_at_seed(&mut result, p, &mut rng);
+            current_id = seed;
             let domain = cache.get_domain(current_id).unwrap_or_default();
             if let Ok(mut c) = collective.lock() {
                 c.transition(&prev_domain, &domain);
@@ -242,6 +286,10 @@ pub fn walk_single(
 
         // Get edges from current node — sync cache read (lock-free)
         let mut edges = cache.try_get(current_id);
+        edges.retain(|edge| {
+            let next = if edge.source_id == current_id { edge.target_id } else { edge.source_id };
+            !refractory.contains(&next)
+        });
         if rng_seed.is_some() {
             // Deterministic mode: candidate order must not depend on the database.
             edges.sort_by_key(|e| e.id);
@@ -263,12 +311,13 @@ pub fn walk_single(
                         .with_intensity(0.2);
                     core::process(signal, self_model);
                 }
-                current_id = restart_at_seed(&mut result, p, &mut rng);
+                let Some(seed) = restart_at_seed(&mut result, p, &mut rng, refractory) else { break };
+                current_id = seed;
                 let domain = cache.get_domain(current_id).unwrap_or_default();
-            if let Ok(mut c) = collective.lock() {
-                c.transition(&prev_domain, &domain);
-            }
-            prev_domain = domain;
+                if let Ok(mut c) = collective.lock() {
+                    c.transition(&prev_domain, &domain);
+                }
+                prev_domain = domain;
                 depth = 0;
                 continue;
             }
@@ -306,11 +355,7 @@ pub fn walk_single(
             // Autonomous: full context scoring
             // ── Snapshot collective state (release lock BEFORE scoring loop) ──
             let collective_snapshot: Option<WalkerCollective> = collective.try_lock().ok().map(|c| c.clone());
-            let current_emotion = EmotionalState {
-                valence: self_model.valence,
-                arousal: self_model.arousal,
-                energy: self_model.energy,
-            };
+            let current_emotion = &self_model.emotional_state();
 
             // Extract working memory domains for scoring
             let wm_domains: HashSet<String> = self_model.working_memory
@@ -341,24 +386,19 @@ pub fn walk_single(
 
                 let score = if let Some(lb) = learned_bias {
                     // Emergent learned bias — adapts from experience.
-                    // Fix #3: goal pursuit + audience bias are Autonomous-only; Compliant
-                    // threads goal_strength = 0 / no audience so scoring stays deterministic.
-                    let (goal_domain, goal_strength, audience_model, audience_id) =
-                        if self_model.mode == core::CognitiveMode::Autonomous {
-                            (
-                                self_model.active_goal_domain.as_deref(),
-                                self_model.active_goal_strength,
-                                Some(&self_model.audience_model),
-                                self_model.active_audience_id.as_deref(),
-                            )
-                        } else {
-                            (None, 0.0, None, None)
-                        };
+                    let context = crate::graph::ScoreContext {
+                        wounds: &self_model.wounds,
+                        competencies: &self_model.competencies,
+                        beliefs: &self_model.beliefs,
+                        wm_domains: &wm_domains,
+                    };
                     lb.score_edge(
                         &e.edge_type, e.weight, e.emotional_charge,
-                        e.traversal_count, &current_emotion,
+                        e.traversal_count, current_emotion,
                         collective_ref, next_id, next_domain, &current_domain,
-                        goal_domain, goal_strength, audience_model, audience_id,
+                        self_model.active_goal_domain.as_deref(), self_model.active_goal_strength,
+                        Some(&self_model.audience_model), self_model.active_audience_id.as_deref(),
+                        Some(&context),
                     )
                 } else {
                     // Fallback: hardcoded WalkerBias with full context
@@ -367,7 +407,7 @@ pub fn walk_single(
                         e.weight,
                         e.emotional_charge,
                         e.traversal_count,
-                        &current_emotion,
+                        current_emotion,
                         collective_ref,
                         next_id,
                         next_domain,
@@ -399,12 +439,13 @@ pub fn walk_single(
         if total < f32::EPSILON {
             result.dead_ends += 1;
             if let Some(p) = plan {
-                current_id = restart_at_seed(&mut result, p, &mut rng);
+                let Some(seed) = restart_at_seed(&mut result, p, &mut rng, refractory) else { break };
+                current_id = seed;
                 let domain = cache.get_domain(current_id).unwrap_or_default();
-            if let Ok(mut c) = collective.lock() {
-                c.transition(&prev_domain, &domain);
-            }
-            prev_domain = domain;
+                if let Ok(mut c) = collective.lock() {
+                    c.transition(&prev_domain, &domain);
+                }
+                prev_domain = domain;
                 depth = 0;
                 continue;
             }
@@ -416,7 +457,7 @@ pub fn walk_single(
         let mut chosen = &scored[0];
         for item in &scored {
             cumulative += item.1;
-            if cumulative >= threshold {
+            if item.1 > 0.0 && cumulative >= threshold {
                 chosen = item;
                 break;
             }
@@ -440,54 +481,62 @@ pub fn walk_single(
         // Track domain transitions + feed through self-model
         let next_domain = cache.get_domain(next_id).unwrap_or_default();
         if !next_domain.is_empty() {
-                let is_surprise = !prev_domain.is_empty() && prev_domain != next_domain;
+            let is_surprise = !prev_domain.is_empty() && prev_domain != next_domain;
 
-                if let Ok(mut c) = collective.lock() {
-                    c.transition(&prev_domain, &next_domain);
-                    *c.visited_nodes.entry(next_id).or_default() += 1;
-                }
+            if let Ok(mut c) = collective.lock() {
+                c.transition(&prev_domain, &next_domain);
+                *c.visited_nodes.entry(next_id).or_default() += 1;
+            }
 
-                if is_surprise {
-                    result.surprises += 1;
-                }
-                if !result.domains_visited.contains(&next_domain) {
-                    result.domains_visited.push(next_domain.clone());
-                }
+            if is_surprise {
+                result.surprises += 1;
+            }
+            if !result.domains_visited.contains(&next_domain) {
+                result.domains_visited.push(next_domain.clone());
+            }
 
-                // ── EVERY STEP PASSES THROUGH THE SELF-MODEL ──
-                let signal_kind = if is_surprise { "surprise" } else { "walk_step" };
-                let signal = Signal::new(
-                    signal_kind,
-                    &format!("Step {}: {} → {} via {} edge (w={:.2})",
-                        step, prev_domain, next_domain, edge.edge_type, edge.weight),
+            // ── EVERY STEP PASSES THROUGH THE SELF-MODEL ──
+            let signal_kind = if is_surprise { "surprise" } else { "walk_step" };
+            let mut signal = Signal::new(
+                signal_kind,
+                &format!("Step {}: {} → {} via {} edge (w={:.2})",
+                    step, prev_domain, next_domain, edge.edge_type, edge.weight),
+            )
+            .with_domain(&next_domain)
+            .with_intensity(if is_surprise { 0.6 } else { 0.2 });
+            if self_model.mode == core::CognitiveMode::Autonomous && let Some(node) = cache.node(next_id) {
+                add_reinstatement(&mut signal, &node, edge, depth, chrono::Utc::now());
+            }
+            core::process(signal, self_model);
+            // The self-model just changed. The next step's edge scoring
+            // will be different because the self-model is different.
+            // THIS IS COGNITION: the walk changes the thinker,
+            // the changed thinker changes the walk.
+
+            // ── Knowledge cross-reference: ground walk in verified truth ──
+            // Check the immutable knowledge store to see if this domain
+            // has reference material. Anchoring cognition in the compendium
+            // diversifies the graph and prevents monomania.
+            if knowledge_domains.contains(&next_domain) {
+                let anchor = Signal::new(
+                    "knowledge_anchor",
+                    &format!(
+                        "Grounded in verified knowledge: {} domain",
+                        next_domain
+                    ),
                 )
                 .with_domain(&next_domain)
-                .with_intensity(if is_surprise { 0.6 } else { 0.2 });
+                .with_intensity(0.35);
+                core::process(anchor, self_model);
+            }
 
-                core::process(signal, self_model);
-                // The self-model just changed. The next step's edge scoring
-                // will be different because the self-model is different.
-                // THIS IS COGNITION: the walk changes the thinker,
-                // the changed thinker changes the walk.
-
-                // ── Knowledge cross-reference: ground walk in verified truth ──
-                // Check the immutable knowledge store to see if this domain
-                // has reference material. Anchoring cognition in the compendium
-                // diversifies the graph and prevents monomania.
-                if knowledge_domains.contains(&next_domain) {
-                    let anchor = Signal::new(
-                        "knowledge_anchor",
-                        &format!(
-                            "Grounded in verified knowledge: {} domain",
-                            next_domain
-                        ),
-                    )
-                    .with_domain(&next_domain)
-                    .with_intensity(0.35);
-                    core::process(anchor, self_model);
-                }
-
-                prev_domain = next_domain;
+            prev_domain = next_domain;
+        } else if self_model.mode == core::CognitiveMode::Autonomous
+            && let Some(node) = cache.node(next_id)
+        {
+            let mut signal = Signal::new("walk_step", "").with_intensity(0.2);
+            add_reinstatement(&mut signal, &node, edge, depth, chrono::Utc::now());
+            core::process(signal, self_model);
         }
 
         current_id = next_id;
@@ -524,13 +573,13 @@ pub async fn walk_parallel(
 /// an eval arm, a seed mode. With default options this is exactly `walk_parallel`.
 pub async fn walk_parallel_with(
     pool: &PgPool,
-    _emotion: &EmotionalState,
+    emotion: &EmotionalState,
     n_walkers: usize,
     steps: usize,
     self_model: &std::sync::Arc<tokio::sync::Mutex<SelfModel>>,
     opts: WalkOptions,
 ) -> (WalkOutput, Vec<WalkerResult>) {
-    match try_walk_parallel_with(pool, _emotion, n_walkers, steps, self_model, opts).await {
+    match try_walk_parallel_with(pool, emotion, n_walkers, steps, self_model, opts).await {
         Ok(result) => result,
         Err(error) => {
             tracing::error!(%error, "walk failed");
@@ -539,15 +588,21 @@ pub async fn walk_parallel_with(
     }
 }
 
-/// Fallible walk entry point used by HTTP handlers.
+/// Fallible standalone walk entry point.
 pub async fn try_walk_parallel_with(
     pool: &PgPool,
-    _emotion: &EmotionalState,
+    emotion: &EmotionalState,
     n_walkers: usize,
     steps: usize,
     self_model: &std::sync::Arc<tokio::sync::Mutex<SelfModel>>,
-    opts: WalkOptions,
+    mut opts: WalkOptions,
 ) -> anyhow::Result<(WalkOutput, Vec<WalkerResult>)> {
+    anyhow::ensure!(emotion.is_finite(), "emotional_state values must be finite");
+    if opts.override_emotion.is_none() && *emotion != EmotionalState::default() {
+        opts.override_emotion = Some(emotion.clone());
+    }
+    anyhow::ensure!(opts.override_emotion.as_ref().is_none_or(EmotionalState::is_finite),
+        "emotional_state values must be finite");
     let (output, results, _) = try_walk_with_session(pool, n_walkers, steps, self_model, opts).await?;
     Ok((output, results))
 }
@@ -560,6 +615,7 @@ pub(crate) async fn try_walk_with_session(
     opts: WalkOptions,
 ) -> anyhow::Result<(WalkOutput, Vec<WalkerResult>, Option<crate::branching::Session>)> {
     use crate::branching::Phase;
+    let isolated = opts.seed.is_some() || opts.arm.is_some();
     let (mode, refractory) = {
         let model = self_model.lock().await;
         (model.mode.clone(), model.refractory_nodes(core::now()))
@@ -602,7 +658,7 @@ pub(crate) async fn try_walk_with_session(
     };
 
     // Statistics (spec §13): only for walks seeded by the configured mode, never for eval arms.
-    if opts.arm.is_none() {
+    if mode == core::CognitiveMode::Autonomous && opts.arm.is_none() {
         match (seed_mode, &plan, opts.cue_embedding.as_deref()) {
             (crate::seeding::SeedMode::Query, Some(p), _) => {
                 let (pool, plan) = (pool.clone(), p.clone());
@@ -636,6 +692,7 @@ pub(crate) async fn try_walk_with_session(
         let mut output = vector_output(&cands, first_domain);
         output.seed_mode = mode_label.to_string();
         output.total_ms = start.elapsed().as_secs_f64() * 1000.0;
+        populate_walk_affect(&mut output, &*self_model.lock().await);
         return Ok((output, Vec::new(), None));
     }
     // A plan that reaches this point is at or above the floor, so it has seeds.
@@ -664,7 +721,7 @@ pub(crate) async fn try_walk_with_session(
             Some(top) => db::get_node(pool, top.0).await.ok().flatten().map(|n| n.domain).unwrap_or_default(),
             None => String::new(),
         };
-        let output = WalkOutput {
+        let mut output = WalkOutput {
             ranked_nodes: ranked.into_iter().take(RANKED_MAX).collect(),
             primary_domain,
             walk_id: crate::seeding::new_walk_id(),
@@ -672,15 +729,18 @@ pub(crate) async fn try_walk_with_session(
             total_ms: start.elapsed().as_secs_f64() * 1000.0,
             ..empty_output()
         };
+        populate_walk_affect(&mut output, &*self_model.lock().await);
         return Ok((output, Vec::new(), None));
     }
 
     // Signal: walk session starting
-    {
+    if mode == core::CognitiveMode::Autonomous && !isolated {
         let mut sm = self_model.lock().await;
         let signal = Signal::new("session_start", &format!("Launching {} walkers", n_walkers))
             .with_intensity(0.4);
-        core::process(signal, &mut sm);
+        if sm.mode == core::CognitiveMode::Autonomous {
+            core::process(signal, &mut sm);
+        }
     }
 
     // Get seed nodes
@@ -692,6 +752,7 @@ pub(crate) async fn try_walk_with_session(
     if seeds.is_empty() {
         let mut output = empty_output();
         output.seed_mode = mode_label.to_string();
+        populate_walk_affect(&mut output, &*self_model.lock().await);
         return Ok((output, Vec::new(), None));
     }
 
@@ -725,6 +786,10 @@ pub(crate) async fn try_walk_with_session(
     // Like the brain: process in parallel, integrate in global workspace
     let mut base_sm = self_model.lock().await.clone();
     base_sm.mode = mode.clone();
+    base_sm.relax_affect(core::now());
+    if let Some(emotion) = &opts.override_emotion {
+        base_sm.initialize_walk_emotion(emotion);
+    }
 
     // Save base counter values — merge deltas, not absolute values
     // (each walker_sm starts from base, so absolute values would count base N times)
@@ -781,18 +846,15 @@ pub(crate) async fn try_walk_with_session(
         } else {
             Default::default()
         };
+        let scoped_refractory = refractory.clone();
         // The legacy scoring path runs on the blocking pool.
         join_worker(tokio::task::spawn_blocking(move || {
             let run = |(i, (seed, bias, profile)): (usize, &(i32, WalkerBias, Option<usize>))| {
                 let mut sm = base_sm.clone();  // Each walker gets its own copy
                 let collective = Arc::clone(&collective);
                 let learned = profile.and_then(|p| base_sm.learned_biases.get(p));
-                let result = walk_single(&cache, *seed, *bias, &EmotionalState {
-                    valence: sm.valence,
-                    arousal: sm.arousal,
-                    energy: sm.energy,
-                }, steps, &mut sm, &collective, learned, &knowledge_domains,
-                    plan.as_ref(), deterministic.then(|| walker_rng_seed(base_seed, i)));
+                let result = walk_single_scoped(&cache, *seed, *bias, steps, &mut sm, &collective, learned, &knowledge_domains, plan.as_ref(),
+                    deterministic.then(|| walker_rng_seed(base_seed, i)), &scoped_refractory);
                 (result, sm)
             };
             // Deterministic mode: walkers run one after another in index order, so the
@@ -810,126 +872,125 @@ pub(crate) async fn try_walk_with_session(
     // ── Flush edge cache writes to DB ──
     if let Some(session) = &session {
         let sm = self_model.lock().await;
-        if sm.mode == core::CognitiveMode::Autonomous && !deterministic {
-            db::reinforce_wake_consensus(pool, &session.grounded_consensus_edges()).await?;
+        if sm.mode == core::CognitiveMode::Autonomous && !deterministic && !isolated {
+            let mut blocked = sm.refractory_nodes(core::now());
+            blocked.extend(refractory.iter().copied());
+            db::reinforce_wake_consensus(pool, &session.grounded_consensus_edges(&blocked)).await?;
         }
     }
 
     // Stage 2 replay buffer: session-mean intrinsic fitness (Autonomous only; set below).
     let mut session_fitness: Option<f32> = None;
 
-    // Merge per-walker self-models back into the shared self-model
-    // Each walker saw different things — integrate all perspectives
+    let mut affect_view = base_sm.clone();
     {
         let mut sm = self_model.lock().await;
-        // Proper weighted average that preserves emotional scale
-        let n_walkers = results.len().max(1) as f32;
-        let walker_avg_valence: f32 = results.iter().map(|(_, s)| s.valence).sum::<f32>() / n_walkers;
-        let walker_avg_arousal: f32 = results.iter().map(|(_, s)| s.arousal).sum::<f32>() / n_walkers;
-        let walker_avg_energy: f32 = results.iter().map(|(_, s)| s.energy).sum::<f32>() / n_walkers;
-        sm.valence = sm.valence * 0.5 + walker_avg_valence * 0.5;
-        sm.arousal = sm.arousal * 0.5 + walker_avg_arousal * 0.5;
-        sm.energy = sm.energy * 0.5 + walker_avg_energy * 0.5;
+        if mode == core::CognitiveMode::Autonomous && sm.mode == core::CognitiveMode::Autonomous && !isolated {
+            if !results.is_empty() {
+                merge_walk_affect(&mut sm, &base_sm, results.iter().map(|(_, model)| model), 0.5);
+            }
 
-        for (_, walker_sm) in &results {
-            // Merge noticings from all walkers
-            for n in &walker_sm.noticings {
-                if !sm.noticings.iter().any(|existing| existing.observation == n.observation) {
-                    sm.noticings.push(n.clone());
+            for (_, walker_sm) in &results {
+                for (kind, &timestamp) in &walker_sm.last_structural_notice_at {
+                    sm.record_structural_notice(kind, timestamp);
+                }
+                // Merge noticings from all walkers
+                for n in &walker_sm.noticings {
+                    if !sm.noticings.iter().any(|existing| existing.observation == n.observation) {
+                        sm.noticings.push(n.clone());
+                    }
+                }
+                // Merge attention patterns
+                for (domain, &count) in &walker_sm.attention_patterns {
+                    let delta = count - base_sm.attention_patterns.get(domain).copied().unwrap_or(0.0);
+                    if delta > 0.0 {
+                        sm.adjust_attention(domain, delta);
+                    }
+                }
+                // Merge structural tracking — add deltas, not absolutes
+                sm.surprise_count += walker_sm.surprise_count.saturating_sub(base_surprise_count);
+                for (domain, &count) in &walker_sm.dead_ends_by_domain {
+                    let delta = count.saturating_sub(*base_dead_ends.get(domain).unwrap_or(&0));
+                    if delta > 0 {
+                        *sm.dead_ends_by_domain.entry(domain.clone()).or_insert(0) += delta;
+                    }
+                }
+                for (source, &count) in &walker_sm.signals_by_source {
+                    let delta = count.saturating_sub(*base_signals.get(source).unwrap_or(&0));
+                    if delta > 0 {
+                        *sm.signals_by_source.entry(source.clone()).or_insert(0) += delta;
+                    }
+                }
+                // Merge predictions from walkers
+                for (domain, pred) in &walker_sm.predictions {
+                    sm.predictions.entry(domain.clone()).or_insert_with(|| pred.clone());
+                }
+                // Merge working memory (deduplicate by content prefix)
+                for wm_slot in &walker_sm.working_memory {
+                    let key = safe_truncate(&wm_slot.content, 30);
+                    if !sm.working_memory.iter().any(|s| s.content.starts_with(key)) {
+                        sm.working_memory.push_back(wm_slot.clone());
+                    }
+                }
+                while sm.working_memory.len() > 5 {
+                    sm.working_memory.pop_front();
                 }
             }
-            // Merge attention patterns
-            for (domain, &count) in &walker_sm.attention_patterns {
-                let delta = count - base_sm.attention_patterns.get(domain).copied().unwrap_or(0.0);
-                if delta > 0.0 {
-                    sm.adjust_attention(domain, delta);
-                }
-            }
-            // Merge structural tracking — add deltas, not absolutes
-            sm.surprise_count += walker_sm.surprise_count.saturating_sub(base_surprise_count);
-            for (domain, &count) in &walker_sm.dead_ends_by_domain {
-                let delta = count.saturating_sub(*base_dead_ends.get(domain).unwrap_or(&0));
-                if delta > 0 {
-                    *sm.dead_ends_by_domain.entry(domain.clone()).or_insert(0) += delta;
-                }
-            }
-            for (source, &count) in &walker_sm.signals_by_source {
-                let delta = count.saturating_sub(*base_signals.get(source).unwrap_or(&0));
-                if delta > 0 {
-                    *sm.signals_by_source.entry(source.clone()).or_insert(0) += delta;
-                }
-            }
-            // Merge predictions from walkers
-            for (domain, pred) in &walker_sm.predictions {
-                sm.predictions.entry(domain.clone()).or_insert_with(|| pred.clone());
-            }
-            // Merge working memory (deduplicate by content prefix)
-            for wm_slot in &walker_sm.working_memory {
-                let key = safe_truncate(&wm_slot.content, 30);
-                if !sm.working_memory.iter().any(|s| s.content.starts_with(key)) {
-                    sm.working_memory.push_back(wm_slot.clone());
-                }
-            }
-            while sm.working_memory.len() > 5 {
-                sm.working_memory.pop_front();
-            }
-        }
-        sm.total_signals_processed += results.iter()
-            .map(|(_, s)| s.total_signals_processed.saturating_sub(base_total_signals))
-            .sum::<u64>();
+            sm.total_signals_processed += results.iter()
+                .map(|(_, s)| s.total_signals_processed.saturating_sub(base_total_signals))
+                .sum::<u64>();
 
-        // Signal: integration complete
-        let signal = crate::core::Signal::new("integration", &format!(
-            "Integrated {} walker perspectives",
-            results.len()
-        )).with_intensity(0.3);
-        crate::core::process(signal, &mut sm);
+            // Signal: integration complete
+            let signal = crate::core::Signal::new("integration", &format!(
+                "Integrated {} walker perspectives",
+                results.len()
+            )).with_intensity(0.3);
+            crate::core::process(signal, &mut sm);
 
-        // ── Update learned biases from session outcomes ──
-        // Each walker's bias adapts based on what it found.
-        // Walkers that found surprises → more contradiction-seeking.
-        // Walkers that hit dead ends → more novelty-seeking.
-        // Stage 0 (PROTOCOL-self-selection): also accumulate each profile's intrinsic
-        // fitness scorecard — Autonomous-only, compute-only (nothing selects on it yet).
-        let selection_weights = sm.selection_weights.clone();
-        let session_repetition = (sm.consecutive_repetitions as f32 / 4.0).min(1.0);
-        let accumulate_fitness = sm.mode == core::CognitiveMode::Autonomous;
-        // System-level approval at credit time (observability only — excluded from `fitness`).
-        let session_approval =
-            (crate::metrics::snapshot().metacog_approval_rate as f32 / 100.0).clamp(0.0, 1.0);
-        // Stage 1: if the bias pool was culled/bred during this lock-released walk window, the
-        // rotation→index mapping is stale; crediting it would misattribute (and pollute the
-        // freshly-bred cull-immune child). Skip per-profile credit for the whole session.
-        let pool_stable = sm.pool_generation == base_pool_generation;
-        if !pool_stable {
-            tracing::debug!(
-                "[walker] learned-bias pool mutated mid-walk (gen {} -> {}); skipping stale bias credit",
-                base_pool_generation, sm.pool_generation
-            );
-        }
-        if pool_stable {
-            for (i, (result, _walker_sm)) in results.iter().enumerate() {
-                // The profile this walker actually scored with (see `walker_profiles`).
-                let bias_idx = profiles
-                    .get(i)
-                    .and_then(|p| p.1)
-                    .filter(|idx| *idx < sm.learned_biases.len());
-                if let Some(bias) = bias_idx.and_then(|idx| sm.learned_biases.get_mut(idx)) {
-                    // Start node plus traversals: the path length, without the nodes a
-                    // restart adds.
-                    let visited = result.hops() + 1;
-                    let novelty = if result.path.len() > 1 {
-                        result.surprises as f32 / visited as f32
-                    } else {
-                        0.0
-                    };
-                    bias.update_from_session(
-                        result.surprises as u32,
-                        result.dead_ends as u32,
-                        novelty,
-                        result.domains_visited.len(),
-                    );
-                    if accumulate_fitness {
+            // ── Update learned biases from session outcomes ──
+            // Each walker's bias adapts based on what it found.
+            // Walkers that found surprises → more contradiction-seeking.
+            // Walkers that hit dead ends → more novelty-seeking.
+            // Stage 0 (PROTOCOL-self-selection): also accumulate each profile's intrinsic
+            // fitness scorecard — Autonomous-only, compute-only (nothing selects on it yet).
+            let selection_weights = sm.selection_weights.clone();
+            let session_repetition = (sm.consecutive_repetitions as f32 / 4.0).min(1.0);
+            // System-level approval at credit time (observability only — excluded from `fitness`).
+            let session_approval =
+                (crate::metrics::snapshot().metacog_approval_rate as f32 / 100.0).clamp(0.0, 1.0);
+            // Stage 1: if the bias pool was culled/bred during this lock-released walk window, the
+            // rotation→index mapping is stale; crediting it would misattribute (and pollute the
+            // freshly-bred cull-immune child). Skip per-profile credit for the whole session.
+            let pool_stable = sm.pool_generation == base_pool_generation;
+            if !pool_stable {
+                tracing::debug!(
+                    "[walker] learned-bias pool mutated mid-walk (gen {} -> {}); skipping stale bias credit",
+                    base_pool_generation, sm.pool_generation
+                );
+            }
+            if pool_stable {
+                for (i, (result, _walker_sm)) in results.iter().enumerate() {
+                    // The profile this walker actually scored with (see `walker_profiles`).
+                    let bias_idx = profiles
+                        .get(i)
+                        .and_then(|p| p.1)
+                        .filter(|idx| *idx < sm.learned_biases.len());
+                    if let Some(bias) = bias_idx.and_then(|idx| sm.learned_biases.get_mut(idx)) {
+                        // Start node plus traversals: the path length, without the nodes a
+                        // restart adds.
+                        let visited = result.hops() + 1;
+                        let novelty = if result.path.len() > 1 {
+                            result.surprises as f32 / visited as f32
+                        } else {
+                            0.0
+                        };
+                        bias.update_from_session(
+                            result.surprises as u32,
+                            result.dead_ends as u32,
+                            novelty,
+                            result.domains_visited.len(),
+                            compute_resonance(std::slice::from_ref(result)),
+                        );
                         let (nov, surprise_kept, dead_end_rate) = crate::graph::fitness_inputs(result);
                         bias.scorecard.record(
                             nov, surprise_kept, dead_end_rate, session_repetition, session_approval, &selection_weights,
@@ -937,21 +998,24 @@ pub(crate) async fn try_walk_with_session(
                     }
                 }
             }
+            // Stage 2: per-walker intrinsic f_walk (same formula as ProfileFitness::record),
+            // averaged over the session for the replay buffer. Approval is NOT an input.
+            // Independent of pool_stable: it does not credit any profile.
+            if !results.is_empty() {
+                let total: f32 = results
+                    .iter()
+                    .map(|(result, _)| {
+                        let (nov, surprise_kept, dead_end_rate) = crate::graph::fitness_inputs(result);
+                        crate::graph::walk_intrinsic(&selection_weights, nov, surprise_kept, dead_end_rate, session_repetition)
+                    })
+                    .sum();
+                session_fitness = Some(total / results.len() as f32);
+            }
+            sm.learned_bias_rotation = sm.learned_bias_rotation.wrapping_add(1);
+            affect_view = sm.clone();
+        } else if mode == core::CognitiveMode::Autonomous && isolated && !results.is_empty() {
+            merge_walk_affect(&mut affect_view, &base_sm, results.iter().map(|(_, model)| model), 0.5);
         }
-        // Stage 2: per-walker intrinsic f_walk (same formula as ProfileFitness::record),
-        // averaged over the session for the replay buffer. Approval is NOT an input.
-        // Independent of pool_stable: it does not credit any profile.
-        if accumulate_fitness && !results.is_empty() {
-            let total: f32 = results
-                .iter()
-                .map(|(result, _)| {
-                    let (nov, surprise_kept, dead_end_rate) = crate::graph::fitness_inputs(result);
-                    crate::graph::walk_intrinsic(&selection_weights, nov, surprise_kept, dead_end_rate, session_repetition)
-                })
-                .sum();
-            session_fitness = Some(total / results.len() as f32);
-        }
-        sm.learned_bias_rotation = sm.learned_bias_rotation.wrapping_add(1);
     }
 
     // Extract just the walker results for aggregation
@@ -965,13 +1029,14 @@ pub(crate) async fn try_walk_with_session(
     }
     let mut output = aggregate(pool, &walker_results, walk_ms, start, agreement_metric, session.as_ref(), &suppressed).await;
     output.seed_mode = mode_label.to_string();
+    populate_walk_affect(&mut output, &affect_view);
     if crate::seeding::eval_enabled() {
         output.telemetry.hub_visit_share = hub_visit_share(pool, &walker_results).await;
     }
 
     // Tension release: unresolved predictions / open questions may pulse into the
     // diverger now (no-op unless RGW_TENSION_MODE=live; observe only logs).
-    if !deterministic {
+    if !deterministic && !isolated && mode == core::CognitiveMode::Autonomous {
         let _ = crate::tension::spawn_after_walk(pool.clone(), self_model.clone());
     }
 
@@ -995,6 +1060,62 @@ pub(crate) async fn try_walk_with_session(
     Ok((output, walker_results, session))
 }
 
+pub(crate) fn add_reinstatement(
+    signal: &mut Signal, node: &db::GraphNode, edge: &db::MemoryEdge, depth: u8, now: chrono::DateTime<chrono::Utc>,
+) {
+    signal.meta.extend([
+        ("node_valence".into(), serde_json::json!(node.valence)),
+        ("node_arousal".into(), serde_json::json!(node.arousal)),
+        ("edge_charge".into(), serde_json::json!(edge.emotional_charge)),
+        ("reinstatement_weight".into(), serde_json::json!(0.12 * node.affect_weight(now) * 0.65_f32.powi(i32::from(depth)))),
+    ]);
+}
+
+fn merge_walk_affect<'a>(
+    live: &mut SelfModel, base: &SelfModel, trails: impl Iterator<Item = &'a SelfModel>, scale: f32,
+) {
+    // Each child starts from the session baseline and records only post-fork hops.
+    let mut deltas = [0.0; 5];
+    let mut count = 0;
+    for trail in trails {
+        let changes = [
+            trail.phasic_valence - base.phasic_valence,
+            trail.phasic_arousal - base.phasic_arousal,
+            trail.mood_valence - base.mood_valence,
+            trail.mood_arousal - base.mood_arousal,
+            trail.rpe_momentum - base.rpe_momentum,
+        ];
+        for (sum, delta) in deltas.iter_mut().zip(changes) {
+            *sum += delta;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return;
+    }
+    let [dv_phasic, da_phasic, dv_mood, da_mood, drpe] = deltas.map(|delta| delta / count as f32);
+    live.relax_affect(core::now());
+    live.phasic_valence += scale * dv_phasic.clamp(-0.25, 0.25);
+    live.phasic_arousal += scale * da_phasic.clamp(-0.25, 0.25);
+    live.mood_valence += scale * dv_mood.clamp(-0.10, 0.10);
+    live.mood_arousal += scale * da_mood.clamp(-0.10, 0.10);
+    live.rpe_momentum += scale * drpe.clamp(-0.20, 0.20);
+    live.energy -= 0.004;
+    live.recompose_affect();
+}
+
+fn populate_walk_affect(output: &mut WalkOutput, model: &SelfModel) {
+    if model.mode == core::CognitiveMode::Autonomous {
+        output.derived_mood = model.derived_mood().into();
+        output.mood_valence = model.mood_valence;
+        output.mood_arousal = model.mood_arousal;
+        output.rpe_momentum = model.rpe_momentum;
+        output.affect_valence = model.valence;
+        output.affect_arousal = model.arousal;
+        output.affect_energy = model.energy;
+    }
+}
+
 /// Fold a single background (Diverger) walk's self-model changes back into the
 /// shared self-model. Unlike [`walk_parallel`]'s N-walker integration, this folds
 /// in ONE walk gently: emotion is blended (not replaced) so the high-frequency
@@ -1007,10 +1128,14 @@ pub(crate) async fn try_walk_with_session(
 /// held for synchronous /walk requests (audit A1). This makes it true for the
 /// autonomous loop too.
 pub fn integrate_background_walk(shared: &mut SelfModel, base: &SelfModel, walked: &SelfModel) {
-    // Gentle emotional drift toward what the walk felt (80/20 blend).
-    shared.valence = shared.valence * 0.8 + walked.valence * 0.2;
-    shared.arousal = shared.arousal * 0.8 + walked.arousal * 0.2;
-    shared.energy = shared.energy * 0.8 + walked.energy * 0.2;
+    if shared.mode != core::CognitiveMode::Autonomous || walked.mode != core::CognitiveMode::Autonomous {
+        return;
+    }
+    merge_walk_affect(shared, base, std::iter::once(walked), 0.20);
+
+    for (kind, &timestamp) in &walked.last_structural_notice_at {
+        shared.record_structural_notice(kind, timestamp);
+    }
 
     // New noticings the walk produced (dedup by observation text).
     for n in &walked.noticings {
@@ -1545,6 +1670,7 @@ async fn aggregate(
         ranked_nodes,
         context_chains,
         telemetry: telemetry(results),
+        ..empty_output()
     }
 }
 
@@ -1744,6 +1870,10 @@ pub fn render_walk_narrative(output: &WalkOutput, texts: &HashMap<i32, NodeText>
         output.agreement_score * 100.0,
         output.novelty_score * 100.0,
     ));
+    if !output.derived_mood.is_empty() {
+        lines.push(format!("Mood: {} (valence {:+.2}, arousal {:.2}, energy {:.2})",
+            output.derived_mood, output.affect_valence, output.affect_arousal, output.affect_energy));
+    }
     if !output.primary_domain.is_empty() {
         lines.push(format!("Primary domain: {}", safe_domain(&output.primary_domain)));
     }
@@ -1920,11 +2050,30 @@ fn empty_output() -> WalkOutput {
         ranked_nodes: Vec::new(),
         context_chains: Vec::new(),
         telemetry: Default::default(),
+        derived_mood: String::new(),
+        mood_valence: 0.0,
+        mood_arousal: crate::core::BASELINE_AROUSAL,
+        rpe_momentum: 0.0,
+        affect_valence: 0.0,
+        affect_arousal: crate::core::BASELINE_AROUSAL,
+        affect_energy: crate::core::BASELINE_ENERGY,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn narrative_mood_respects_mode() {
+        let mut model = super::SelfModel::new();
+        let mut output = super::empty_output();
+        super::populate_walk_affect(&mut output, &model);
+        let texts = std::collections::HashMap::new();
+        assert!(super::render_walk_narrative(&output, &texts).contains("Mood: contemplative"));
+        model.mode = super::core::CognitiveMode::Compliant;
+        let mut output = super::empty_output();
+        super::populate_walk_affect(&mut output, &model);
+        assert!(!super::render_walk_narrative(&output, &texts).contains("Mood:"));
+    }
 
     #[test]
     fn temporal_headers_distinguish_lived_archive_library_and_analogy() {
@@ -2044,7 +2193,7 @@ mod tests {
             seed_mode: String::new(),
             ranked_nodes: Vec::new(),
             context_chains: Vec::new(),
-            telemetry: Default::default(),
+            ..empty_output()
         };
         let mut texts = HashMap::new();
         texts.insert(1, NodeText { title: "Nadi silversmith".into(), excerpt: "Forty minutes by hand.".into(), domain: "travel".into(), ..NodeText::default() });

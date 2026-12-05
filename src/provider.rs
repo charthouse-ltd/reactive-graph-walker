@@ -73,6 +73,8 @@ pub struct Provider {
 }
 
 /// Which model handled the request
+use crate::openai::{Message, messages_with_system, recent_messages};
+
 #[derive(Debug, Serialize)]
 pub enum ModelUsed {
     Local(String),
@@ -152,12 +154,22 @@ impl Provider {
         max_tokens: Option<u32>,
         temperature: f32,
     ) -> GenerateResult {
-        let start = std::time::Instant::now();
+        let messages = [Message { role: "user".into(), content: user.to_owned() }];
+        self.generate_messages(system, &messages, complexity, difficult, max_tokens, temperature).await
+    }
 
-        // ── Token budget: graph context (carried in `system`) and the user
-        // stimulus can both grow unbounded. Cap each before they hit the wire.
+    pub async fn generate_messages(
+        &self,
+        system: &str,
+        messages: &[Message],
+        complexity: f32,
+        difficult: bool,
+        max_tokens: Option<u32>,
+        temperature: f32,
+    ) -> GenerateResult {
+        let start = std::time::Instant::now();
         let system = crate::budget::budget_prompt(system);
-        let user = crate::budget::budget_prompt(user);
+        let history = recent_messages(messages);
 
         // ── Cost circuit breaker: hard stop when a spend ceiling is hit ──
         // Dedup/cadence reduce calls but don't cap absolute spend. This does:
@@ -184,7 +196,8 @@ impl Provider {
 
             // Idempotency: identical cognition states hash equal — reuse the
             // cached completion instead of paying for the same call again.
-            let hash = crate::budget::prompt_hash(model, &system, &user, max_tokens, temperature);
+            let serialized_history = serde_json::to_string(&history).expect("message strings serialize");
+            let hash = crate::budget::prompt_hash(model, &system, &serialized_history, max_tokens, temperature);
             if let Some(cached) = crate::budget::dedup_lookup(hash) {
                 crate::metrics::record_dedup_hit();
                 tracing::info!("[provider] DeepSeek dedup hit (model={}) — call skipped", model);
@@ -196,7 +209,7 @@ impl Provider {
                 };
             }
 
-            match ds.chat_with_model(model, &system, &user, max_tokens, temperature).await {
+            match ds.chat_messages_with_model(model, &system, &history, max_tokens, temperature).await {
                 Ok((text, usage)) => {
                     crate::budget::dedup_store(hash, &text);
                     tracing::info!(
@@ -217,14 +230,13 @@ impl Provider {
         }
 
         let system = system.as_str();
-        let user = user.as_str();
 
         // Route: simple → local, complex → cloud
         if complexity < self.config.cloud_threshold {
             // Try local first
             if let Some(ref llm) = self.local {
-                match llm.chat(system, user, max_tokens, temperature).await {
-                    Ok(text) => {
+                match llm.chat_messages_with_model(llm.model_name(), system, &history, max_tokens, temperature).await {
+                    Ok((text, _)) => {
                         return GenerateResult {
                             tokens_generated: text.split_whitespace().count() as u32,
                             text,
@@ -256,19 +268,19 @@ impl Provider {
 
         for model_cfg in &models {
             let result = match model_cfg.provider.as_str() {
-                "gemini" => generate_gemini(&model_cfg.api_key, &model_cfg.model, system, user, max_tokens, temperature).await,
-                "anthropic" => generate_anthropic(&model_cfg.api_key, &model_cfg.model, system, user, max_tokens, temperature).await,
+                "gemini" => generate_gemini(&model_cfg.api_key, &model_cfg.model, system, &history, max_tokens, temperature).await,
+                "anthropic" => generate_anthropic(&model_cfg.api_key, &model_cfg.model, system, &history, max_tokens, temperature).await,
                 "openai" => generate_openai_compat(
                     model_cfg.api_url.as_deref().unwrap_or("https://api.openai.com"),
-                    &model_cfg.api_key, &model_cfg.model, system, user, max_tokens, temperature,
+                    &model_cfg.api_key, &model_cfg.model, system, &history, max_tokens, temperature,
                 ).await,
                 "groq" => generate_openai_compat(
                     model_cfg.api_url.as_deref().unwrap_or("https://api.groq.com/openai"),
-                    &model_cfg.api_key, &model_cfg.model, system, user, max_tokens, temperature,
+                    &model_cfg.api_key, &model_cfg.model, system, &history, max_tokens, temperature,
                 ).await,
                 "deepseek" => generate_openai_compat(
                     model_cfg.api_url.as_deref().unwrap_or("https://api.deepseek.com"),
-                    &model_cfg.api_key, &model_cfg.model, system, user, max_tokens, temperature,
+                    &model_cfg.api_key, &model_cfg.model, system, &history, max_tokens, temperature,
                 ).await,
                 other => {
                     tracing::warn!("[provider] Unknown provider: {}", other);
@@ -298,7 +310,7 @@ impl Provider {
 
         // Fallback: local even if complex (better than nothing)
         if let Some(ref llm) = self.local
-            && let Ok(text) = llm.chat(system, user, max_tokens, temperature).await {
+            && let Ok((text, _)) = llm.chat_messages_with_model(llm.model_name(), system, &history, max_tokens, temperature).await {
                 return GenerateResult {
                     tokens_generated: text.split_whitespace().count() as u32,
                     text,
@@ -363,11 +375,17 @@ fn check_rate_limit(provider: &str, model: &str, rpm: u32) -> bool {
 }
 
 /// Call Anthropic Claude API
+fn estimated_prompt_tokens(system: &str, history: &[Message]) -> u64 {
+    (crate::budget::approx_tokens(system) + history.iter()
+        .map(|message| crate::budget::approx_tokens(&message.content))
+        .sum::<usize>()) as u64
+}
+
 async fn generate_anthropic(
     api_key: &str,
     model: &str,
     system: &str,
-    user: &str,
+    history: &[Message],
     max_tokens: Option<u32>,
     temperature: f32,
 ) -> Result<String, String> {
@@ -379,7 +397,7 @@ async fn generate_anthropic(
         "model": model,
         "max_tokens": max_tokens.unwrap_or(1024),
         "system": system,
-        "messages": [{"role": "user", "content": user}],
+        "messages": history,
         "temperature": temperature,
     });
 
@@ -413,7 +431,7 @@ async fn generate_anthropic(
             "No text in Anthropic response".to_string()
         })?;
     let pt = data["usage"]["input_tokens"].as_u64()
-        .unwrap_or_else(|| (crate::budget::approx_tokens(system) + crate::budget::approx_tokens(user)) as u64);
+        .unwrap_or_else(|| estimated_prompt_tokens(system, history));
     let ct = data["usage"]["output_tokens"].as_u64()
         .unwrap_or_else(|| crate::budget::approx_tokens(&text) as u64);
     crate::metrics::record_call(model, pt, ct);
@@ -426,7 +444,7 @@ async fn generate_openai_compat(
     api_key: &str,
     model: &str,
     system: &str,
-    user: &str,
+    history: &[Message],
     max_tokens: Option<u32>,
     temperature: f32,
 ) -> Result<String, String> {
@@ -436,10 +454,7 @@ async fn generate_openai_compat(
 
     let body = serde_json::json!({
         "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
+        "messages": messages_with_system(system, history),
         "max_tokens": max_tokens.unwrap_or(1024),
         "temperature": temperature,
     });
@@ -473,7 +488,7 @@ async fn generate_openai_compat(
             "No content in response".to_string()
         })?;
     let pt = data["usage"]["prompt_tokens"].as_u64()
-        .unwrap_or_else(|| (crate::budget::approx_tokens(system) + crate::budget::approx_tokens(user)) as u64);
+        .unwrap_or_else(|| estimated_prompt_tokens(system, history));
     let ct = data["usage"]["completion_tokens"].as_u64()
         .unwrap_or_else(|| crate::budget::approx_tokens(&text) as u64);
     crate::metrics::record_call(model, pt, ct);
@@ -485,7 +500,7 @@ async fn generate_gemini(
     api_key: &str,
     model: &str,
     system: &str,
-    user: &str,
+    history: &[Message],
     max_tokens: Option<u32>,
     temperature: f32,
 ) -> Result<String, String> {
@@ -502,9 +517,10 @@ async fn generate_gemini(
         "system_instruction": {
             "parts": [{"text": system}]
         },
-        "contents": [{
-            "parts": [{"text": user}]
-        }],
+        "contents": history.iter().map(|message| serde_json::json!({
+            "role": if message.role == "assistant" { "model" } else { "user" },
+            "parts": [{"text": message.content}],
+        })).collect::<Vec<_>>(),
         "generationConfig": {
             "temperature": temperature,
             "maxOutputTokens": max_tokens.unwrap_or(1024),
@@ -543,7 +559,7 @@ async fn generate_gemini(
             "No text in Gemini response".to_string()
         })?;
     let pt = data["usageMetadata"]["promptTokenCount"].as_u64()
-        .unwrap_or_else(|| (crate::budget::approx_tokens(system) + crate::budget::approx_tokens(user)) as u64);
+        .unwrap_or_else(|| estimated_prompt_tokens(system, history));
     let ct = data["usageMetadata"]["candidatesTokenCount"].as_u64()
         .unwrap_or_else(|| crate::budget::approx_tokens(&text) as u64);
     crate::metrics::record_call(model, pt, ct);

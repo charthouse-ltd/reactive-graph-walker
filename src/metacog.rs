@@ -148,11 +148,55 @@ pub enum DiagnosisLabel {
     Caution,
 }
 
+/// Independent learning deltas, with aliases for older critic responses.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct BiasDimensionDeltas {
+    #[serde(alias = "0", deserialize_with = "deserialize_bias_delta")]
+    pub novelty_seeking: f32,
+    #[serde(alias = "1", deserialize_with = "deserialize_bias_delta")]
+    pub contradiction_seeking: f32,
+    #[serde(alias = "2", deserialize_with = "deserialize_bias_delta")]
+    pub experience_reliance: f32,
+    #[serde(alias = "3", deserialize_with = "deserialize_bias_delta")]
+    pub emotional_alignment: f32,
+    #[serde(alias = "4", deserialize_with = "deserialize_bias_delta")]
+    pub cross_domain_curiosity: f32,
+}
+
+fn finite_f32(value: &serde_json::Value) -> Option<f32> {
+    value.as_f64()
+        .filter(|f| f.is_finite() && f.abs() <= f64::from(f32::MAX))
+        .map(|f| f as f32)
+}
+
+fn deserialize_bias_delta<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    Ok(finite_f32(&serde_json::Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
+impl BiasDimensionDeltas {
+    fn apply(self, profiles: &mut [crate::graph::LearnedBias]) {
+        for bias in profiles {
+            for (weight, delta) in [
+                (&mut bias.novelty_seeking, self.novelty_seeking),
+                (&mut bias.contradiction_seeking, self.contradiction_seeking),
+                (&mut bias.experience_reliance, self.experience_reliance),
+                (&mut bias.emotional_alignment, self.emotional_alignment),
+                (&mut bias.cross_domain_curiosity, self.cross_domain_curiosity),
+            ] {
+                if delta.is_finite() && delta != 0.0 {
+                    *weight = (*weight + delta).clamp(0.05, 0.95);
+                }
+            }
+        }
+    }
+}
+
 /// Adjustments to apply to the self-model after critic evaluation.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CriticAdjustment {
     pub plasticity_delta: f32,
-    pub bias_deltas: HashMap<usize, f32>,
+    pub bias_deltas: BiasDimensionDeltas,
     pub attention_deltas: HashMap<String, f32>,
     pub critic_rule_delta: CriticRuleDelta,
     pub spawn_bias_variants: u8,
@@ -555,8 +599,10 @@ pub fn diagnose_session(summary: &WalkSessionSummary, sm: &SelfModel) -> CriticD
             },
         )
     } else if is_stuck {
-        let mut bias_deltas = HashMap::new();
-        for i in 0..6 { bias_deltas.insert(i, 0.15_f32); }
+        let bias_deltas = BiasDimensionDeltas {
+            novelty_seeking: 0.15, contradiction_seeking: 0.15, experience_reliance: 0.15,
+            emotional_alignment: 0.15, cross_domain_curiosity: 0.15,
+        };
         let attention_deltas: HashMap<String, f32> = summary.top_attention.iter()
             .map(|(d, _)| (d.clone(), -0.2))
             .collect();
@@ -579,10 +625,10 @@ pub fn diagnose_session(summary: &WalkSessionSummary, sm: &SelfModel) -> CriticD
             },
         )
     } else if surprise_density < 0.1 && dead_end_ratio > 0.3 {
-        let mut bias_deltas = HashMap::new();
-        bias_deltas.insert(0, 0.1_f32);   // novelty_seeking up
-        bias_deltas.insert(4, 0.1_f32);   // cross_domain_curiosity up
-        bias_deltas.insert(2, -0.05_f32); // experience_reliance down
+        let bias_deltas = BiasDimensionDeltas {
+            novelty_seeking: 0.1, cross_domain_curiosity: 0.1, experience_reliance: -0.05,
+            ..Default::default()
+        };
         (
             DiagnosisLabel::ExploreMore,
             format!("Low surprise ({:.0}%) + high dead ends ({:.0}%) — need broader exploration",
@@ -603,13 +649,11 @@ pub fn diagnose_session(summary: &WalkSessionSummary, sm: &SelfModel) -> CriticD
         )
     } else if surprise_density > 0.4 {
         let novelty_declining = summary.novelty_score < 0.3;
-        let mut bias_deltas = HashMap::new();
-        if novelty_declining {
-            bias_deltas.insert(2, 0.08_f32);  // experience_reliance up
-            bias_deltas.insert(0, -0.05_f32); // novelty_seeking down
+        let bias_deltas = if novelty_declining {
+            BiasDimensionDeltas { experience_reliance: 0.08, novelty_seeking: -0.05, ..Default::default() }
         } else {
-            bias_deltas.insert(1, 0.05_f32);  // contradiction_seeking up
-        }
+            BiasDimensionDeltas { contradiction_seeking: 0.05, ..Default::default() }
+        };
         (
             DiagnosisLabel::Refine,
             format!("High surprise ({:.0}%) — {}", surprise_density * 100.0,
@@ -635,9 +679,9 @@ pub fn diagnose_session(summary: &WalkSessionSummary, sm: &SelfModel) -> CriticD
             },
         )
     } else if wound_activated {
-        let mut bias_deltas = HashMap::new();
-        bias_deltas.insert(0, -0.1_f32); // novelty_seeking down
-        bias_deltas.insert(1, -0.1_f32); // contradiction_seeking down
+        let bias_deltas = BiasDimensionDeltas {
+            novelty_seeking: -0.1, contradiction_seeking: -0.1, ..Default::default()
+        };
         (
             DiagnosisLabel::Caution,
             "Wound activated in active domain — exercise caution".into(),
@@ -716,7 +760,7 @@ fn format_critic_prompt(summary: &WalkSessionSummary, diagnosis: &CriticDiagnosi
          Diagnosis: {:?} — {}\n\
          Algo recommendation: {}\n\n\
          Was this session productive? What should change?\n\
-         Output ONLY JSON: {{\"verdict\":\"...\",\"plasticity_delta\":0.0,\"bias_deltas\":{{\"0\":0.0}},\"attention_deltas\":{{\"domain\":0.0}}}}",
+         Output ONLY JSON: {{\"verdict\":\"...\",\"plasticity_delta\":0.0,\"bias_deltas\":{{\"novelty_seeking\":0.0}},\"attention_deltas\":{{\"domain\":0.0}}}}",
         summary.total_hops, summary.walker_count, summary.surprises, summary.dead_ends,
         domains_str, summary.unique_domains,
         summary.agreement_score * 100.0, summary.novelty_score * 100.0, summary.emotional_resonance,
@@ -732,58 +776,36 @@ fn format_critic_prompt(summary: &WalkSessionSummary, diagnosis: &CriticDiagnosi
 }
 
 /// Parse LLM critic response into structured adjustments.
-fn parse_critic_response(response: &str, fallback: &CriticAdjustment) -> CriticAdjustment {
-    let (Some(start), Some(end)) = (response.find('{'), response.rfind('}')) else {
-        return fallback.clone();
-    };
-    if end < start {
-        return fallback.clone();
+fn parse_critic_response(response: &str, fallback: &CriticAdjustment) -> Option<CriticAdjustment> {
+    let json = response.get(response.find('{')?..=response.rfind('}')?)?;
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let verdict = value.get("verdict").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty());
+    let plasticity = value.get("plasticity_delta").and_then(finite_f32);
+    let bias_deltas: BiasDimensionDeltas = value.get("bias_deltas")
+        .and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let attention_deltas: HashMap<String, f32> = value.get("attention_deltas")
+        .and_then(|v| v.as_object()).into_iter().flatten()
+        .filter_map(|(domain, v)| Some((domain.clone(), finite_f32(v)?))).collect();
+    let critic_rule_delta: CriticRuleDelta = value.get("critic_rule_delta")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .filter(|delta: &CriticRuleDelta| [
+            delta.min_energy, delta.agreement_threshold_autonomous,
+            delta.agreement_threshold_compliant, delta.max_attention_saturation,
+            delta.wound_guard_threshold, delta.wound_confidence_floor,
+        ].into_iter().flatten().all(f32::is_finite))
+        .unwrap_or_default();
+    let spawn_bias_variants = value.get("spawn_bias_variants").and_then(|v| v.as_u64())
+        .unwrap_or_default().min(2) as u8;
+    if verdict.is_none() && plasticity.is_none() && bias_deltas == BiasDimensionDeltas::default()
+        && attention_deltas.is_empty() && critic_rule_delta.is_empty() && spawn_bias_variants == 0
+    {
+        return None;
     }
-    let json_str = &response[start..=end];
-    let finite_f32 = |value: &serde_json::Value| {
-        value.as_f64()
-            .filter(|f| f.is_finite() && f.abs() <= f64::from(f32::MAX))
-            .map(|f| f as f32)
-    };
-
-    match serde_json::from_str::<serde_json::Value>(json_str) {
-        Ok(v) => {
-            let verdict = v.get("verdict").and_then(|s| s.as_str())
-                .unwrap_or(&fallback.verdict).to_string();
-            let plasticity_delta = v.get("plasticity_delta")
-                .and_then(finite_f32).unwrap_or(fallback.plasticity_delta);
-            let bias_deltas: HashMap<usize, f32> = v.get("bias_deltas")
-                .and_then(|o| o.as_object())
-                .map(|obj| obj.iter().filter_map(|(k, val)| {
-                    k.parse::<usize>().ok().and_then(|idx| finite_f32(val).map(|f| (idx, f)))
-                }).collect())
-                .unwrap_or_else(|| fallback.bias_deltas.clone());
-            let attention_deltas: HashMap<String, f32> = v.get("attention_deltas")
-                .and_then(|o| o.as_object())
-                .map(|obj| obj.iter().filter_map(|(k, val)| {
-                    finite_f32(val).map(|f| (k.clone(), f))
-                }).collect())
-                .unwrap_or_else(|| fallback.attention_deltas.clone());
-
-            let critic_rule_delta = v.get("critic_rule_delta")
-                .and_then(|x| serde_json::from_value::<CriticRuleDelta>(x.clone()).ok())
-                .filter(|delta| [
-                    delta.min_energy, delta.agreement_threshold_autonomous,
-                    delta.agreement_threshold_compliant, delta.max_attention_saturation,
-                    delta.wound_guard_threshold, delta.wound_confidence_floor,
-                ].into_iter().flatten().all(f32::is_finite))
-                .unwrap_or_else(|| fallback.critic_rule_delta.clone());
-
-            let spawn_bias_variants = v.get("spawn_bias_variants")
-                .and_then(|n| n.as_u64())
-                .map(|n| n.min(u8::MAX as u64) as u8)
-                .unwrap_or(fallback.spawn_bias_variants);
-
-            CriticAdjustment { plasticity_delta, bias_deltas, attention_deltas,
-                critic_rule_delta, spawn_bias_variants, escalate_to_llm: false, verdict }
-        }
-        Err(_) => fallback.clone(),
-    }
+    Some(CriticAdjustment {
+        verdict: verdict.unwrap_or(&fallback.verdict).to_owned(),
+        plasticity_delta: plasticity.map(|v| v.clamp(-0.3, 0.3)).unwrap_or(fallback.plasticity_delta),
+        bias_deltas, attention_deltas, critic_rule_delta, spawn_bias_variants, escalate_to_llm: false,
+    })
 }
 
 /// Run the algorithmic metacognitive critic on a walk session.
@@ -841,13 +863,12 @@ pub async fn run_llm_critic(
     _summary: &WalkSessionSummary,
     sm: &mut SelfModel,
     llm_response: &str,
-) -> CriticAdjustment {
-    if sm.mode != CognitiveMode::Autonomous {
-        return parse_critic_response(llm_response, &diagnosis.algorithmic_adjustments);
+) -> Option<CriticAdjustment> {
+    if !critic_enabled(sm) {
+        return None;
     }
+    let adjustment = parse_critic_response(llm_response, &diagnosis.algorithmic_adjustments)?;
     sm.critic_sessions_since_llm = 0;
-
-    let adjustment = parse_critic_response(llm_response, &diagnosis.algorithmic_adjustments);
     sm.critic_verdict = adjustment.verdict.clone();
 
     // Apply LLM adjustments (they replace, not add to, algorithmic ones for plasticity)
@@ -855,13 +876,7 @@ pub async fn run_llm_critic(
     sm.plasticity_gate = (sm.plasticity_gate - diagnosis.algorithmic_adjustments.plasticity_delta
         + adjustment.plasticity_delta).clamp(0.05, 0.95);
 
-    for (idx, delta) in &adjustment.bias_deltas {
-        if let Some(bias) = sm.learned_biases.get_mut(*idx) {
-            bias.novelty_seeking = (bias.novelty_seeking + delta).clamp(0.05, 0.95);
-            bias.cross_domain_curiosity = (bias.cross_domain_curiosity + delta * 0.5).clamp(0.05, 0.95);
-            bias.contradiction_seeking = (bias.contradiction_seeking + delta * 0.3).clamp(0.05, 0.95);
-        }
-    }
+    adjustment.bias_deltas.apply(&mut sm.learned_biases);
 
     for (domain, delta) in &adjustment.attention_deltas {
         sm.adjust_attention(domain, *delta);
@@ -876,27 +891,24 @@ pub async fn run_llm_critic(
     )).with_intensity(0.3);
     crate::core::process(signal, sm);
 
-    adjustment
+    Some(adjustment)
 }
 
 /// Build the LLM prompt for the critic from a diagnosis and summary.
 pub fn build_critic_llm_prompt(diagnosis: &CriticDiagnosis, summary: &WalkSessionSummary) -> (String, String) {
-    let system = "You are the agent's metacognitive critic. Evaluate this walk session. Output ONLY a JSON object with: verdict (string), plasticity_delta (float -0.3 to 0.3), bias_deltas (object mapping index string to float), attention_deltas (object mapping domain to float), spawn_bias_variants (int 0..2), critic_rule_delta (object with optional keys: min_energy, agreement_threshold_autonomous, agreement_threshold_compliant, max_attention_saturation, wound_guard_threshold, wound_confidence_floor, phase_order where phase_order is an array of [draft, reflective_pause, critique]). Be concise.".to_string();
+    let system = "You are the agent's metacognitive critic. Evaluate this walk session. Output ONLY a JSON object with: verdict (string), plasticity_delta (float -0.3 to 0.3), bias_deltas (object with dimension names novelty_seeking, contradiction_seeking, experience_reliance, emotional_alignment, cross_domain_curiosity), attention_deltas (object mapping domain to float), spawn_bias_variants (int 0..2), critic_rule_delta (object with optional keys: min_energy, agreement_threshold_autonomous, agreement_threshold_compliant, max_attention_saturation, wound_guard_threshold, wound_confidence_floor, phase_order where phase_order is an array of [draft, reflective_pause, critique]). Be concise.".to_string();
     let user = format_critic_prompt(summary, diagnosis);
     (system, user)
 }
 
 /// Apply critic adjustments to the self-model. Clamps to valid ranges.
 pub fn apply_critic_adjustments(sm: &mut SelfModel, adj: &CriticAdjustment) {
+    if sm.mode != CognitiveMode::Autonomous {
+        return;
+    }
     sm.plasticity_gate = (sm.plasticity_gate + adj.plasticity_delta).clamp(0.05, 0.95);
 
-    for (idx, delta) in &adj.bias_deltas {
-        if let Some(bias) = sm.learned_biases.get_mut(*idx) {
-            bias.novelty_seeking = (bias.novelty_seeking + delta).clamp(0.05, 0.95);
-            bias.cross_domain_curiosity = (bias.cross_domain_curiosity + delta * 0.5).clamp(0.05, 0.95);
-            bias.contradiction_seeking = (bias.contradiction_seeking + delta * 0.3).clamp(0.05, 0.95);
-        }
-    }
+    adj.bias_deltas.apply(&mut sm.learned_biases);
 
     for (domain, delta) in &adj.attention_deltas {
         sm.adjust_attention(domain, *delta);
@@ -906,8 +918,8 @@ pub fn apply_critic_adjustments(sm: &mut SelfModel, adj: &CriticAdjustment) {
     spawn_bias_variants(sm, adj.spawn_bias_variants);
 
     let signal = Signal::new("critic_adjustment", &format!(
-        "Critic: {} (plasticity {:.2}, {} bias changes, {} attn changes)",
-        adj.verdict, sm.plasticity_gate, adj.bias_deltas.len(), adj.attention_deltas.len(),
+        "Critic: {} (plasticity {:.2}, {} attention changes)",
+        adj.verdict, sm.plasticity_gate, adj.attention_deltas.len(),
     )).with_intensity(0.3);
     crate::core::process(signal, sm);
 }
@@ -1446,12 +1458,10 @@ fn enqueue_rule_proposal(sm: &mut SelfModel, proposal: PendingRuleProposal) {
     }
 }
 
-/// Route a critic rule delta. At Stage 2 (trials_live) it is ENQUEUED ONLY — never applied
-/// directly. Below that it applies exactly as before (flag-off parity) and, in Autonomous mode,
-/// a shadow proposal is enqueued so the dream loop can log would-accept. Compliant: apply as
-/// before, enqueue nothing. Empty deltas are a no-op either way.
+/// Route a nonempty Autonomous critic rule delta. Live trials queue the change for evaluation.
+/// Earlier stages apply it immediately and record a shadow proposal for the dream loop.
 pub fn route_rule_delta(sm: &mut SelfModel, delta: &CriticRuleDelta, reason: &str) {
-    if delta.is_empty() {
+    if sm.mode != CognitiveMode::Autonomous || delta.is_empty() {
         return;
     }
     let base = RuleConfigSnapshot::of(sm);
@@ -1467,15 +1477,13 @@ pub fn route_rule_delta(sm: &mut SelfModel, delta: &CriticRuleDelta, reason: &st
         return;
     }
     apply_rule_delta(sm, delta);
-    if sm.mode == CognitiveMode::Autonomous {
-        enqueue_rule_proposal(sm, PendingRuleProposal {
-            delta: delta.clone(),
-            reason: reason.to_string(),
-            created_at: crate::core::now(),
-            base,
-            applied_directly: true,
-        });
-    }
+    enqueue_rule_proposal(sm, PendingRuleProposal {
+        delta: delta.clone(),
+        reason: reason.to_string(),
+        created_at: crate::core::now(),
+        base,
+        applied_directly: true,
+    });
 }
 
 /// Pure replay of one walk's metacognitive decision under a rule config: the same draft,
@@ -2010,6 +2018,13 @@ mod tests {
             ranked_nodes: Vec::new(),
             context_chains: Vec::new(),
             telemetry: Default::default(),
+        derived_mood: String::new(),
+        mood_valence: 0.0,
+        mood_arousal: crate::core::BASELINE_AROUSAL,
+        rpe_momentum: 0.0,
+        affect_valence: 0.0,
+        affect_arousal: crate::core::BASELINE_AROUSAL,
+        affect_energy: crate::core::BASELINE_ENERGY,
         }
     }
 
@@ -2160,7 +2175,7 @@ mod tests {
         assert!(diagnosis.surprise_density < 0.1);
         assert!(diagnosis.dead_end_ratio > 0.3);
         assert!(diagnosis.algorithmic_adjustments.plasticity_delta > 0.0);
-        assert!(diagnosis.algorithmic_adjustments.bias_deltas.contains_key(&0)); // novelty_seeking
+        assert!(diagnosis.algorithmic_adjustments.bias_deltas.novelty_seeking > 0.0);
         assert!(diagnosis.algorithmic_adjustments.escalate_to_llm);
     }
 
@@ -2232,9 +2247,7 @@ mod tests {
         assert_eq!(diagnosis.primary_diagnosis, DiagnosisLabel::Caution);
         assert!(diagnosis.wound_activated);
         // Should reduce exploration biases
-        if let Some(delta) = diagnosis.algorithmic_adjustments.bias_deltas.get(&0) {
-            assert!(*delta < 0.0, "Novelty seeking should decrease for caution");
-        }
+        assert!(diagnosis.algorithmic_adjustments.bias_deltas.novelty_seeking < 0.0);
     }
 
     #[test]
@@ -2329,21 +2342,19 @@ mod tests {
     #[test]
     fn test_apply_critic_adjustments_bias_weights() {
         let mut sm = test_sm();
-        let mut bias_deltas = HashMap::new();
-        bias_deltas.insert(0, 0.15_f32); // novelty_seeking
-
+        let before = sm.learned_biases.clone();
         let adj = CriticAdjustment {
-            bias_deltas,
+            bias_deltas: BiasDimensionDeltas { novelty_seeking: 0.15, emotional_alignment: 2.0, ..Default::default() },
             ..Default::default()
         };
-
-        let before = sm.learned_biases[0].novelty_seeking;
         apply_critic_adjustments(&mut sm, &adj);
-        let after = sm.learned_biases[0].novelty_seeking;
-
-        assert!(after > before, "Bias 0 novelty_seeking should increase");
-        // Cross-domain curiosity should also increase (coupled)
-        assert!(sm.learned_biases[0].cross_domain_curiosity > 0.3);
+        for (after, before) in sm.learned_biases.iter().zip(before) {
+            assert!((after.novelty_seeking - before.novelty_seeking - 0.15).abs() < 1e-6);
+            assert_eq!(after.emotional_alignment, 0.95);
+            assert_eq!(after.cross_domain_curiosity, before.cross_domain_curiosity);
+            assert_eq!(after.experience_reliance, before.experience_reliance);
+            assert_eq!(after.contradiction_seeking, before.contradiction_seeking);
+        }
     }
 
     #[test]
@@ -2409,13 +2420,14 @@ mod tests {
     #[test]
     fn test_parse_critic_response_valid_json() {
         let fallback = CriticAdjustment::default();
-        let response = r#"{"verdict": "Good session", "plasticity_delta": 0.1, "bias_deltas": {"0": 0.05}, "attention_deltas": {"markets": -0.1}}"#;
+        let response = r#"{"verdict": "Good session", "plasticity_delta": 0.1, "bias_deltas": {"0": 0.05, "experience_reliance": 0.07}, "attention_deltas": {"markets": -0.1}}"#;
 
-        let adj = parse_critic_response(response, &fallback);
+        let adj = parse_critic_response(response, &fallback).unwrap();
 
         assert_eq!(adj.verdict, "Good session");
         assert!((adj.plasticity_delta - 0.1).abs() < 0.01);
-        assert!((adj.bias_deltas.get(&0).unwrap() - 0.05).abs() < 0.01);
+        assert!((adj.bias_deltas.novelty_seeking - 0.05).abs() < 0.01);
+        assert_eq!(adj.bias_deltas.experience_reliance, 0.07);
         assert!((adj.attention_deltas.get("markets").unwrap() + 0.1).abs() < 0.01);
     }
 
@@ -2424,7 +2436,7 @@ mod tests {
         let fallback = CriticAdjustment::default();
         let response = "```json\n{\"verdict\": \"ok\", \"plasticity_delta\": 0.0}\n```";
 
-        let adj = parse_critic_response(response, &fallback);
+        let adj = parse_critic_response(response, &fallback).unwrap();
 
         assert_eq!(adj.verdict, "ok");
     }
@@ -2438,21 +2450,20 @@ mod tests {
         };
         let response = "not json at all";
 
-        let adj = parse_critic_response(response, &fallback);
-
-        assert_eq!(adj.verdict, "fallback verdict");
-        assert!((adj.plasticity_delta - 0.05).abs() < 0.01);
+        for invalid in [response, "", "{}"] {
+            assert!(parse_critic_response(invalid, &fallback).is_none());
+        }
     }
 
     #[test]
     fn parser_falls_back_for_reversed_braces_and_ignores_out_of_range_float_casts() {
         let fallback = CriticAdjustment { plasticity_delta: 0.05, ..Default::default() };
-        assert_eq!(parse_critic_response("} {", &fallback).plasticity_delta, 0.05);
+        assert!(parse_critic_response("} {", &fallback).is_none());
         let response = r#"{"plasticity_delta":1e100,"bias_deltas":{"0":1e100,"1":0.1},
             "attention_deltas":{"fallback":-1e100,"valid":4}}"#;
-        let adjustment = parse_critic_response(response, &fallback);
+        let adjustment = parse_critic_response(response, &fallback).unwrap();
         assert_eq!(adjustment.plasticity_delta, 0.05);
-        assert_eq!(adjustment.bias_deltas, HashMap::from([(1, 0.1)]));
+        assert_eq!(adjustment.bias_deltas, BiasDimensionDeltas { contradiction_seeking: 0.1, ..Default::default() });
         assert_eq!(adjustment.attention_deltas, HashMap::from([("valid".into(), 4.0)]));
     }
 
@@ -2461,9 +2472,7 @@ mod tests {
         let fallback = CriticAdjustment::default();
         let response = "no braces here";
 
-        let adj = parse_critic_response(response, &fallback);
-
-        assert_eq!(adj.plasticity_delta, 0.0);
+        assert!(parse_critic_response(response, &fallback).is_none());
     }
 
     // ── record_audience_output ───────────────────────────────────
@@ -3524,9 +3533,8 @@ pub fn critic_enabled(sm: &SelfModel) -> bool {
 }
 
 fn critic_application_allowed(sm: &SelfModel, explicitly_enabled: bool) -> bool {
-    explicitly_enabled
-        || (sm.mode == CognitiveMode::Autonomous
-            && matches!(sm.self_mod_stage, SelfModStage::SelectionLive | SelfModStage::RuleTrialsLive))
+    sm.mode == CognitiveMode::Autonomous && (explicitly_enabled
+        || matches!(sm.self_mod_stage, SelfModStage::SelectionLive | SelfModStage::RuleTrialsLive))
 }
 
 #[cfg(test)]
@@ -3539,7 +3547,7 @@ mod critic_gate_tests {
             sm.mode = mode.clone();
             for stage in [SelfModStage::Observability, SelfModStage::SelectionLive, SelfModStage::RuleTrialsLive] {
                 sm.self_mod_stage = stage;
-                assert!(critic_application_allowed(&sm, true));
+                assert_eq!(critic_application_allowed(&sm, true), mode == CognitiveMode::Autonomous);
                 assert_eq!(critic_application_allowed(&sm, false),
                     mode == CognitiveMode::Autonomous && stage != SelfModStage::Observability);
             }

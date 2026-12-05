@@ -238,6 +238,17 @@ pub(crate) fn signal_needs_embedding(signal: &Signal) -> bool {
         && !matches!(signal.kind.trim(), "walk_step" | "surprise")
 }
 
+pub const BASELINE_VALENCE: f32 = 0.08;
+pub const BASELINE_AROUSAL: f32 = 0.25;
+pub const BASELINE_ENERGY: f32 = 0.70;
+pub const TAU_PHASIC_SECS: f64 = 600.0;
+pub const TAU_MOOD_SECS: f64 = 21_600.0;
+pub const TAU_ENERGY_SECS: f64 = 3_600.0;
+pub const NEGATIVITY_ASYMMETRY: f32 = 1.25;
+
+fn default_baseline_valence() -> f32 { BASELINE_VALENCE }
+fn default_baseline_arousal() -> f32 { BASELINE_AROUSAL }
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct SelfModel {
     #[serde(default)]
@@ -260,6 +271,19 @@ pub struct SelfModel {
     pub valence: f32,     // -1 to 1: overall feeling
     pub arousal: f32,     // 0 to 1: activation level
     pub energy: f32,      // 0 to 1: capacity remaining
+
+    #[serde(default = "default_baseline_valence")]
+    pub mood_valence: f32,
+    #[serde(default = "default_baseline_arousal")]
+    pub mood_arousal: f32,
+    #[serde(default)]
+    pub phasic_valence: f32,
+    #[serde(default)]
+    pub phasic_arousal: f32,
+    #[serde(default)]
+    pub rpe_momentum: f32,
+    #[serde(default)]
+    pub last_affect_update_at: f64,
 
     // ── What I'm doing (present moment) ──
     pub current_focus: String,
@@ -328,6 +352,12 @@ pub struct SelfModel {
     pub last_walk_domain_sequence: Vec<String>,
     /// Last time a new belief was formed
     pub last_belief_formed: f64,
+    #[serde(default)]
+    pub last_structural_notice_at: HashMap<String, f64>,
+    #[serde(default)]
+    pub last_pattern_decay_at: f64,
+    #[serde(default)]
+    pub last_belief_decay_at: f64,
 
     // ── Predictive Coding ──
     /// Active predictions: what the system expects to happen next
@@ -563,6 +593,158 @@ const WORKING_MEMORY_SLOTS: usize = 5;
 const PREDICTION_MAX_AGE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
 impl SelfModel {
+    pub fn sync_affect_from_legacy(&mut self) {
+        self.mood_valence = self.valence.clamp(-0.80, 0.80);
+        self.phasic_valence = (self.valence - self.mood_valence).clamp(-0.60, 0.60);
+        self.mood_arousal = self.arousal.clamp(0.10, 0.85);
+        self.phasic_arousal = (self.arousal - self.mood_arousal).clamp(-0.30, 0.60);
+    }
+
+    pub(crate) fn initialize_walk_emotion(&mut self, emotion: &crate::graph::EmotionalState) {
+        if self.mode == CognitiveMode::Autonomous && emotion.is_finite() {
+            self.valence = emotion.valence;
+            self.arousal = emotion.arousal;
+            self.energy = emotion.energy;
+            self.sync_affect_from_legacy();
+            self.recompose_affect();
+        }
+    }
+
+    pub fn recompose_affect(&mut self) {
+        self.mood_valence = self.mood_valence.clamp(-0.80, 0.80);
+        self.mood_arousal = self.mood_arousal.clamp(0.10, 0.85);
+        self.phasic_valence = self.phasic_valence.clamp(-0.60, 0.60);
+        self.phasic_arousal = self.phasic_arousal.clamp(-0.30, 0.60);
+        self.rpe_momentum = self.rpe_momentum.clamp(-1.0, 1.0);
+        self.valence = (self.mood_valence + self.phasic_valence).clamp(-1.0, 1.0);
+        self.arousal = (self.mood_arousal + self.phasic_arousal).clamp(0.0, 1.0);
+        self.energy = self.energy.clamp(0.0, 1.0);
+    }
+
+    pub fn relax_affect(&mut self, now_ts: f64) {
+        if self.mode != CognitiveMode::Autonomous || !now_ts.is_finite() {
+            return;
+        }
+        if self.last_affect_update_at <= 0.0 || !self.last_affect_update_at.is_finite() {
+            self.sync_affect_from_legacy();
+            self.last_affect_update_at = now_ts;
+            return;
+        }
+        let dt = (now_ts - self.last_affect_update_at).clamp(0.0, 86_400.0);
+        if dt == 0.0 {
+            return;
+        }
+        self.last_affect_update_at = now_ts;
+        let phasic_decay = (-dt / TAU_PHASIC_SECS).exp() as f32;
+        let mood_decay = (-dt / TAU_MOOD_SECS).exp() as f32;
+        let energy_decay = (-dt / TAU_ENERGY_SECS).exp() as f32;
+        self.phasic_valence *= phasic_decay;
+        self.phasic_arousal *= phasic_decay;
+        self.rpe_momentum *= mood_decay;
+        self.mood_valence = BASELINE_VALENCE + (self.mood_valence - BASELINE_VALENCE) * mood_decay;
+        self.mood_arousal = BASELINE_AROUSAL + (self.mood_arousal - BASELINE_AROUSAL) * mood_decay;
+        self.energy = BASELINE_ENERGY + (self.energy - BASELINE_ENERGY) * energy_decay;
+        self.recompose_affect();
+    }
+
+    pub fn apply_affective_event(&mut self, target_valence: f32, arousal_impulse: f32, weight: f32, now_ts: f64) {
+        if self.mode != CognitiveMode::Autonomous
+            || !target_valence.is_finite() || !arousal_impulse.is_finite() || !weight.is_finite()
+        {
+            return;
+        }
+        self.relax_affect(now_ts);
+        let target = target_valence.clamp(-1.0, 1.0);
+        let error = target - self.mood_valence;
+        let error = if error < 0.0 { error * NEGATIVITY_ASYMMETRY } else { error };
+        let valence_damping = (1.0 - self.mood_valence.abs() / 0.85).max(0.15);
+        self.phasic_valence += (target - self.valence) * (0.20 * weight).clamp(0.0, 0.35);
+        self.rpe_momentum = (0.82 * self.rpe_momentum + error * (0.18 * weight)).clamp(-1.0, 1.0);
+        self.mood_valence += (0.04 * error * weight + 0.02 * self.rpe_momentum * weight) * valence_damping;
+        self.apply_arousal_impulse(arousal_impulse, weight);
+        self.recompose_affect();
+    }
+
+    fn apply_arousal_impulse(&mut self, impulse: f32, weight: f32) {
+        let damping = (1.0 - (self.arousal - BASELINE_AROUSAL).max(0.0) / 0.75).max(0.10);
+        let delta = impulse * weight * if impulse > 0.0 { damping } else { 1.0 };
+        self.phasic_arousal += delta;
+        self.mood_arousal += delta * 0.12;
+    }
+
+    pub fn derived_mood(&self) -> &'static str {
+        if self.energy < 0.25 {
+            return "weary";
+        }
+        match (self.valence, self.arousal) {
+            (v, a) if v >= 0.25 && a >= 0.62 => "energized",
+            (v, a) if v >= 0.18 && a >= 0.35 => "curious",
+            (v, a) if v >= 0.22 && a < 0.35 => "serene",
+            (v, a) if v <= -0.22 && a >= 0.62 => "wired",
+            (v, a) if v <= -0.15 && a >= 0.38 => "restless",
+            (v, a) if v <= -0.20 && a < 0.38 => "melancholic",
+            (_, a) if a >= 0.55 => "wired",
+            (_, a) if a < 0.28 => "contemplative",
+            _ => "centered",
+        }
+    }
+
+    pub(crate) fn emotional_state(&self) -> crate::graph::EmotionalState {
+        crate::graph::EmotionalState { valence: self.valence, arousal: self.arousal, energy: self.energy }
+    }
+
+    fn update_signal_affect(&mut self, signal: &Signal, now: f64) {
+        let intensity = signal.intensity;
+        let number = |key| signal.meta.get(key).and_then(|v| v.as_f64())
+            .map(|v| v as f32).filter(|v| v.is_finite());
+        if matches!(signal.kind.as_str(), "walk_step" | "surprise")
+            && let (Some(valence), Some(arousal), Some(charge), Some(weight)) = (
+                number("node_valence"), number("node_arousal"),
+                number("edge_charge"), number("reinstatement_weight"),
+            )
+        {
+            let target = (0.7 * valence + 0.3 * charge).clamp(-1.0, 1.0);
+            let impulse = (arousal - BASELINE_AROUSAL) * 0.25 + charge.abs() * 0.08;
+            if weight > 0.0 && (target.abs() > 0.02 || impulse.abs() > 0.02) {
+                self.apply_affective_event(target, impulse, weight, now);
+            }
+        }
+        match signal.kind.as_str() {
+            "success" | "reward" | "tool_success" | "affordance" => {
+                self.apply_affective_event(0.65, -0.06 * intensity, intensity, now);
+                let competence = self.competencies.entry(signal.domain.clone()).or_default();
+                *competence = (*competence + 0.05).min(1.0);
+            }
+            "failure" | "pain" | "friction" => {
+                self.apply_affective_event(-0.65, 0.12 * intensity, intensity, now);
+                if signal.kind != "friction" {
+                    let wound = self.wounds.entry(signal.domain.clone()).or_default();
+                    *wound = (*wound + 0.10).min(1.0);
+                }
+            }
+            "prediction_error" => {
+                self.apply_affective_event(-0.35, 0.16 * intensity, intensity, now);
+                self.plasticity_gate = (self.plasticity_gate + 0.15).min(1.0);
+            }
+            "surprise" | "novelty" => {
+                self.apply_affective_event(self.mood_valence + 0.15, 0.10 * intensity, intensity, now);
+            }
+            "external" => {
+                let weight = (0.35 * intensity).clamp(0.05, 0.45);
+                let impulse = (number("semantic_surprise").unwrap_or(0.0) - 0.35).max(0.0) * 0.25;
+                if let Some(valence) = number("valence") {
+                    self.apply_affective_event(valence, impulse, weight, now);
+                } else {
+                    self.apply_arousal_impulse(impulse, weight);
+                    self.recompose_affect();
+                }
+                self.energy = (self.energy - 0.002).max(0.0);
+            }
+            "dead_end" => self.apply_affective_event(-0.20, 0.04, 0.25, now),
+            _ => {}
+        }
+    }
+
     pub(crate) fn adjust_attention(&mut self, domain: &str, delta: f32) {
         if cognitive_domain(domain) && delta.is_finite() {
             let count = self.attention_patterns.entry(domain.trim().to_owned()).or_default();
@@ -601,9 +783,15 @@ impl SelfModel {
             attention_patterns: HashMap::new(),
             competencies: HashMap::new(),
             wounds: HashMap::new(),
-            valence: 0.0,
-            arousal: 0.3,
-            energy: 0.7,
+            valence: BASELINE_VALENCE,
+            arousal: BASELINE_AROUSAL,
+            energy: BASELINE_ENERGY,
+            mood_valence: BASELINE_VALENCE,
+            mood_arousal: BASELINE_AROUSAL,
+            phasic_valence: 0.0,
+            phasic_arousal: 0.0,
+            rpe_momentum: 0.0,
+            last_affect_update_at: 0.0,
             current_focus: String::new(),
             focus_intensity: 0.0,
             last_signal: String::new(),
@@ -627,6 +815,9 @@ impl SelfModel {
             consecutive_repetitions: 0,
             last_walk_domain_sequence: Vec::new(),
             last_belief_formed: 0.0,
+            last_structural_notice_at: HashMap::new(),
+            last_pattern_decay_at: 0.0,
+            last_belief_decay_at: 0.0,
             predictions: HashMap::new(),
             last_prediction_error: 0.0,
             predictions_made_total: 0,
@@ -634,7 +825,7 @@ impl SelfModel {
             abandoned_question_hashes: Vec::new(),
             working_memory: VecDeque::new(),
             plasticity_gate: 0.5,
-            learned_biases: vec![crate::graph::LearnedBias::default(); 6],
+            learned_biases: crate::graph::LearnedBias::initial_profiles(),
             last_critic_run: 0.0,
             critic_diagnosis: String::new(),
             critic_verdict: String::new(),
@@ -745,13 +936,15 @@ pub(crate) fn process_with_embedding(
     self_model: &mut SelfModel,
     embedding: Option<Vec<f32>>,
 ) -> (Signal, Option<Noticing>) {
-    let before = snapshot(self_model);
+    let now = now();
+    self_model.relax_affect(now);
+    let before = snapshot(self_model, now);
     let belief_evidence = !signal_is_internal_plumbing(&signal.kind) && cognitive_domain(&signal.domain);
 
     // ── 1. The self-model OBSERVES the incoming signal ──
     self_model.total_signals_processed += 1;
     self_model.last_signal = format!("{}:{}", signal.kind, safe_truncate(&signal.content, 60));
-    self_model.uptime = now() - self_model.started_at;
+    self_model.uptime = now - self_model.started_at;
 
     // Track attention patterns (what do I keep thinking about?)
     if belief_evidence {
@@ -815,8 +1008,6 @@ pub(crate) fn process_with_embedding(
     }
 
     // ── Structural tracking: the system tracks its own architecture ──
-    let now = now();
-
     // Track which modules are producing signals
     let source_module = signal.kind.split('_').next().unwrap_or(&signal.kind).to_string();
     *self_model.signals_by_source.entry(source_module).or_insert(0) += 1;
@@ -905,61 +1096,7 @@ pub(crate) fn process_with_embedding(
 
     // ── 3. The signal CHANGES the self-model ──
     if self_model.mode == CognitiveMode::Autonomous {
-        // Emotional update from signal
-        let emotional_impact = signal.intensity * 0.1;
-        match signal.kind.as_str() {
-            "success" | "reward" => {
-                self_model.valence = (self_model.valence + emotional_impact).min(1.0);
-                self_model.arousal = (self_model.arousal - emotional_impact * 0.3).max(0.0);
-                // Build competence
-                let comp = self_model.competencies.entry(signal.domain.clone()).or_insert(0.0);
-                *comp = (*comp + 0.05).min(1.0);
-            }
-            "failure" | "pain" => {
-                self_model.valence = (self_model.valence - emotional_impact).max(-1.0);
-                self_model.arousal = (self_model.arousal + emotional_impact * 0.5).min(1.0);
-                // Accumulate wound
-                let wound = self_model.wounds.entry(signal.domain.clone()).or_insert(0.0);
-                *wound = (*wound + 0.1).min(1.0);
-            }
-            "surprise" | "novelty" => {
-                self_model.arousal = (self_model.arousal + emotional_impact * 0.7).min(1.0);
-            }
-            "prediction_error" => {
-                // Prediction error: high arousal + plasticity spike
-                self_model.arousal = (self_model.arousal + emotional_impact * 1.0).min(1.0);
-                self_model.plasticity_gate = (self_model.plasticity_gate + 0.15).min(1.0);
-            }
-            // Internally-emitted feeling signals. friction.rs/the tool layer use
-            // these kinds (not the literal "failure"/"success" above), so without
-            // these arms valence had NO runtime driver and stayed frozen at 0.0.
-            // The capability-specific wound is tracked in friction.rs; here we move
-            // global affect so outcomes actually shift mood.
-            "friction" => {
-                self_model.valence = (self_model.valence - emotional_impact).max(-1.0);
-                self_model.arousal = (self_model.arousal + emotional_impact * 0.5).min(1.0);
-            }
-            "tool_success" | "affordance" => {
-                self_model.valence = (self_model.valence + emotional_impact).min(1.0);
-                self_model.arousal = (self_model.arousal - emotional_impact * 0.3).max(0.0);
-            }
-            _ => {
-                // Generic signal — mild arousal from activity
-                self_model.arousal = (self_model.arousal + emotional_impact * 0.1).min(1.0);
-            }
-        }
-
-        // Energy cost of processing
-        self_model.energy = (self_model.energy - 0.001).max(0.0);
-
-        // Decay toward baseline
-        self_model.valence *= 0.999;
-        self_model.arousal *= 0.998;
-        // Homeostatic recovery toward baseline 0.7. Gain raised 0.0001 -> 0.01 so the
-        // per-signal drain (-0.001 above) no longer floors energy at 0: the equilibrium
-        // moves from negative to ~0.6 ((0.7-e)*0.01 == 0.001 at e=0.6). Was pinning
-        // energy at ~0 under steady ingest, starving the awake/selection loop.
-        self_model.energy = self_model.energy + (0.7 - self_model.energy) * 0.01;
+        self_model.update_signal_affect(&signal, now);
 
         // Decay attention patterns (what I DON'T keep thinking about fades)
         for v in self_model.attention_patterns.values_mut() {
@@ -1003,7 +1140,8 @@ pub(crate) fn process_with_embedding(
     }
 
     // ── 4. NOTICE what changed ──
-    let noticing = notice(self_model, &before, &signal);
+    let noticing = notice(self_model, &before, &signal, now);
+    let mut trigger_domain = None;
 
     if let Some(ref n) = noticing {
         self_model.total_noticings += 1;
@@ -1012,18 +1150,26 @@ pub(crate) fn process_with_embedding(
         if self_model.mode == CognitiveMode::Autonomous {
             // Autonomous: noticings accumulate → patterns → beliefs
             let mut evidence = n.clone();
-            evidence.domain = if belief_evidence { signal.domain.trim().to_owned() } else { String::new() };
+            if structural_noticing(&n.kind) {
+                if cooldown_noticing(&n.kind) {
+                    self_model.record_structural_notice(&n.kind, now);
+                }
+            } else if belief_evidence {
+                evidence.domain = signal.domain.trim().to_owned();
+                trigger_domain = Some(signal.domain.trim());
+            } else {
+                evidence.domain.clear();
+            }
             self_model.noticings.push(evidence);
-
             self_model.cap_noticings();
-
-            // Check for emergent patterns
-            if belief_evidence { detect_patterns(self_model); }
         }
         // Compliant: I notice, but noticings don't accumulate into
         // patterns or beliefs. No opinion formation. No drift.
     }
 
+    if self_model.mode == CognitiveMode::Autonomous {
+        detect_patterns(self_model, trigger_domain, now);
+    }
     (output, noticing)
 }
 
@@ -1034,42 +1180,63 @@ struct Snapshot {
     arousal: f32,
     energy: f32,
     focus: String,
-    #[allow(dead_code)] // Preserve captured snapshot data without changing observation behavior.
-    focus_intensity: f32,
-    #[allow(dead_code)] // Preserve captured snapshot data without changing observation behavior.
-    top_attention: Option<(String, f32)>,
-    #[allow(dead_code)] // Preserve captured snapshot data without changing observation behavior.
-    dead_ends_total: u32,
+    obsession: Option<String>,
+    repetitions: u32,
+    stagnating: bool,
     surprise_count: u32,
-    #[allow(dead_code)] // Preserve captured snapshot data without changing observation behavior.
-    last_belief_formed: f64,
 }
 
-fn snapshot(sm: &SelfModel) -> Snapshot {
-    let top = sm.attention_patterns
-        .iter()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(k, v)| (k.clone(), *v));
+fn dominant_attention(sm: &SelfModel) -> Option<(&str, f32)> {
+    let (domain, &count) = sm.attention_patterns.iter()
+        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(a.0)))?;
+    let share = count / sm.attention_patterns.values().sum::<f32>();
+    (count > 5.0 && share > 0.6).then_some((domain.as_str(), share))
+}
 
-    let dead_ends_total: u32 = sm.dead_ends_by_domain.values().sum();
+fn belief_stagnating(sm: &SelfModel, now: f64) -> bool {
+    sm.last_belief_formed > 0.0 && now - sm.last_belief_formed > 3600.0 && sm.total_signals_processed > 100
+}
 
+fn snapshot(sm: &SelfModel, now: f64) -> Snapshot {
     Snapshot {
         valence: sm.valence,
         arousal: sm.arousal,
         energy: sm.energy,
         focus: sm.current_focus.clone(),
-        focus_intensity: sm.focus_intensity,
-        top_attention: top,
-        dead_ends_total,
+        obsession: dominant_attention(sm).map(|(domain, _)| domain.to_owned()),
+        repetitions: sm.consecutive_repetitions,
+        stagnating: belief_stagnating(sm, now),
         surprise_count: sm.surprise_count,
-        last_belief_formed: sm.last_belief_formed,
     }
 }
 
-/// Notice what changed. This is self-awareness — the system
-/// observing its own state transitions.
-fn notice(sm: &SelfModel, before: &Snapshot, signal: &Signal) -> Option<Noticing> {
-    let now = now();
+fn cooldown_noticing(kind: &str) -> bool {
+    matches!(kind, "obsession" | "dead_end_cluster" | "signal_poverty" | "cognitive_loop" | "belief_stagnation")
+}
+
+fn structural_noticing(kind: &str) -> bool {
+    cooldown_noticing(kind) || matches!(kind, "surprise_density" | "exhaustion")
+}
+
+impl SelfModel {
+    pub(crate) fn record_structural_notice(&mut self, kind: &str, now: f64) {
+        let last = self.last_structural_notice_at.entry(kind.to_owned()).or_default();
+        *last = last.max(now);
+        while self.last_structural_notice_at.len() > 32 {
+            if let Some(oldest) = self.last_structural_notice_at.iter()
+                .min_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                .map(|(kind, _)| kind.clone())
+            {
+                self.last_structural_notice_at.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn notice(sm: &SelfModel, before: &Snapshot, signal: &Signal, now: f64) -> Option<Noticing> {
+    let due = |kind, crossed| {
+        crossed || sm.last_structural_notice_at.get(kind).is_none_or(|last| now - last >= 1800.0)
+    };
 
     // Large emotional shift
     let valence_delta = (sm.valence - before.valence).abs();
@@ -1101,23 +1268,18 @@ fn notice(sm: &SelfModel, before: &Snapshot, signal: &Signal) -> Option<Noticing
     }
 
     // Obsession detection (one domain dominating attention)
-    if let Some((ref domain, count)) = sm.attention_patterns
-        .iter()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(k, v)| (k.clone(), *v))
+    if let Some((domain, share)) = dominant_attention(sm)
+        && due("obsession", before.obsession.as_deref() != Some(domain))
     {
-        let total: f32 = sm.attention_patterns.values().sum();
-        if total > 0.0 && count / total > 0.6 && count > 5.0 {
-            return Some(Noticing {
-                kind: "obsession".into(),
-                observation: format!("I keep coming back to {} — it's taking {}% of my attention",
-                    domain, (count / total * 100.0) as u32),
-                domain: domain.clone(),
-                significance: count / total,
-                valence: 0.0,
-                timestamp: now,
-            });
-        }
+        return Some(Noticing {
+            kind: "obsession".into(),
+            observation: format!("I keep coming back to {} — it's taking {}% of my attention",
+                domain, (share * 100.0) as u32),
+            domain: domain.to_owned(),
+            significance: share,
+            valence: 0.0,
+            timestamp: now,
+        });
     }
 
     // Wound activation (signal in a domain that hurts)
@@ -1163,17 +1325,20 @@ fn notice(sm: &SelfModel, before: &Snapshot, signal: &Signal) -> Option<Noticing
     // These noticings enable RGW to detect and fix its own gaps.
 
     // Dead end cluster: multiple dead ends in same domain = knowledge gap
-    for (domain, &count) in &sm.dead_ends_by_domain {
-        if count >= 3 {
-            return Some(Noticing {
-                kind: "dead_end_cluster".into(),
-                observation: format!("I keep hitting dead ends in '{}' — {} times. There's a knowledge gap here.", domain, count),
-                domain: domain.clone(),
-                significance: (count as f32 * 0.15).min(1.0),
-                valence: -0.2,
-                timestamp: now,
-            });
-        }
+    let crossed_dead_end = |domain: &str, count| signal.kind == "dead_end" && signal.domain == domain && count == 3;
+    if let Some((domain, &count)) = sm.dead_ends_by_domain.iter()
+        .filter(|(domain, count)| **count >= 3 && due("dead_end_cluster", crossed_dead_end(domain, **count)))
+        .max_by(|a, b| crossed_dead_end(a.0, *a.1).cmp(&crossed_dead_end(b.0, *b.1))
+            .then_with(|| a.1.cmp(b.1)).then_with(|| b.0.cmp(a.0)))
+    {
+        return Some(Noticing {
+            kind: "dead_end_cluster".into(),
+            observation: format!("I keep hitting dead ends in '{}' — {} times. There's a knowledge gap here.", domain, count),
+            domain: domain.clone(),
+            significance: (count as f32 * 0.15).min(1.0),
+            valence: -0.2,
+            timestamp: now,
+        });
     }
 
     // Surprise density: many cross-domain surprises = graph rewiring
@@ -1189,7 +1354,7 @@ fn notice(sm: &SelfModel, before: &Snapshot, signal: &Signal) -> Option<Noticing
     }
 
     // Cognitive loop: same walk path repeating = stuck
-    if sm.consecutive_repetitions >= 4 {
+    if sm.consecutive_repetitions >= 4 && due("cognitive_loop", before.repetitions < 4) {
         let domains = sm.last_walk_domain_sequence.join(" → ");
         return Some(Noticing {
             kind: "cognitive_loop".into(),
@@ -1203,22 +1368,31 @@ fn notice(sm: &SelfModel, before: &Snapshot, signal: &Signal) -> Option<Noticing
 
     // Signal poverty: a domain that used to be active has gone silent
     let total_signals_by_source: u32 = sm.signals_by_source.values().sum();
-    for (source, &count) in &sm.signals_by_source {
-        let ratio = count as f32 / total_signals_by_source.max(1) as f32;
-        if ratio < 0.02 && total_signals_by_source > 20 {
-            return Some(Noticing {
-                kind: "signal_poverty".into(),
-                observation: format!("Module '{}' is nearly silent — only {} of {} signals. Is it disconnected?", source, count, total_signals_by_source),
-                domain: source.clone(),
-                significance: 0.4,
-                valence: -0.1,
-                timestamp: now,
-            });
-        }
+    let signal_source = signal.kind.split('_').next().unwrap_or(&signal.kind);
+    let previously_poor = |source: &str, count: u32| {
+        let previous_count = count.saturating_sub(u32::from(source == signal_source));
+        previous_count != 0 && total_signals_by_source > 21
+            && (previous_count as f32 / (total_signals_by_source - 1) as f32) < 0.02
+    };
+    if total_signals_by_source > 20
+        && let Some((source, &count)) = sm.signals_by_source.iter()
+            .filter(|(source, count)| (**count as f32 / total_signals_by_source as f32) < 0.02
+                && due("signal_poverty", !previously_poor(source, **count)))
+            .min_by(|a, b| previously_poor(a.0, *a.1).cmp(&previously_poor(b.0, *b.1))
+                .then_with(|| a.1.cmp(b.1)).then_with(|| a.0.cmp(b.0)))
+    {
+        return Some(Noticing {
+            kind: "signal_poverty".into(),
+            observation: format!("Module '{}' is nearly silent — only {} of {} signals. Is it disconnected?", source, count, total_signals_by_source),
+            domain: source.clone(),
+            significance: 0.4,
+            valence: -0.1,
+            timestamp: now,
+        });
     }
 
     // Belief stagnation: no new beliefs formed in a long time
-    if sm.last_belief_formed > 0.0 && now - sm.last_belief_formed > 3600.0 && sm.total_signals_processed > 100 {
+    if belief_stagnating(sm, now) && due("belief_stagnation", !before.stagnating) {
         return Some(Noticing {
             kind: "belief_stagnation".into(),
             observation: format!("I haven't formed a new belief in {:.0} minutes. My understanding may be plateauing.", (now - sm.last_belief_formed) / 60.0),
@@ -1246,72 +1420,64 @@ fn notice(sm: &SelfModel, before: &Snapshot, signal: &Signal) -> Option<Noticing
 
 // ── Pattern Detection (Goals Emerge Here) ───────────────────────
 
-fn detect_patterns(sm: &mut SelfModel) {
-    let now = now();
-    let mut new_patterns = 0_u64;
+fn elapsed_decay(clock: &mut f64, now: f64) -> f64 {
+    let elapsed = if *clock > 0.0 { (now - *clock).max(0.0) } else { 0.0 };
+    *clock = clock.max(now);
+    elapsed
+}
 
-    // Group recent noticings by domain
-    let mut domain_noticings: HashMap<String, Vec<&Noticing>> = HashMap::new();
-    let recent_cutoff = now - 3600.0; // Last hour
-
-    for n in &sm.noticings {
-        if n.timestamp > recent_cutoff && cognitive_domain(&n.domain) {
-            domain_noticings
-                .entry(n.domain.clone())
-                .or_default()
-                .push(n);
+fn detect_patterns(sm: &mut SelfModel, trigger_domain: Option<&str>, now: f64) {
+    let dt_hr = (elapsed_decay(&mut sm.last_pattern_decay_at, now) / 3600.0).min(24.0) as f32;
+    sm.emergent_patterns.retain_mut(|pattern| {
+        if now - pattern.last_seen > 60.0 {
+            pattern.strength -= dt_hr * 0.01;
         }
-    }
-
-    // Detect patterns: 3+ noticings in same domain = emergent pattern
-    for (domain, noticings) in &domain_noticings {
-        if noticings.len() < 3 {
-            continue;
-        }
-
-        let avg_significance: f32 = noticings.iter().map(|n| n.significance).sum::<f32>()
-            / noticings.len() as f32;
-        let avg_valence: f32 = noticings.iter().map(|n| n.valence).sum::<f32>()
-            / noticings.len() as f32;
-
-        // Check if pattern already exists
-        if let Some(existing) = sm.emergent_patterns.iter_mut()
-            .find(|p| p.domain == *domain)
-        {
-            // Reinforce existing pattern
-            existing.evidence_count += 1;
-            existing.strength = (existing.strength + avg_significance * 0.1).min(1.0);
-            existing.emotional_charge = existing.emotional_charge * 0.9 + avg_valence * 0.1;
-            existing.last_seen = now;
-        } else {
-            // New pattern emerged
-            let description = if avg_valence > 0.2 {
-                format!("I keep being drawn to {} — it feels good", domain)
-            } else if avg_valence < -0.2 {
-                format!("I keep struggling with {} — something needs to change", domain)
-            } else {
-                format!("I can't stop thinking about {}", domain)
-            };
-
-            sm.emergent_patterns.push(EmergentPattern {
-                description,
-                domain: domain.clone(),
-                evidence_count: noticings.len() as u32,
-                strength: avg_significance,
-                emotional_charge: avg_valence,
-                first_seen: noticings.first().map(|n| n.timestamp).unwrap_or(now),
-                last_seen: now,
-            });
-            new_patterns += 1;
-        }
-    }
-
-    // Decay old patterns
-    sm.emergent_patterns.retain_mut(|p| {
-        let age = now - p.last_seen;
-        p.strength -= (age / 3600.0) as f32 * 0.01; // Lose 0.01/hour of inactivity
-        p.strength > 0.01
+        pattern.strength > 0.01
     });
+
+    let mut reinforced_domain = None;
+    if let Some(domain) = trigger_domain {
+        let noticings: Vec<_> = sm.noticings.iter().filter(|n| n.domain == domain
+            && !structural_noticing(&n.kind) && n.timestamp > now - 3600.0).collect();
+        if noticings.len() >= 3 {
+            reinforced_domain = Some(domain);
+            let avg_significance: f32 = noticings.iter().map(|n| n.significance).sum::<f32>()
+                / noticings.len() as f32;
+            let avg_valence: f32 = noticings.iter().map(|n| n.valence).sum::<f32>()
+                / noticings.len() as f32;
+
+            // Check if pattern already exists
+            if let Some(existing) = sm.emergent_patterns.iter_mut()
+                .find(|p| p.domain == domain)
+            {
+                // Reinforce existing pattern
+                existing.evidence_count += 1;
+                existing.strength = (existing.strength + avg_significance * 0.1).min(1.0);
+                existing.emotional_charge = existing.emotional_charge * 0.9 + avg_valence * 0.1;
+                existing.last_seen = now;
+            } else {
+                // New pattern emerged
+                let description = if avg_valence > 0.2 {
+                    format!("I keep being drawn to {} — it feels good", domain)
+                } else if avg_valence < -0.2 {
+                    format!("I keep struggling with {} — something needs to change", domain)
+                } else {
+                    format!("I can't stop thinking about {}", domain)
+                };
+
+                sm.emergent_patterns.push(EmergentPattern {
+                    description,
+                    domain: domain.to_owned(),
+                    evidence_count: noticings.len() as u32,
+                    strength: avg_significance,
+                    emotional_charge: avg_valence,
+                    first_seen: noticings.first().map(|n| n.timestamp).unwrap_or(now),
+                    last_seen: now,
+                });
+                crate::metrics::record_goal_formed();
+            }
+        }
+    }
 
     // Cap patterns
     if sm.emergent_patterns.len() > 10 {
@@ -1329,25 +1495,24 @@ fn detect_patterns(sm: &mut SelfModel) {
     {
         sm.active_goal_domain = Some(best.domain.clone());
         sm.active_goal_strength = best.strength;
-    }
-
-    for _ in 0..new_patterns {
-        crate::metrics::record_goal_formed();
+    } else {
+        sm.active_goal_domain = None;
+        sm.active_goal_strength = 0.0;
     }
 
     // Strong patterns → beliefs (understanding, not counting)
-    form_beliefs(sm);
+    form_beliefs(sm, reinforced_domain, now);
 }
 
 // ── Belief Formation ────────────────────────────────────────────
 // Beliefs form when emergent patterns reach high strength.
 // This is understanding, not counting.
 
-fn form_beliefs(sm: &mut SelfModel) {
-    let now = now();
+fn form_beliefs(sm: &mut SelfModel, trigger_domain: Option<&str>, now: f64) {
+    let dt_day = (elapsed_decay(&mut sm.last_belief_decay_at, now) / 86_400.0) as f32;
 
     for pattern in &sm.emergent_patterns {
-        if !cognitive_domain(&pattern.domain) || pattern.strength < 0.5 || pattern.evidence_count < 5 {
+        if trigger_domain != Some(pattern.domain.as_str()) || pattern.strength < 0.5 || pattern.evidence_count < 5 {
             continue;
         }
 
@@ -1377,7 +1542,7 @@ fn form_beliefs(sm: &mut SelfModel) {
     for belief in &mut sm.beliefs {
         let age = now - belief.last_reinforced;
         if age > 86400.0 {  // More than a day
-            belief.confidence -= 0.01;
+            belief.confidence -= dt_day * 0.01;
         }
     }
     sm.beliefs.retain(|b| b.confidence > 0.05);
@@ -1728,5 +1893,172 @@ mod audit_signal_tests {
             model.thought_embedding = Some(vec![0.0, bad]);
             assert!(crate::finite_json::to_string(&model).is_err());
         }
+    }
+}
+
+
+#[cfg(test)]
+mod affect_tests {
+    use super::*;
+
+    fn close(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn relaxation_depends_on_elapsed_time() {
+        let mut sm = SelfModel::new();
+        sm.valence = 0.35;
+        sm.arousal = 0.60;
+        sm.energy = 0.42;
+        sm.relax_affect(100.0);
+        sm.phasic_valence = 0.15;
+        sm.phasic_arousal = 0.16;
+        sm.recompose_affect();
+        let signal = Signal::new("walk_step", "");
+        for _ in 0..1000 {
+            sm.relax_affect(100.0);
+            sm.update_signal_affect(&signal, 100.0);
+        }
+        close(sm.arousal, 0.76);
+        sm.relax_affect(3700.0);
+        close(sm.phasic_valence, 0.15 * (-6.0_f32).exp());
+        close(sm.phasic_arousal, 0.16 * (-6.0_f32).exp());
+        let mood_retention = (-1.0_f32 / 6.0).exp();
+        close(sm.mood_valence, BASELINE_VALENCE + (0.35 - BASELINE_VALENCE) * mood_retention);
+        close(sm.mood_arousal, BASELINE_AROUSAL + (0.60 - BASELINE_AROUSAL) * mood_retention);
+        close(sm.energy, BASELINE_ENERGY + (0.42 - BASELINE_ENERGY) * (-1.0_f32).exp());
+    }
+
+    #[test]
+    fn equal_outcomes_drive_asymmetric_mood_and_momentum() {
+        let mut positive = SelfModel::new();
+        positive.valence = 0.0;
+        let mut negative = positive.clone();
+        positive.update_signal_affect(&Signal::new("success", "").with_intensity(1.0), 100.0);
+        negative.update_signal_affect(&Signal::new("failure", "").with_intensity(1.0), 100.0);
+        assert!(positive.valence > 0.0 && negative.valence < 0.0);
+        close(negative.mood_valence, -1.25 * positive.mood_valence);
+        close(negative.rpe_momentum, -1.25 * positive.rpe_momentum);
+        let momentum = positive.rpe_momentum;
+        positive.apply_affective_event(positive.mood_valence, 0.0, 1.0, 100.0);
+        close(positive.rpe_momentum, 0.82 * momentum);
+    }
+
+    #[test]
+    fn reinstatement_weights_source_class_and_distance() {
+        let now = chrono::DateTime::from_timestamp(1_750_000_000, 0).unwrap();
+        let mut node = crate::db::GraphNode {
+            id: 2, domain: "archive".into(), source_type: "manual".into(),
+            occurred_at: now.to_rfc3339(), access_count: 0, valence: 0.8, arousal: 0.4,
+        };
+        let edge = crate::db::MemoryEdge {
+            id: 1, source_id: 1, target_id: 2, edge_type: "related".into(),
+            weight: 0.5, emotional_charge: 0.0, traversal_count: 0,
+        };
+        let shift = |node: &crate::db::GraphNode, depth| {
+            let mut sm = SelfModel::new();
+            let mut signal = Signal::new("walk_step", "");
+            crate::walker::add_reinstatement(&mut signal, node, &edge, depth, now);
+            sm.update_signal_affect(&signal, now.timestamp() as f64);
+            sm.phasic_valence
+        };
+        let episodic = shift(&node, 1);
+        assert!(episodic > 0.0);
+        close(shift(&node, 2), 0.65 * episodic);
+        node.source_type = "record".into();
+        close(shift(&node, 1), 0.2 * episodic);
+    }
+
+    #[test]
+    fn circumplex_labels_cover_all_regions() {
+        let mut sm = SelfModel::new();
+        for (valence, arousal, energy, label) in [
+            (0.30, 0.70, 0.70, "energized"), (0.20, 0.50, 0.70, "curious"),
+            (0.30, 0.30, 0.70, "serene"), (-0.30, 0.70, 0.70, "wired"),
+            (-0.20, 0.50, 0.70, "restless"), (-0.30, 0.25, 0.70, "melancholic"),
+            (0.08, 0.25, 0.70, "contemplative"), (0.08, 0.35, 0.70, "centered"),
+            (0.30, 0.70, 0.20, "weary"),
+        ] {
+            (sm.valence, sm.arousal, sm.energy) = (valence, arousal, energy);
+            assert_eq!(sm.derived_mood(), label);
+        }
+    }
+
+    #[test]
+    fn compliant_affect_is_frozen() {
+        let mut sm = SelfModel::new();
+        sm.apply_affective_event(-0.75, 0.14, 0.7, 100.0);
+        sm.mode = CognitiveMode::Compliant;
+        let affect = |sm: &SelfModel| serde_json::json!([
+            sm.valence, sm.arousal, sm.energy, sm.mood_valence, sm.mood_arousal,
+            sm.phasic_valence, sm.phasic_arousal, sm.rpe_momentum, sm.last_affect_update_at
+        ]);
+        let before = affect(&sm);
+        sm.relax_affect(3700.0);
+        sm.apply_affective_event(0.7, -0.08, 0.6, 3700.0);
+        for kind in ["success", "failure", "external"] {
+            process(Signal::new(kind, "").with_intensity(1.0), &mut sm);
+        }
+        assert_eq!(affect(&sm), before);
+    }
+
+    #[test]
+    fn structural_notice_keeps_its_domain_and_observes_cooldown() {
+        let mut sm = SelfModel::new();
+        sm.current_focus = "index".into();
+        sm.dead_ends_by_domain.insert("archive".into(), 3);
+        let signal = Signal::new("external", "").with_domain("index").with_intensity(0.1);
+        let (_, first) = process(signal.clone(), &mut sm);
+        let first = first.unwrap();
+        assert_eq!((first.kind.as_str(), first.domain.as_str()), ("dead_end_cluster", "archive"));
+        assert_eq!(sm.noticings.last().unwrap().domain, "archive");
+        let timestamp = sm.last_structural_notice_at["dead_end_cluster"];
+        let before = snapshot(&sm, timestamp);
+        assert!(notice(&sm, &before, &signal, timestamp + 1799.0).is_none());
+        assert_eq!(notice(&sm, &before, &signal, timestamp + 1800.0).unwrap().domain, "archive");
+        let fresh_crossing = Signal::new("dead_end", "").with_domain("archive");
+        assert!(notice(&sm, &before, &fresh_crossing, timestamp + 1.0).is_some());
+    }
+
+    #[test]
+    fn pattern_reinforcement_is_local_and_decay_uses_wall_time() {
+        let mut sm = SelfModel::new();
+        let now = 200_000.0;
+        sm.last_pattern_decay_at = now - 7200.0;
+        sm.last_belief_decay_at = now - 86_400.0;
+        for domain in ["archive", "index"] {
+            sm.emergent_patterns.push(EmergentPattern {
+                domain: domain.into(), description: "Recurring observation".into(),
+                evidence_count: 5, strength: 0.6, emotional_charge: 0.0,
+                first_seen: 100.0, last_seen: now - 120.0,
+            });
+            let mut belief = Belief::new("Recurring observation", domain);
+            belief.confidence = 0.5;
+            belief.last_reinforced = 100.0;
+            sm.beliefs.push(belief);
+            for _ in 0..3 {
+                sm.noticings.push(Noticing {
+                    kind: "focus_shift".into(), observation: String::new(), domain: domain.into(),
+                    significance: 0.5, valence: 0.0, timestamp: now - 1.0,
+                });
+            }
+        }
+        detect_patterns(&mut sm, Some("index"), now);
+        assert_eq!(sm.emergent_patterns[0].evidence_count, 5);
+        assert_eq!(sm.emergent_patterns[1].evidence_count, 6);
+        close(sm.emergent_patterns[0].strength, 0.58);
+        close(sm.emergent_patterns[1].strength, 0.63);
+        close(sm.beliefs[0].confidence, 0.49);
+        assert!(sm.beliefs[1].confidence > 0.5);
+        for _ in 0..10 {
+            detect_patterns(&mut sm, None, now);
+        }
+        close(sm.emergent_patterns[0].strength, 0.58);
+        close(sm.beliefs[0].confidence, 0.49);
+        sm.emergent_patterns.iter_mut().for_each(|pattern| pattern.strength = 0.02);
+        detect_patterns(&mut sm, None, now + 7200.0);
+        assert!(sm.active_goal_domain.is_none());
+        assert_eq!(sm.active_goal_strength, 0.0);
     }
 }

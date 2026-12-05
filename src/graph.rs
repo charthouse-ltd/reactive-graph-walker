@@ -6,11 +6,17 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 /// Emotional state — modulates how walkers traverse edges.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmotionalState {
     pub valence: f32,  // -1 to 1
     pub arousal: f32,  // 0 to 1
     pub energy: f32,   // 0 to 1
+}
+
+impl EmotionalState {
+    pub fn is_finite(&self) -> bool {
+        self.valence.is_finite() && self.arousal.is_finite() && self.energy.is_finite()
+    }
 }
 
 impl Default for EmotionalState {
@@ -381,6 +387,8 @@ pub struct ProfileFitness {
     pub approval: f32,
     pub walks: u32,
     pub fitness: f32,
+    #[serde(default)]
+    pub mistake_penalty: f32,
     /// Welford accumulators over the per-walk intrinsic scalar — for confidence-aware
     /// culling (Stage 1), separate from `fitness` (the EWMA point estimate everything ranks
     /// on). serde-default so old scorecards still load (and stay cull-immune until repopulated).
@@ -404,11 +412,13 @@ impl ProfileFitness {
         self.repetition = (1.0 - a) * self.repetition + a * repetition;
         self.approval = (1.0 - a) * self.approval + a * approval;
         self.walks += 1;
+        self.mistake_penalty *= 1.0 - Self::ALPHA;
         self.fitness = w.novelty * self.novelty
             + w.surprise_kept * self.surprise_kept
             + w.deferred_stuck * self.deferred_stuck
             - w.dead_end_rate * self.dead_end_rate
-            - w.repetition * self.repetition;
+            - w.repetition * self.repetition
+            - self.mistake_penalty;
 
         // Welford over the per-walk intrinsic scalar (raw inputs, not the EWMAs; excludes
         // deferred_stuck, which has no per-walk input). Powers confidence-aware culling
@@ -416,7 +426,8 @@ impl ProfileFitness {
         // so the variance pools regimes if weights are ever tuned (static at Stage 1).
         let f_walk = w.novelty * novelty + w.surprise_kept * surprise_kept
             - w.dead_end_rate * dead_end_rate
-            - w.repetition * repetition;
+            - w.repetition * repetition
+            - self.mistake_penalty;
         let delta = f_walk - self.fitness_mean;
         self.fitness_mean += delta / self.walks as f32;
         self.fitness_m2 += delta * (f_walk - self.fitness_mean);
@@ -608,10 +619,38 @@ impl Default for LearnedBias {
     }
 }
 
+pub struct ScoreContext<'a> {
+    pub wounds: &'a HashMap<String, f32>,
+    pub competencies: &'a HashMap<String, f32>,
+    pub beliefs: &'a [crate::core::Belief],
+    pub wm_domains: &'a std::collections::HashSet<String>,
+}
+
 impl LearnedBias {
+    pub(crate) fn initial_profiles() -> Vec<Self> {
+        [
+            [0.55, 0.32, 0.32, 0.32, 0.34],
+            [0.34, 0.55, 0.32, 0.32, 0.32],
+            [0.32, 0.32, 0.55, 0.34, 0.32],
+            [0.32, 0.32, 0.34, 0.55, 0.32],
+            [0.34, 0.32, 0.32, 0.32, 0.55],
+            [0.41; 5],
+        ]
+        .into_iter()
+        .map(|[novelty, contradiction, experience, emotion, cross_domain]| Self {
+            novelty_seeking: novelty,
+            contradiction_seeking: contradiction,
+            experience_reliance: experience,
+            emotional_alignment: emotion,
+            cross_domain_curiosity: cross_domain,
+            ..Self::default()
+        })
+        .collect()
+    }
+
     /// Update weights from a walk session's outcomes.
     /// Learning rate decays — early experiences shape more than later ones.
-    pub fn update_from_session(&mut self, surprises: u32, dead_ends: u32, novelty: f32, domain_count: usize) {
+    pub fn update_from_session(&mut self, surprises: u32, dead_ends: u32, novelty: f32, domain_count: usize, emotional_resonance: f32) {
         let lr = 0.08 / (1.0 + self.sessions_learned as f32 * 0.05);
         self.sessions_learned += 1;
 
@@ -633,6 +672,13 @@ impl LearnedBias {
             self.cross_domain_curiosity = (self.cross_domain_curiosity + 0.04 * lr * domain_count as f32).min(1.0);
         }
 
+        if dead_ends == 0 && domain_count >= 1 {
+            self.experience_reliance += 0.06 * lr;
+        }
+        if emotional_resonance > 0.2 {
+            self.emotional_alignment += 0.08 * emotional_resonance * lr;
+        }
+
         // Gentle regression toward neutral
         for w in [&mut self.novelty_seeking, &mut self.contradiction_seeking,
                    &mut self.experience_reliance, &mut self.emotional_alignment,
@@ -649,7 +695,7 @@ impl LearnedBias {
                        next_domain: &str, current_domain: &str,
                        goal_domain: Option<&str>, goal_strength: f32,
                        audience_model: Option<&HashMap<String, crate::core::AudienceBeliefs>>,
-                       active_audience_id: Option<&str>) -> f32 {
+                       active_audience_id: Option<&str>, context: Option<&ScoreContext<'_>>) -> f32 {
         let mut w = edge_weight;
 
         if (edge_type == "contradicts" || edge_type == "opposes") && self.contradiction_seeking > 0.3 {
@@ -691,6 +737,19 @@ impl LearnedBias {
                     w *= 1.05;
                 }
             }
+
+        if let Some(context) = context {
+            let wound = context.wounds.get(next_domain).copied().unwrap_or_default();
+            let competence = context.competencies.get(next_domain).copied().unwrap_or_default();
+            let belief = context.beliefs.iter()
+                .filter(|belief| belief.domain == next_domain)
+                .map(|belief| belief.confidence)
+                .fold(0.0, f32::max);
+            w *= (1.0 - wound * 0.4) * (1.0 + competence * 0.25) * (1.0 + belief * 0.2);
+            if context.wm_domains.contains(next_domain) {
+                w *= 1.15;
+            }
+        }
 
         w.max(0.01) * collective.map_or(1.0, |c| c.multiplier(next_node_id, next_domain))
     }
@@ -797,6 +856,21 @@ pub struct WalkOutput {
     /// The heaviest intact walk segments, for the query-mode context.
     pub context_chains: Vec<Vec<i32>>,
     pub telemetry: WalkTelemetry,
+    #[serde(default)]
+    pub derived_mood: String,
+    #[serde(default)]
+    pub mood_valence: f32,
+    #[serde(default)]
+    pub mood_arousal: f32,
+    #[serde(default)]
+    pub rpe_momentum: f32,
+    #[serde(default)]
+    pub affect_valence: f32,
+    #[serde(default)]
+    pub affect_arousal: f32,
+    #[serde(default)]
+    pub affect_energy: f32,
+
 }
 
 /// Per-walk health numbers (spec §5.1).
@@ -816,6 +890,45 @@ pub struct WalkTelemetry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn learned_bias_priors_and_session_feedback_activate_each_dimension() {
+        let model = crate::core::SelfModel::new();
+        let biases = &model.learned_biases;
+        assert_eq!(biases.len(), 6);
+        let dimensions = |bias: &LearnedBias| [
+            bias.novelty_seeking, bias.contradiction_seeking, bias.experience_reliance,
+            bias.emotional_alignment, bias.cross_domain_curiosity,
+        ];
+        for (i, bias) in biases[..5].iter().enumerate() {
+            let values = dimensions(bias);
+            assert!(values.iter().all(|&value| value > 0.3));
+            assert_eq!(values[i], values.into_iter().fold(0.0_f32, f32::max));
+        }
+        assert_eq!(dimensions(&biases[5]), [0.41; 5]);
+        let mut bias = biases[5].clone();
+        bias.update_from_session(0, 0, 0.0, 1, 0.7);
+        assert!(bias.experience_reliance > biases[5].experience_reliance);
+        assert!(bias.emotional_alignment > biases[5].emotional_alignment);
+    }
+
+    #[test]
+    fn learned_scoring_applies_domain_context() {
+        let bias = LearnedBias::default();
+        let emotion = EmotionalState::default();
+        let wounds = HashMap::from([("archive".into(), 0.5)]);
+        let competencies = HashMap::from([("archive".into(), 0.8)]);
+        let mut belief = crate::core::Belief::new("Recurring observation", "archive");
+        belief.confidence = 0.6;
+        let wm_domains = HashSet::from(["archive".into()]);
+        let context = ScoreContext { wounds: &wounds, competencies: &competencies,
+            beliefs: &[belief], wm_domains: &wm_domains };
+        let score = |domain, context| bias.score_edge("related", 1.0, 0.0, 4,
+            &emotion, None, 2, domain, domain, None, 0.0, None, None, context);
+        let base = score("archive", None);
+        let expected = base * 0.8 * 1.2 * 1.12 * 1.15;
+        assert!((score("archive", Some(&context)) - expected).abs() < 1e-6);
+        assert_eq!(score("index", Some(&context)), score("index", None));
+    }
 
     #[test]
     fn collective_tracks_occupancy_beacon_claims_and_vetoes() {
@@ -862,11 +975,11 @@ mod tests {
         let emotion = EmotionalState::default();
         let base = lb.score_edge(
             "similar", 0.5, 0.0, 5, &emotion, None, 0, "markets", "markets",
-            None, 0.0, None, None,
+            None, 0.0, None, None, None,
         );
         let pursued = lb.score_edge(
             "similar", 0.5, 0.0, 5, &emotion, None, 0, "markets", "markets",
-            Some("markets"), 0.8, None, None,
+            Some("markets"), 0.8, None, None, None,
         );
         assert!(
             pursued > base,
@@ -882,11 +995,11 @@ mod tests {
         let emotion = EmotionalState::default();
         let with_zero = lb.score_edge(
             "similar", 0.5, 0.0, 5, &emotion, None, 0, "markets", "markets",
-            Some("markets"), 0.0, None, None,
+            Some("markets"), 0.0, None, None, None,
         );
         let without = lb.score_edge(
             "similar", 0.5, 0.0, 5, &emotion, None, 0, "markets", "markets",
-            None, 0.0, None, None,
+            None, 0.0, None, None, None,
         );
         assert_eq!(
             with_zero, without,

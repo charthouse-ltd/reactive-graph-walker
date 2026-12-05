@@ -191,6 +191,12 @@ impl EdgeCache {
             .or_insert_with(|| vec![reversed]);
     }
 
+    #[cfg(test)]
+    pub(crate) fn cache_test_node(&self, node: crate::db::GraphNode) {
+        self.loaded_nodes.insert(node.id, true);
+        self.nodes.insert(node.id, node);
+    }
+
     /// Flush pending edge writes to the database.
     /// Called periodically or at session end.
     ///

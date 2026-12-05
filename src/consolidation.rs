@@ -1,7 +1,7 @@
 //! Wake outcome eligibility and the mutation plan derived from a verified callback.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -39,7 +39,7 @@ pub(crate) struct EligibilityTrace {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct TraceRing(VecDeque<EligibilityTrace>);
+pub(crate) struct TraceRing(VecDeque<EligibilityTrace>, VecDeque<(Uuid, Instant)>);
 
 impl TraceRing {
     pub fn register(
@@ -47,6 +47,7 @@ impl TraceRing {
         id: Uuid,
         session: Option<&Session>,
         residues: &[crate::core::DreamResidue],
+        refractory: &HashSet<i32>,
     ) {
         let created = Instant::now();
         self.0
@@ -57,7 +58,8 @@ impl TraceRing {
             for hop in session.trails.iter().flat_map(|trail| &trail.hops) {
                 let allowed = !session.collective.vetoed_edges.contains(&hop.edge_id)
                     && !session.collective.vetoed_nodes.contains(&hop.to)
-                    && !session.collective.vetoed_nodes.contains(&hop.from);
+                    && !session.collective.vetoed_nodes.contains(&hop.from)
+                    && !refractory.contains(&hop.from) && !refractory.contains(&hop.to);
                 if allowed && hop.edge_type != "contradicts" {
                     if hop.cross_domain {
                         bridges.insert((hop.from.min(hop.to), hop.from.max(hop.to)));
@@ -83,10 +85,24 @@ impl TraceRing {
         }
     }
 
-    pub fn get(&mut self, id: Uuid) -> Option<EligibilityTrace> {
-        self.0.retain(|trace| trace.created.elapsed() < TRACE_TTL);
-        self.0.iter().find(|trace| trace.id == id).cloned()
+    /// Keep acknowledgment IDs apart from live learning traces and their capacity.
+    pub fn register_noop(&mut self, id: Uuid) {
+        self.1.push_back((id, Instant::now()));
+        if self.1.len() > TRACE_CAPACITY {
+            self.1.pop_front();
+        }
     }
+
+    pub fn get(&self, id: Uuid) -> Option<EligibilityTrace> {
+        if let Some(&(_, created)) = self.1.iter().find(|&&(candidate, created)| candidate == id && created.elapsed() < TRACE_TTL) {
+            return Some(EligibilityTrace {
+                id, created, eligible: false, generation: 0,
+                hops: Vec::new(), bridges: Vec::new(), residues: Vec::new(),
+            });
+        }
+        self.0.iter().find(|trace| trace.id == id && trace.created.elapsed() < TRACE_TTL).cloned()
+    }
+
 }
 
 #[derive(Serialize)]
@@ -165,21 +181,28 @@ impl EligibilityTrace {
     }
 
     pub fn apply(&self, feedback: WakeFeedback, model: &mut SelfModel, now: f64) {
-        model.prune_consolidation_memory(now);
-        if let Some(lesson) = feedback.lesson {
+        if model.mode != crate::core::CognitiveMode::Autonomous || !self.eligible {
+            return;
+        }
+        if feedback.success {
+            model.apply_affective_event(0.70, -0.08, 0.60, now);
+        } else {
+            model.apply_affective_event(-0.75, 0.14, 0.70, now);
             if model.pool_generation == self.generation {
-                let profiles: BTreeSet<_> = self
-                    .hops
-                    .iter()
+                let profiles: BTreeSet<_> = self.hops.iter()
                     .filter(|hop| feedback.edge_ids.contains(&hop.edge_id))
                     .filter_map(|hop| hop.profile)
                     .collect();
                 for index in profiles {
                     if let Some(bias) = model.learned_biases.get_mut(index) {
+                        bias.scorecard.mistake_penalty = (bias.scorecard.mistake_penalty + 0.06).min(0.60);
                         bias.scorecard.fitness -= 0.06;
                     }
                 }
             }
+        }
+        model.prune_consolidation_memory(now);
+        if let Some(lesson) = feedback.lesson {
             model.mistake_lessons.push(lesson);
             if model.mistake_lessons.len() > 256 {
                 model.mistake_lessons.remove(0);
@@ -210,7 +233,7 @@ mod tests {
     fn eligibility_ring_expires_traces_after_two_hours() {
         let mut ring = TraceRing::default();
         let id = Uuid::from_u128(1);
-        ring.register(id, None, &[]);
+        ring.register(id, None, &[], &HashSet::new());
         assert!(ring.get(id).is_some());
         ring.0[0].created = Instant::now() - TRACE_TTL;
         assert!(ring.get(id).is_none());

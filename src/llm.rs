@@ -14,6 +14,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::openai::{Message, messages_with_system};
+
 /// The DeepSeek LLM engine — a real HTTP client.
 pub struct LlmEngine {
     api_key: String,
@@ -22,18 +24,11 @@ pub struct LlmEngine {
     client: reqwest::Client,
 }
 
-/// DeepSeek chat message
-#[derive(Debug, Serialize)]
-struct ChatMessage {
-    role: String,
-    content: String,
-}
-
 /// DeepSeek request body (OpenAI-compatible)
 #[derive(Debug, Serialize)]
 struct DeepSeekRequest {
     model: String,
-    messages: Vec<ChatMessage>,
+    messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     temperature: f32,
@@ -147,11 +142,19 @@ impl LlmEngine {
         max_tokens: Option<u32>,
         temperature: f32,
     ) -> anyhow::Result<(String, ChatUsage)> {
-        let messages = vec![
-            ChatMessage { role: "system".into(), content: system.to_string() },
-            ChatMessage { role: "user".into(), content: user.to_string() },
-        ];
+        let messages = [Message { role: "user".into(), content: user.to_owned() }];
+        self.chat_messages_with_model(model, system, &messages, max_tokens, temperature).await
+    }
 
+    pub(crate) async fn chat_messages_with_model(
+        &self,
+        model: &str,
+        system: &str,
+        history: &[Message],
+        max_tokens: Option<u32>,
+        temperature: f32,
+    ) -> anyhow::Result<(String, ChatUsage)> {
+        let messages = messages_with_system(system, history);
         let body = DeepSeekRequest {
             model: model.to_string(),
             messages,
@@ -162,8 +165,8 @@ impl LlmEngine {
 
         let url = format!("{}/v1/chat/completions", self.base_url);
 
-        tracing::info!("[llm] POST {} model={} max_tokens={:?} temp={:.2} ({} chars user)",
-            url, model, max_tokens, temperature, user.len());
+        tracing::info!("[llm] POST {} model={} max_tokens={:?} temp={:.2} ({} turns)",
+            url, model, max_tokens, temperature, history.len());
 
         let resp = self
             .client
@@ -207,7 +210,7 @@ impl LlmEngine {
             prompt_tokens: if reported.prompt_tokens > 0 {
                 reported.prompt_tokens
             } else {
-                (crate::budget::approx_tokens(system) + crate::budget::approx_tokens(user)) as u32
+                body.messages.iter().map(|message| crate::budget::approx_tokens(&message.content) as u32).sum()
             },
             completion_tokens: if reported.completion_tokens > 0 {
                 reported.completion_tokens

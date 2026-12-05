@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{AppState, ModeError, request_self_model};
 use crate::graph::EmotionalState;
-use crate::walker::{self, format_walk_context};
+use crate::walker;
 
 // ── OpenAI-compatible request/response types ────────────────────
 
@@ -35,7 +35,7 @@ pub struct ChatRequest {
     #[serde(default)]
     pub tools: Vec<serde_json::Value>,
     // RGW extensions
-    #[serde(default)]
+    #[serde(default, alias = "emotional_state")]
     pub rgw_emotion: Option<EmotionalState>,
     #[serde(default = "default_walkers")]
     pub rgw_walkers: usize,
@@ -141,6 +141,7 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(mut req): Json<ChatRequest>,
 ) -> Result<Json<ChatResponse>, ModeError> {
+    crate::api::validate_emotion(req.rgw_emotion.as_ref())?;
     (req.rgw_walkers, req.rgw_steps) = state.admission.limits.walk(req.rgw_walkers, req.rgw_steps);
     req.max_tokens = Some(req.max_tokens.unwrap_or(1024).clamp(1, state.admission.limits.completion_tokens as u32));
     let (self_model, autonomous) = chat_self_model(&state.self_model, req.rgw_mode.as_deref()).await?;
@@ -159,9 +160,10 @@ pub async fn chat_completions(
     let system_prompt = req
         .messages
         .iter()
-        .find(|m| m.role == "system")
-        .map(|m| m.content.clone())
-        .unwrap_or_default();
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
 
     // ── A/B control arm ──
     // `rgw_bypass: true` answers WITHOUT the substrate (no walk, self-model,
@@ -199,19 +201,20 @@ pub async fn chat_completions(
     )
     .await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "walk failed"))?;
 
-    if let Some(session) = &session {
+    if autonomous && let Some(session) = &session
+        && self_model.lock().await.mode == crate::core::CognitiveMode::Autonomous {
         state.diverger.suppress_walk_seeds(session);
     }
 
     let walk_ms = walk_start.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Build walker context. The provider/Ollama paths below assemble their
-    //    own system+user messages from this, so no combined prompt is needed here.
-    let walker_context = format_walk_context(&walk_output);
+    let mut walker_context = walker::format_walk_narrative(&walk_output, &state.pool).await;
+    let residues = crate::api::visible_dream_residues(&state.pool, &self_model, session.as_ref()).await;
+    walker::append_dream_residues(&mut walker_context, &residues);
 
     // Theory of Mind: condition expression on what we know about this audience.
-    let audience_context = if let Some(ref aid) = req.rgw_audience {
-        let sm = state.self_model.lock().await;
+    let audience_context = if autonomous && let Some(ref aid) = req.rgw_audience {
+        let sm = self_model.lock().await;
         crate::metacog::format_audience_context(&sm, aid)
     } else {
         String::new()
@@ -240,7 +243,7 @@ pub async fn chat_completions(
     }
     system_with_context.push_str(&walker_context);
     // No text means no answer: fail before anything is recorded as said to the audience.
-    let text = express(&state, &req, &system_with_context, &stimulus, complexity, &walker_context)
+    let text = express(&state, &req, &system_with_context, complexity)
         .await
         .ok_or(NO_MODEL)?;
     let expr_ms = expr_start.elapsed().as_secs_f64() * 1000.0;
@@ -313,15 +316,7 @@ pub async fn chat_completions(
 async fn chat_self_model(
     shared: &Arc<tokio::sync::Mutex<crate::core::SelfModel>>, requested: Option<&str>,
 ) -> Result<(Arc<tokio::sync::Mutex<crate::core::SelfModel>>, bool), ModeError> {
-    let model = request_self_model(shared, requested).await?;
-    let snapshot = {
-        let sm = model.lock().await;
-        (sm.mode == crate::core::CognitiveMode::Compliant && Arc::ptr_eq(&model, shared))
-            .then(|| sm.clone())
-    };
-    if let Some(snapshot) = snapshot {
-        return Ok((Arc::new(tokio::sync::Mutex::new(snapshot)), false));
-    }
+    let model = request_self_model(shared, requested, false).await?;
     let autonomous = Arc::ptr_eq(&model, shared);
     Ok((model, autonomous))
 }
@@ -378,7 +373,7 @@ async fn bypass_completion(
         system.push_str("\n\n");
     }
     system.push_str(&memory_context);
-    let text = express(state, req, &system, stimulus, 0.5, &memory_context)
+    let text = express(state, req, &system, 0.5)
         .await
         .ok_or(NO_MODEL)?;
     let expr_ms = expr_start.elapsed().as_secs_f64() * 1000.0;
@@ -425,19 +420,49 @@ async fn bypass_completion(
 /// are prompt material; they are never returned in place of an answer.
 const NO_MODEL: ModeError = (StatusCode::SERVICE_UNAVAILABLE, "no language model produced a response");
 
+/// Keep the newest turns in order within the history budget.
+pub(crate) fn recent_messages(messages: &[Message]) -> Vec<Message> {
+    let mut remaining = crate::budget::max_prompt_tokens();
+    let mut history = Vec::new();
+    for message in messages.iter().rev().filter(|message| message.role != "system").take(20) {
+        if remaining <= 1 {
+            break;
+        }
+        let cost = crate::budget::approx_tokens(&message.content) + 1;
+        if cost > remaining {
+            if history.is_empty() {
+                history.push(Message {
+                    role: message.role.clone(),
+                    content: crate::budget::budget_text(&message.content, remaining - 1),
+                });
+            }
+            break;
+        }
+        history.push(message.clone());
+        remaining -= cost;
+    }
+    history.reverse();
+    history
+}
+
+pub(crate) fn messages_with_system(system: &str, history: &[Message]) -> Vec<Message> {
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    messages.push(Message { role: "system".into(), content: system.to_owned() });
+    messages.extend_from_slice(history);
+    messages
+}
+
 /// Text from the provider router, else from Ollama. `None` when neither produced
 /// any (unreachable, error status, spend ceiling, empty or whitespace-only text).
 async fn express(
     state: &AppState,
     req: &ChatRequest,
-    provider_system: &str,
-    stimulus: &str,
+    system_with_context: &str,
     complexity: f32,
-    context: &str,
 ) -> Option<String> {
     if let Some(ref provider) = state.provider {
         let result = provider
-            .generate(provider_system, stimulus, complexity, false, req.max_tokens, req.temperature)
+            .generate_messages(system_with_context, &req.messages, complexity, false, req.max_tokens, req.temperature)
             .await;
         if !result.text.trim().is_empty() {
             tracing::info!(
@@ -450,7 +475,7 @@ async fn express(
     }
     match forward_to_ollama(
         &state.ollama_url, &state.expression_model,
-        &req.messages, context, req.temperature, req.max_tokens,
+        &recent_messages(&req.messages), system_with_context, req.temperature, req.max_tokens,
     ).await {
         Ok(text) if !text.trim().is_empty() => Some(text),
         Ok(_) => {
@@ -471,43 +496,12 @@ async fn express(
 async fn forward_to_ollama(
     ollama_url: &str,
     model: &str,
-    original_messages: &[Message],
-    walker_context: &str,
+    history: &[Message],
+    system_with_context: &str,
     temperature: f32,
     max_tokens: Option<u32>,
 ) -> Result<String, String> {
-    // Build messages: inject walker context into system message
-    let mut messages = Vec::new();
-
-    // Find original system message and enrich it
-    let has_system = original_messages.iter().any(|m| m.role == "system");
-    if has_system {
-        for msg in original_messages {
-            if msg.role == "system" {
-                messages.push(serde_json::json!({
-                    "role": "system",
-                    "content": format!("{}\n\n{}", msg.content, walker_context),
-                }));
-            } else {
-                messages.push(serde_json::json!({
-                    "role": msg.role,
-                    "content": msg.content,
-                }));
-            }
-        }
-    } else {
-        // No system message — add walker context as system
-        messages.push(serde_json::json!({
-            "role": "system",
-            "content": walker_context,
-        }));
-        for msg in original_messages {
-            messages.push(serde_json::json!({
-                "role": msg.role,
-                "content": msg.content,
-            }));
-        }
-    }
+    let messages = messages_with_system(system_with_context, history);
 
     let body = serde_json::json!({
         "model": model,

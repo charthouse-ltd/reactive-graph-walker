@@ -563,7 +563,6 @@ impl Diverger {
                     };
 
                     let pool = pool.clone();
-                    let emo = emo.clone();
                     let walks_count = walks_fired.clone();
                     let cascade_count = cascades_total.clone();
                     let steps = config.walk_steps;
@@ -597,9 +596,11 @@ impl Diverger {
                         let cache_walk = cache.clone();
                         let sm_blocking = sm_walk.clone();
                         let walk_out = tokio::task::spawn_blocking(move || {
-                            let base = sm_blocking.blocking_lock().clone();
+                            let mut base = sm_blocking.blocking_lock().clone();
+                            base.relax_affect(crate::core::now());
+                            let refractory = base.refractory_nodes(crate::core::now());
                             if base.mode != crate::core::CognitiveMode::Autonomous
-                                || base.refractory_nodes(crate::core::now()).contains(&node_id)
+                                || refractory.contains(&node_id)
                                 || vetoed.lock().unwrap_or_else(|error| error.into_inner())
                                     .get(&node_id).is_some_and(|expiry| *expiry > std::time::Instant::now())
                             {
@@ -609,11 +610,11 @@ impl Diverger {
                             let collective = std::sync::Arc::new(std::sync::Mutex::new(
                                 crate::graph::WalkerCollective::new()
                             ));
-                            let result = crate::walker::walk_single(
+                            let result = crate::walker::walk_single_scoped(
                                 &cache_walk, node_id,
                                 WalkerBias::all()[node_id as usize % WalkerBias::all().len()],
-                                &emo, steps, &mut walked, &collective, None, &kd,
-                                None, None,
+                                steps, &mut walked, &collective, None, &kd,
+                                None, None, &refractory,
                             );
                             Some((result, base, walked))
                         })
