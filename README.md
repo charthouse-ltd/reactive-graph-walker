@@ -4,7 +4,7 @@ RGW traverses a PostgreSQL memory graph with parallel Rust walkers, maintains a 
 
 ## Running
 
-Requires Rust 1.88+, PostgreSQL with pgvector, and a compatible host schema. The embedding model may download on first startup.
+Requires Rust 1.88+, PostgreSQL 16+ with pgvector, and a compatible host schema. The embedding model may download on first startup.
 
 ```sh
 export DATABASE_URL='postgresql://test-user:test-password@127.0.0.1:5432/test-db'
@@ -110,7 +110,11 @@ The learning receipt is committed before reflection, while self-state retains it
 
 Autonomous `POST /walk` uses four root walkers by default. Exploratory walkers can launch Analytical and Contrarian children at a bridge or analogy. The session shares node pheromones, live domain occupancy, bridge beacons, and inhibitory vetoes. Wake caps at 12 walkers, 48 steps, one child generation, and 12 lazy neighborhood loads. Two independent root lineages can reinforce an existing grounded edge by 0.015 when no Contrarian veto applies.
 
-Each walk returns an `eligibility_trace_id`. Send an explicit verification result to `POST /outcomes` or `POST /diverger/outcome` within two hours. Both routes accept `trace_id` and `correlation_id`. Traces live in a bounded in-memory ring and expire on restart. Successful callbacks add 0.05 to traced edges and can establish a `verified_bridge` at 0.35. Failed callbacks with an `error_kind` apply targeted LTD of 0.06 with a 0.05 floor. An omitted `offending_node_ids` list targets cross-domain and analogy hops and records a domain-level lesson. The first accepted result is recorded once. Recent mistake lessons inhibit Contrarian traversal for 72 hours and stay out of recall.
+Set `dry_run: true` to walk without graph writes, live self-model changes, or critic updates. To compare modes on an autonomous instance, send the same unsigned 64-bit `seed` with `rgw_mode: "autonomous"` and `rgw_mode: "compliant"`. Dry runs return an `eligibility_trace_id` for response compatibility and leave it unregistered.
+
+Send an explicit verification result with the live walk's `eligibility_trace_id` to `POST /outcomes` or `POST /diverger/outcome` within two hours. Both routes accept `trace_id` and `correlation_id`. Traces live in a bounded in-memory ring and expire on restart. Successful callbacks add 0.05 to traced edges and can establish a `verified_bridge` at 0.35. Failed callbacks with an `error_kind` apply targeted LTD of 0.06 with a 0.05 floor. An omitted `offending_node_ids` list targets cross-domain and analogy hops and records a domain-level lesson. The first accepted result is recorded once. A walk callback can return 503 while the original request is still applying. Retry with the same trace ID to avoid duplicate updates. Recent mistake lessons inhibit Contrarian traversal for 72 hours and stay out of recall.
+
+`POST /diverger/notify` returns 202 with `queued: true, dropped: false` when the inbox accepts the event, and 503 with `queued: false, dropped: true` when the inbox is full or closed.
 
 ```json
 {"trace_id":"00000000-0000-0000-0000-000000000001","success":false,"error_kind":"temporal_place_bleed","offending_node_ids":[42]}
@@ -126,6 +130,8 @@ Autonomous sleep runs via `POST /dream` or an enabled daily schedule at 03:30 in
 
 Walker context labels lived episodes, archival flashbacks, reading notes, and metaphors. Excluded sources and disallowed personas are filtered before graph traversal. Each `RGW_PERSONA_ID` stores its snapshot at `rgw_self_model:<persona_id>` and the previous snapshot at `rgw_self_model:<persona_id>:prev`. The default persona can bootstrap from the legacy unscoped row. Compliant walks use deterministic traversal with frozen consolidation, and Compliant sleep is disabled. A seed or `RGW_DETERMINISTIC=1` also disables automatic Wake reinforcement so repeated traversal can use the same graph snapshot.
 
+For an existing database, run the [incoming-edge index migration](docs/migrate-incoming-edge-index.sql) in autocommit mode. Sleep maintenance uses a one-second lock deadline and a five-second deadline per SQL statement. A maintenance timeout rolls back the transaction.
+
 See [the legacy dream edge migration](docs/migrate-dream-insights.sql) for optional cleanup of existing installations.
 
 ### Recent audit & hardening fixes
@@ -134,7 +140,7 @@ A pre-release audit resolved the following correctness, security, and concurrenc
 
 - **Signal & grounding correctness:** Separated internal lifecycle plumbing signals from `kind = "external"` signals so external events with valid domains update attention and beliefs; unified canonical `source_type` classification across grounding checks, Wake consensus reinforcement, and contextual headers; kept unattributed (`persona = ''`) shared graph nodes visible when `RGW_ALLOWED_PERSONAS` is set and added `RGW_EXCLUDED_PERSONAS` for targeted exclusion.
 - **Dream verification & plasticity:** Built `dream_residues` strictly from Pass-3 verified pairs with SQL `happened_before` chronology validation; fixed child-walker `SelfModel` delta multiplication and lineage deduplication across `domain_agreement`, `merge_mass`, and `novelty_score`; bounded Mistake-LTD to match both `hop.from` and `hop.to`, preserve Welford `fitness_mean`, and never raise weak edges on failure.
-- **Persistence & startup safety:** Validated/sanitized all `SelfModel` floats before JSON serialization so `NaN`/`Infinity` cannot persist as `null`; isolated legacy `rgw_self_model` bootstrap fallback to `persona_id == "default"` (or explicit migration opt-in); logged and skipped malformed `mistake_lesson` rows on boot instead of failing startup.
+- **Persistence & startup safety:** Validated/sanitized all `SelfModel` floats before JSON serialization so `NaN`/`Infinity` cannot persist as `null`; isolated legacy `rgw_self_model` bootstrap fallback to `persona_id == "default"` (or explicit migration opt-in); filtered malformed `mistake_lesson` JSON and capped startup loading at 256 rows for the active persona.
 - **Security, async concurrency & SQL:** Removed rate-limit admission from unauthenticated `/health` and `/ready` probes; moved blocking ONNX embeddings off Tokio async worker threads and skipped embedding synthetic walk-step signals; released the `self_model` lock before full-table sleep SQL; enforced UTC session handling and wildcard escaping in `/recall`; bounded outbound HTTP response reads, UTF-8 truncation, and audio subprocess timeouts; and enforced `GraphScope` and `Compliant`-mode immutability consistently across secondary routes.
 
 ## Configuration

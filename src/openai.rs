@@ -201,6 +201,7 @@ pub async fn chat_completions(
         req.rgw_steps,
         &self_model,
         walk_opts,
+        false,
     )
     .await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "walk failed"))?;
 

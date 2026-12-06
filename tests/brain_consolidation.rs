@@ -124,6 +124,25 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
         motor_gate: motor_gate.clone(),
     }));
 
+    let edges_snapshot = || sqlx::query_scalar::<_, String>(
+        "SELECT to_jsonb(e)::text FROM memory_edges e ORDER BY id",
+    ).fetch_all(&pool);
+    let edges_before = edges_snapshot().await?;
+    let model_before = serde_json::to_value(&*model.lock().await)?;
+    for (mode, seed) in [("autonomous", None), ("autonomous", Some(u64::MAX)), ("compliant", Some(u64::MAX))] {
+        let (status, walk) = post(&app, "/walk", json!({
+            "steps": 6, "dry_run": true, "rgw_mode": mode, "seed": seed,
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{walk}");
+        assert!(walk["total_hops"].as_u64().unwrap() > 0, "{walk}");
+        assert_eq!(edges_snapshot().await?, edges_before, "{mode}");
+        assert_eq!(serde_json::to_value(&*model.lock().await)?, model_before, "{mode}");
+        let (status, _) = post(&app, "/outcomes", json!({
+            "trace_id": walk["eligibility_trace_id"], "success": true,
+        })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     let (status, walk) = post(&app, "/walk", json!({"steps":6})).await;
     assert_eq!(status, StatusCode::OK, "{walk}");
     assert!(
@@ -141,6 +160,20 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
 
     let failure = json!({"trace_id": walk["eligibility_trace_id"], "success": false,
         "error_kind": "temporal_place_bleed", "offending_node_ids": [A1]});
+    let mut blocker = pool.begin().await?;
+    sqlx::query("LOCK TABLE memory_edges IN SHARE MODE").execute(&mut *blocker).await?;
+    let feedback = tokio::spawn({
+        let (app, failure) = (app.clone(), failure.clone());
+        async move { post(&app, "/outcomes", failure).await }
+    });
+    wait_for_edge_writer(&pool).await?;
+    let guard = tokio::time::timeout(Duration::from_millis(250), model.lock()).await?;
+    blocker.rollback().await?;
+    let (status, response) = feedback.await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+    close_to(weight(&pool, bridge).await, 0.455);
+    assert!(guard.mistake_lessons.is_empty());
+    drop(guard);
     for endpoint in ["/outcomes", "/diverger/outcome"] {
         let (status, response) = post(&app, endpoint, failure.clone()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{response}");
@@ -269,6 +302,7 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
         let mut sm = model.lock().await;
         sm.mode = CognitiveMode::Autonomous;
         sm.arousal = 0.6;
+        sm.last_affect_update_at = 0.0;
         sm.wounds.insert("alpha".into(), 0.4);
     }
     let mut blocker = pool.begin().await?;
@@ -277,20 +311,7 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
         let (pool, model, motor_gate) = (pool.clone(), model.clone(), motor_gate.clone());
         async move { dream::dream(&pool, &model, &motor_gate, Default::default()).await }
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'memory_edges'::regclass
-                                AND mode = 'RowExclusiveLock' AND NOT granted)",
-            )
-            .fetch_one(&pool)
-            .await?;
-            if waiting {
-                return Ok::<(), sqlx::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await??;
+    wait_for_edge_writer(&pool).await?;
     let guard = tokio::time::timeout(Duration::from_millis(250), model.lock()).await?;
     drop(guard);
     blocker.rollback().await?;
@@ -363,5 +384,23 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
             .total_signals_processed,
         8
     );
+    Ok(())
+}
+
+async fn wait_for_edge_writer(pool: &PgPool) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'memory_edges'::regclass
+                                AND mode = 'RowExclusiveLock' AND NOT granted)",
+            )
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await??;
     Ok(())
 }

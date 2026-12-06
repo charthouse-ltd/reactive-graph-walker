@@ -625,7 +625,7 @@ pub async fn try_walk_parallel_with(
     }
     anyhow::ensure!(opts.override_emotion.as_ref().is_none_or(EmotionalState::is_finite),
         "emotional_state values must be finite");
-    let (output, results, _) = try_walk_with_session(pool, n_walkers, steps, self_model, opts).await?;
+    let (output, results, _) = try_walk_with_session(pool, n_walkers, steps, self_model, opts, false).await?;
     Ok((output, results))
 }
 
@@ -635,9 +635,10 @@ pub(crate) async fn try_walk_with_session(
     steps: usize,
     self_model: &std::sync::Arc<tokio::sync::Mutex<SelfModel>>,
     opts: WalkOptions,
+    dry_run: bool,
 ) -> anyhow::Result<(WalkOutput, Vec<WalkerResult>, Option<crate::branching::Session>)> {
     use crate::branching::Phase;
-    let isolated = opts.seed.is_some() || opts.arm.is_some();
+    let isolated = dry_run || opts.seed.is_some() || opts.arm.is_some();
     let (mode, refractory) = {
         let model = self_model.lock().await;
         (model.mode.clone(), model.refractory_nodes(core::now()))
@@ -680,7 +681,7 @@ pub(crate) async fn try_walk_with_session(
     };
 
     // Statistics (spec §13): only for walks seeded by the configured mode, never for eval arms.
-    if mode == core::CognitiveMode::Autonomous && opts.arm.is_none() {
+    if mode == core::CognitiveMode::Autonomous && opts.arm.is_none() && !dry_run {
         match (seed_mode, &plan, opts.cue_embedding.as_deref()) {
             (crate::seeding::SeedMode::Query, Some(p), _) => {
                 let (pool, plan) = (pool.clone(), p.clone());
@@ -888,12 +889,15 @@ pub(crate) async fn try_walk_with_session(
     let walk_ms = walk_start.elapsed().as_secs_f64() * 1000.0;
 
     // ── Flush edge cache writes to DB ──
-    if let Some(session) = &session {
-        let sm = self_model.lock().await;
-        if sm.mode == core::CognitiveMode::Autonomous && !deterministic && !isolated {
-            let mut blocked = sm.refractory_nodes(core::now());
+    if !deterministic && !isolated && let Some(session) = &session {
+        let blocked = {
+            let sm = self_model.lock().await;
+            (sm.mode == core::CognitiveMode::Autonomous).then(|| sm.refractory_nodes(core::now()))
+        };
+        if let Some(mut blocked) = blocked {
             blocked.extend(refractory.iter().copied());
-            db::reinforce_wake_consensus(pool, &session.grounded_consensus_edges(&blocked)).await?;
+            let edges = session.grounded_consensus_edges(&blocked);
+            db::reinforce_wake_consensus(pool, &edges).await?;
         }
     }
 
@@ -1021,11 +1025,10 @@ pub(crate) async fn try_walk_with_session(
     }
 
     // Behavioral integration metric: track novelty and repetition tendency.
-    let repeated = {
-        let sm = self_model.lock().await;
-        sm.consecutive_repetitions > 1
-    };
-    crate::metrics::record_walk_session(output.novelty_score, repeated);
+    if !dry_run {
+        let repeated = self_model.lock().await.consecutive_repetitions > 1;
+        crate::metrics::record_walk_session(output.novelty_score, repeated);
+    }
 
     // Return both output and walker results for post-walk analysis
     Ok((output, walker_results, session))

@@ -56,6 +56,9 @@ pub struct WalkRequest {
     /// Makes this walk deterministic with the given base seed.
     #[serde(default)]
     pub seed: Option<u64>,
+    /// Run against a private snapshot with no graph writes or live learning.
+    #[serde(default)]
+    pub dry_run: bool,
     /// Evaluation arm (`fixed`, `query`, `query:linear`, `vector`, `ppr`, `drop:<bias>`).
     /// Accepted only when the server runs with `RGW_EVAL=1`.
     #[serde(default)]
@@ -437,7 +440,8 @@ async fn walk(
 
     // A lowered mode belongs to this request, including its critic updates. It is
     // never exposed to concurrent walks, the diverger or the dream loop.
-    let self_model = request_self_model(&state.self_model, req.rgw_mode.as_deref(), req.seed.is_some() || arm.is_some()).await?;
+    let isolated = req.dry_run || req.seed.is_some() || arm.is_some();
+    let self_model = request_self_model(&state.self_model, req.rgw_mode.as_deref(), isolated).await?;
 
     // The query, embedded. Too short or not embeddable means a fixed-seed walk. The rollback
     // mode and the `fixed` arm do not embed at all; an eval arm embeds without the cache, so
@@ -459,6 +463,7 @@ async fn walk(
         steps,
         &self_model,
         opts,
+        req.dry_run,
     )
     .await.map_err(|e| { tracing::error!(%e, "walk failed"); (StatusCode::INTERNAL_SERVER_ERROR, "walk failed") })?;
 
@@ -468,7 +473,7 @@ async fn walk(
     let eligibility_trace_id = uuid::Uuid::new_v4();
     let model = self_model.lock().await;
     let persistent = Arc::ptr_eq(&self_model, &state.self_model) && model.mode == CognitiveMode::Autonomous;
-    {
+    if !req.dry_run {
         let mut traces = state.motor_gate.eligibility.lock().unwrap_or_else(|error| error.into_inner());
         if persistent && let Some(session) = &session {
             state.diverger.suppress_walk_seeds(session);
@@ -1122,18 +1127,19 @@ struct NotifyRequest {
 async fn diverger_notify(
     State(state): State<Arc<AppState>>,
     Json(req): Json<NotifyRequest>,
-) -> StatusCode {
+) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
     if !req.delta.is_finite() {
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     }
-    state.diverger.notify_edge_change(EdgeChange {
+    let queued = state.diverger.notify_edge_change(EdgeChange {
         edge_id: req.edge_id,
         source_id: req.source_id,
         target_id: req.target_id,
         delta: req.delta.clamp(-1.0, 1.0),
         edge_type: req.edge_type,
     });
-    StatusCode::ACCEPTED
+    let status = if queued { StatusCode::ACCEPTED } else { StatusCode::SERVICE_UNAVAILABLE };
+    Ok((status, Json(serde_json::json!({"queued": queued, "dropped": !queued}))))
 }
 
 /// POST /edge — create a new edge (node genesis / graph expansion)
@@ -2170,6 +2176,34 @@ mod mode_ceiling_tests {
         let snapshot = request_self_model(&shared, None, true).await.unwrap();
         snapshot.lock().await.learned_bias_rotation += 1;
         assert_eq!(shared.lock().await.learned_bias_rotation, 0);
+    }
+
+    #[tokio::test]
+    async fn unseeded_dry_run_skips_live_session_start() {
+        let state = state(CognitiveMode::Autonomous).await;
+        let before = serde_json::to_value(&*state.self_model.lock().await).unwrap();
+        let req: WalkRequest = serde_json::from_value(serde_json::json!({"dry_run": true})).unwrap();
+        assert_eq!(req.seed, None);
+        // The fixture DB is unavailable, so verify the path up to the first read.
+        assert_eq!(walk(State(state.clone()), Json(req)).await.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(serde_json::to_value(&*state.self_model.lock().await).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn notify_reports_queue_admission_and_drop() {
+        let state = state(CognitiveMode::Compliant).await;
+        let notify = || NotifyRequest {
+            edge_id: 1, source_id: 1, target_id: 2, delta: 0.1, edge_type: "related".into(),
+        };
+        let sender = state.diverger.stimulus_sender();
+        let permits = sender.try_reserve_many(sender.max_capacity()).unwrap();
+        let (status, Json(body)) = diverger_notify(State(state.clone()), Json(notify())).await.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, serde_json::json!({"queued": false, "dropped": true}));
+        drop(permits);
+        let (status, Json(body)) = diverger_notify(State(state), Json(notify())).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body, serde_json::json!({"queued": true, "dropped": false}));
     }
 
     #[tokio::test]

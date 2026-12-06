@@ -104,6 +104,22 @@ fn graph_distances(start: i32, adjacency: &HashMap<i32, HashSet<i32>>) -> HashMa
     distances
 }
 
+fn settle_wake_affect(sm: &mut SelfModel, now: f64) -> f32 {
+    sm.relax_affect(now);
+    let previous_arousal = sm.arousal;
+    sm.arousal = sm.arousal * 0.6 + 0.30 * 0.4;
+    sm.phasic_arousal *= 0.25;
+    sm.mood_arousal = (sm.arousal - sm.phasic_arousal).clamp(0.10, 0.85);
+    sm.rpe_momentum *= 0.50;
+    sm.phasic_valence *= 0.25;
+    sm.mood_valence = core::BASELINE_VALENCE + (sm.mood_valence - core::BASELINE_VALENCE) * 0.70;
+    sm.valence = (sm.mood_valence + sm.phasic_valence).clamp(-1.0, 1.0);
+    sm.energy = (sm.energy + (0.80 - sm.energy) * 0.60).clamp(0.0, 1.0);
+    sm.last_affect_update_at = now;
+    sm.prune_consolidation_memory(now);
+    sm.arousal - previous_arousal
+}
+
 async fn consolidate(
     pool: &PgPool,
     self_model: &Arc<tokio::sync::Mutex<SelfModel>>,
@@ -119,22 +135,8 @@ async fn consolidate(
         if sm.mode == core::CognitiveMode::Compliant {
             return Ok(DreamReport::default());
         }
-        if sm.last_affect_update_at == 0.0 {
-            sm.sync_affect_from_legacy();
-        }
-        let previous_arousal = sm.arousal;
-        sm.arousal = sm.arousal * 0.6 + 0.30 * 0.4;
-        sm.phasic_arousal *= 0.25;
-        sm.mood_arousal = (sm.arousal - sm.phasic_arousal).clamp(0.10, 0.85);
-        sm.rpe_momentum *= 0.50;
-        sm.phasic_valence *= 0.25;
-        sm.mood_valence = core::BASELINE_VALENCE + (sm.mood_valence - core::BASELINE_VALENCE) * 0.70;
-        sm.valence = (sm.mood_valence + sm.phasic_valence).clamp(-1.0, 1.0);
-        sm.energy = (sm.energy + (0.80 - sm.energy) * 0.60).clamp(0.0, 1.0);
-        let now = core::now();
-        sm.last_affect_update_at = now;
-        sm.prune_consolidation_memory(now);
-        (sm.clone(), sm.arousal - previous_arousal)
+        let shift = settle_wake_affect(&mut sm, core::now());
+        (sm.clone(), shift)
     };
     motor_gate.restore_outcomes(pool).await;
     let memory = motor_gate.consolidate_episodes();
@@ -230,21 +232,26 @@ async fn consolidate(
         })
     };
     let verified_pairs: Vec<_> = verified.iter().map(|c| (c.a, c.b)).collect();
+    if self_model.lock().await.mode != core::CognitiveMode::Autonomous {
+        return Ok(report);
+    }
+    report.edges_created = db::persist_dream_bridges(pool, &verified_pairs, config.max_new_edges.min(4)).await?;
+
+    let now = core::now();
+    let residues: Vec<_> = verified.into_iter().take(2).filter_map(|c| Some(DreamResidue {
+        node_ids: vec![c.a, c.b],
+        anchor_a: anchor(c.a)?, anchor_b: anchor(c.b)?, bridge_tension: c.salience,
+        wake_mood_shift, expires_at: now + 86_400.0,
+    })).collect();
     let mut sm = self_model.lock().await;
     if sm.mode == core::CognitiveMode::Autonomous {
-        report.edges_created = db::persist_dream_bridges(pool, &verified_pairs, config.max_new_edges.min(4)).await?;
         for domain in replayed {
             if let Some(wound) = sm.wounds.get_mut(&domain) {
                 *wound *= 0.95;
             }
         }
-        let residues: Vec<_> = verified.into_iter().take(2).filter_map(|c| Some(DreamResidue {
-            node_ids: vec![c.a, c.b],
-            anchor_a: anchor(c.a)?, anchor_b: anchor(c.b)?, bridge_tension: c.salience,
-            wake_mood_shift, expires_at: core::now() + 86_400.0,
-        })).collect();
         if residues.is_empty() {
-            sm.prune_consolidation_memory(core::now());
+            sm.prune_consolidation_memory(now);
         } else {
             sm.dream_residues = residues;
         }
@@ -490,6 +497,31 @@ pub fn start_dream_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_settles_affect_after_idle_decay() {
+        let mut idle = SelfModel::new();
+        idle.mode = core::CognitiveMode::Autonomous;
+        let start = 1_000.0;
+        idle.apply_affective_event(-0.9, 0.4, 1.0, start);
+        let mut immediate = idle.clone();
+        settle_wake_affect(&mut immediate, start);
+
+        let wake = start + 3_600.0;
+        let mut expected = idle.clone();
+        expected.relax_affect(wake);
+        let expected_arousal = expected.arousal * 0.6 + 0.30 * 0.4;
+        let expected_valence = core::BASELINE_VALENCE
+            + (expected.mood_valence - core::BASELINE_VALENCE) * 0.70
+            + expected.phasic_valence * 0.25;
+        let shift = settle_wake_affect(&mut idle, wake);
+        assert_eq!(idle.last_affect_update_at, wake);
+        assert!((idle.arousal - expected_arousal).abs() < 1e-6);
+        assert!((idle.valence - expected_valence).abs() < 1e-6);
+        assert!((shift - (expected_arousal - expected.arousal)).abs() < 1e-6);
+        assert!(idle.arousal < immediate.arousal);
+        assert!(idle.valence > immediate.valence);
+    }
 
     fn doms(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

@@ -819,8 +819,8 @@ impl Diverger {
     /// Notify the Diverger that an edge was changed.
     /// This is the ONLY input the Diverger needs.
     /// Call this from: walker traversal, unconscious tax, memory storage, outcome learning.
-    pub fn notify_edge_change(&self, change: EdgeChange) {
-        self.notify_stimulus(Stimulus::external_edge(change));
+    pub fn notify_edge_change(&self, change: EdgeChange) -> bool {
+        self.notify_stimulus(Stimulus::external_edge(change))
     }
 
     /// Clone of the inbox sender, for the tension engine to emit pulses into.
@@ -838,14 +838,16 @@ impl Diverger {
         }
     }
 
-    /// Queue any stimulus (edge change, tension pulse, or feedback hop).
-    pub fn notify_stimulus(&self, s: Stimulus) {
-        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.edge_tx.try_send(s) {
+    /// Return whether the inbox accepted the stimulus.
+    pub fn notify_stimulus(&self, s: Stimulus) -> bool {
+        if self.edge_tx.try_send(s).is_err() {
             let n = self.edges_dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n.is_multiple_of(1000) {
-                tracing::warn!("[diverger] edge queue full ({} capacity); dropped {} changes so far", EDGE_QUEUE_CAPACITY, n);
+                tracing::warn!("[diverger] inbox full or closed; dropped {} changes so far", n);
             }
+            return false;
         }
+        true
     }
 
     /// Get current statistics

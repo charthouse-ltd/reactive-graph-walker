@@ -1378,6 +1378,13 @@ pub(crate) async fn recent_motor_outcomes(pool: &PgPool) -> anyhow::Result<Vec<S
     .await?)
 }
 
+async fn begin_graph_write(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('lock_timeout', '1s', true), set_config('statement_timeout', '5s', true)")
+        .execute(&mut *tx).await?;
+    Ok(tx)
+}
+
 pub(crate) async fn reinforce_wake_consensus(pool: &PgPool, ids: &[i32]) -> Result<(), sqlx::Error> {
     if ids.is_empty() {
         return Ok(());
@@ -1385,6 +1392,7 @@ pub(crate) async fn reinforce_wake_consensus(pool: &PgPool, ids: &[i32]) -> Resu
     let scope = GraphScope::from_env();
     let source = scope.predicate("s", 2);
     let target = scope.predicate("t", 2);
+    let mut tx = begin_graph_write(pool).await?;
     sqlx::query(&format!(
         "UPDATE memory_edges e SET weight = GREATEST(e.weight,
             LEAST(CASE WHEN e.edge_type = 'analogous_to' THEN 0.45 ELSE 1.0 END, e.weight + 0.015)),
@@ -1395,15 +1403,15 @@ pub(crate) async fn reinforce_wake_consensus(pool: &PgPool, ids: &[i32]) -> Resu
            AND e.edge_type <> 'contradicts'
            AND (lower(trim(s.source_type)) = ANY($5) OR lower(trim(t.source_type)) = ANY($5))",
     )).bind(ids).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
-        .bind([EPISODIC_SOURCES, REFERENCE_SOURCES].concat()).execute(pool).await?;
-    Ok(())
+        .bind([EPISODIC_SOURCES, REFERENCE_SOURCES].concat()).execute(&mut *tx).await?;
+    tx.commit().await
 }
 
 pub(crate) async fn sleep_homeostasis(pool: &PgPool) -> Result<(), sqlx::Error> {
     let scope = GraphScope::from_env();
     let source = scope.predicate("s", 1);
     let target = scope.predicate("t", 1);
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_graph_write(pool).await?;
     let endpoints = format!("e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}");
     let associative = "e.edge_type IN ('similar','reminds_of','dream_insight','analogous_to')
                        AND COALESCE(e.last_traversed, e.created_at) < timezone('UTC', now()) - interval '7 days'";
@@ -1472,7 +1480,7 @@ pub(crate) async fn persist_dream_bridges(pool: &PgPool, pairs: &[(i32, i32)], l
     let scope = GraphScope::from_env();
     let source = scope.predicate("s", 3);
     let target = scope.predicate("t", 3);
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_graph_write(pool).await?;
     let mut inserted = 0;
     for &(a, b) in pairs {
         if inserted == limit {
@@ -1516,7 +1524,7 @@ pub(crate) async fn persist_wake_feedback(
     if wake_feedback_exists(pool, id).await? {
         return Ok(false);
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_graph_write(pool).await?;
     let inserted = sqlx::query(
         "INSERT INTO rgw_episodes (occurred_at,kind,headline,detail,source_type,source_ref)
          VALUES (timezone('UTC', now()),$1,$2,$3,'walk_outcome',$4)
@@ -1566,27 +1574,22 @@ pub(crate) async fn persist_wake_feedback(
 }
 
 pub async fn active_mistake_lessons(pool: &PgPool) -> Result<Vec<crate::core::MistakeLesson>, sqlx::Error> {
-    #[derive(serde::Deserialize)]
-    struct LessonRecord {
-        persona: String,
-        lesson: Option<crate::core::MistakeLesson>,
-    }
-    let records: Vec<(i32, Option<String>)> = sqlx::query_as(
-        "SELECT id, detail FROM rgw_episodes
-         WHERE source_type = 'walk_outcome' AND kind = 'mistake_lesson'
-           AND occurred_at > timezone('UTC', now()) - interval '72 hours'
-         ORDER BY occurred_at DESC, id DESC"
-    ).fetch_all(pool).await?;
-    let persona = crate::core::persona_id();
+    let records: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT id, (payload->'lesson')::text
+         FROM (
+             SELECT id, occurred_at,
+                 CASE WHEN pg_input_is_valid(detail, 'jsonb') THEN detail::jsonb END AS payload
+             FROM rgw_episodes
+             WHERE source_type = 'walk_outcome' AND kind = 'mistake_lesson'
+               AND occurred_at > timezone('UTC', now()) - interval '72 hours'
+         ) AS recent
+         WHERE payload->>'persona' = $1 AND jsonb_typeof(payload->'lesson') = 'object'
+         ORDER BY occurred_at DESC, id DESC LIMIT 256"
+    ).bind(crate::core::persona_id()).fetch_all(pool).await?;
     let mut lessons = Vec::new();
     for (id, value) in records {
-        match serde_json::from_str::<LessonRecord>(value.as_deref().unwrap_or_default()) {
-            Ok(LessonRecord { persona: owner, lesson: Some(lesson) }) => {
-                if owner == persona && lessons.len() < 256 {
-                    lessons.push(lesson);
-                }
-            }
-            Ok(_) => tracing::warn!(id, "skipping empty mistake lesson"),
+        match serde_json::from_str(&value) {
+            Ok(lesson) => lessons.push(lesson),
             Err(error) => tracing::warn!(id, %error, "skipping malformed mistake lesson"),
         }
     }
