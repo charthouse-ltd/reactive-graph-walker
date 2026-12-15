@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::expression::Intent;
+use crate::reasoning::{MAX_LATENT_ABS, distance, valid_latent};
 use crate::predictor::{LATENT_DIM, Latent};
 
 // ── Provenance ─────────────────────────────────────────────────────────────
@@ -167,7 +168,7 @@ pub enum LearnError {
 impl std::fmt::Display for LearnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidVector { field } => write!(f, "{field} must be {LATENT_DIM} finite numbers"),
+            Self::InvalidVector { field } => write!(f, "{field} must be {LATENT_DIM} finite numbers within ±{MAX_LATENT_ABS}"),
             Self::TooManyActionFeatures { limit } => write!(f, "at most {limit} finite action features"),
             Self::TooManySourceNodes { limit } => write!(f, "at most {limit} source nodes"),
             Self::InvalidContext { limit } => write!(f, "listener_scope and context are at most {limit} characters"),
@@ -205,7 +206,7 @@ const MEAN_ACTION_PRIOR: f64 = 20.0;
 
 /// The two things a prediction can be about. They are different kinds of
 /// vector (a reply versus a path summary), so nothing is shared between them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Objective {
     /// Embedding of the attributed external reply.
@@ -230,16 +231,13 @@ pub struct ActionContext {
 
 impl ActionContext {
     fn features(&self) -> Result<Vec<f32>, LearnError> {
-        let finite = |values: &[f32]| values.iter().all(|x| x.is_finite());
-        if !finite(&self.state) {
+        if !valid_latent(&self.state) {
             return Err(LearnError::InvalidVector { field: "state" });
         }
-        if self.previous_state.as_ref().is_some_and(|p| !finite(p)) {
+        if self.previous_state.as_ref().is_some_and(|p| !valid_latent(p)) {
             return Err(LearnError::InvalidVector { field: "previous_state" });
         }
-        if self.action_features.len() > ACTION_FEATURES || !finite(&self.action_features) || !finite(&self.affect) {
-            return Err(LearnError::TooManyActionFeatures { limit: ACTION_FEATURES });
-        }
+        validate_features(&self.action_features, &self.affect)?;
         let clip = |x: f32| x.clamp(-MAX_FEATURE, MAX_FEATURE);
         let mut action = [0.0f32; ACTION_FEATURES];
         action.iter_mut().zip(&self.action_features).for_each(|(a, x)| *a = clip(*x));
@@ -260,8 +258,15 @@ impl ActionContext {
     }
 }
 
-fn l2(a: &Latent, b: &Latent) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>().sqrt() as f32
+fn validate_features(action: &[f32], affect: &[f32]) -> Result<(), LearnError> {
+    if action.len() > ACTION_FEATURES || !action.iter().chain(affect).all(|x| x.is_finite()) {
+        return Err(LearnError::TooManyActionFeatures { limit: ACTION_FEATURES });
+    }
+    Ok(())
+}
+
+fn l2(a: &Latent, b: &Latent) -> Result<f32, LearnError> {
+    distance(a, b).map(|d| d as f32).ok_or(LearnError::InvalidVector { field: "prediction error" })
 }
 
 /// One prediction scored against what happened, made before any update.
@@ -387,14 +392,14 @@ impl ActionOutcomePredictor {
     /// Score the current prediction and both baselines against `outcome`.
     /// Reads only: nothing is recorded and nothing is learned.
     pub fn score(&self, objective: Objective, context: &ActionContext, outcome: &Latent) -> Result<PrequentialScore, LearnError> {
-        if !outcome.iter().all(|x| x.is_finite()) {
+        if !valid_latent(outcome) {
             return Err(LearnError::InvalidVector { field: "outcome" });
         }
         Ok(PrequentialScore {
             objective,
-            error: l2(&self.predict(objective, context)?, outcome),
-            persistence_error: l2(&context.state, outcome),
-            mean_action_error: l2(&self.head(objective).mean_action(context), outcome),
+            error: l2(&self.predict(objective, context)?, outcome)?,
+            persistence_error: l2(&context.state, outcome)?,
+            mean_action_error: l2(&self.head(objective).mean_action(context), outcome)?,
         })
     }
 
@@ -411,16 +416,6 @@ impl ActionOutcomePredictor {
         let score = self.score(objective, context, outcome)?;
         let phi = context.features()?;
         let head = &mut self.heads[objective as usize];
-        head.totals.add(&score);
-
-        // Mean-action baseline: bounded number of expressions, first come.
-        let tracked = head.actions.len();
-        if tracked < MAX_TRACKED_ACTIONS || head.actions.contains_key(&context.expression_id) {
-            let (seen, sum) = head.actions.entry(context.expression_id).or_insert((0, [0.0; LATENT_DIM]));
-            *seen = seen.saturating_add(1);
-            sum.iter_mut().zip(outcome.iter().zip(&context.state)).for_each(|(s, (y, z))| *s += *y as f64 - *z as f64);
-        }
-
         // Error of the displacement prediction, norm-clipped.
         let predicted = head.displacement(&phi);
         // In f64, so that the difference of two large finite values stays finite.
@@ -440,8 +435,20 @@ impl ActionOutcomePredictor {
                 row.iter_mut().for_each(|w| *w *= MAX_ROW_NORM / norm);
             }
         }
-        if updated.iter().all(|w| w.is_finite()) {
-            head.weights = updated;
+        if !updated.iter().all(|w| w.is_finite()) {
+            return Err(LearnError::InvalidVector { field: "weights" });
+        }
+        head.weights = updated;
+        head.totals.add(&score);
+
+        // Mean-action baseline: bounded number of expressions, first come.
+        let tracked = head.actions.len();
+        if tracked < MAX_TRACKED_ACTIONS || head.actions.contains_key(&context.expression_id) {
+            let (seen, sum) = head.actions.entry(context.expression_id).or_insert((0, [0.0; LATENT_DIM]));
+            if *seen < u32::MAX {
+                *seen += 1;
+                sum.iter_mut().zip(outcome.iter().zip(&context.state)).for_each(|(s, (y, z))| *s += *y as f64 - *z as f64);
+            }
         }
         Ok(score)
     }
@@ -471,7 +478,7 @@ struct Arm {
 /// context or arm is refused and nothing learned is evicted.
 #[derive(Debug, Clone, Default)]
 pub struct PreferenceBandit {
-    contexts: BTreeMap<String, BTreeMap<i64, Arm>>,
+    contexts: BTreeMap<PreferenceContext, BTreeMap<i64, Arm>>,
     feedback: u64,
     accepted: u64,
 }
@@ -479,21 +486,21 @@ pub struct PreferenceBandit {
 impl PreferenceBandit {
     /// Learned utility in `-1..=1`; `None` when this arm has drawn no
     /// feedback in this context. No evidence is not zero.
-    pub fn utility(&self, context: &str, arm: i64) -> Option<f32> {
+    pub fn utility(&self, context: &PreferenceContext, arm: i64) -> Option<f32> {
         self.contexts.get(context)?.get(&arm).filter(|a| a.pulls > 0).map(|a| a.utility)
     }
 
     /// The arm to try among `approved`, by upper confidence bound. Only the
     /// caller's approved arms are ever returned; ties go to the lowest id.
     /// Deterministic: no randomness, reads only.
-    pub fn select(&self, context: &str, approved: &[i64]) -> Option<i64> {
+    pub fn select(&self, context: &PreferenceContext, approved: &[i64]) -> Option<i64> {
         self.select_with(context, approved, &|_| 0.0)
     }
 
     /// [`Self::select`] with a prior added to each arm's bound, for example
     /// what a predictor expects of it. The prior is advice, not evidence: it
     /// is clamped to `-1..=1`, ignored when not finite, and stored nowhere.
-    pub fn select_with(&self, context: &str, approved: &[i64], prior: &dyn Fn(i64) -> f32) -> Option<i64> {
+    pub fn select_with(&self, context: &PreferenceContext, approved: &[i64], prior: &dyn Fn(i64) -> f32) -> Option<i64> {
         let arms = self.contexts.get(context);
         let arm = |id: i64| arms.and_then(|a| a.get(&id)).copied().unwrap_or_default();
         let total: u32 = approved.iter().map(|id| arm(*id).pulls).sum();
@@ -507,23 +514,33 @@ impl PreferenceBandit {
 
     /// Move the arm's utility toward the feedback's reward. Returns the new
     /// utility. Needs proof that the feedback came from outside.
-    pub fn update(&mut self, _evidence: ExternalEvidence, context: &str, arm: i64, feedback: Feedback) -> Result<f32, LearnError> {
-        if context.chars().count() > MAX_CONTEXT_CHARS {
+    pub fn update(&mut self, _evidence: ExternalEvidence, context: &PreferenceContext, arm: i64, feedback: Feedback) -> Result<f32, LearnError> {
+        self.validate_update(context, arm)?;
+        Ok(self.apply(context, arm, feedback))
+    }
+
+    fn validate_update(&self, context: &PreferenceContext, arm: i64) -> Result<(), LearnError> {
+        if context.0.chars().count() > MAX_CONTEXT_CHARS || context.1.chars().count() > MAX_CONTEXT_CHARS {
             return Err(LearnError::InvalidContext { limit: MAX_CONTEXT_CHARS });
         }
-        if !self.contexts.contains_key(context) && self.contexts.len() >= MAX_BANDIT_CONTEXTS {
+        if let Some(arms) = self.contexts.get(context) {
+            if !arms.contains_key(&arm) && arms.len() >= MAX_ARMS_PER_CONTEXT {
+                return Err(LearnError::CapacityExceeded { what: "preference arms", limit: MAX_ARMS_PER_CONTEXT });
+            }
+        } else if self.contexts.len() >= MAX_BANDIT_CONTEXTS {
             return Err(LearnError::CapacityExceeded { what: "preference contexts", limit: MAX_BANDIT_CONTEXTS });
         }
-        let arms = self.contexts.entry(context.to_string()).or_default();
-        if !arms.contains_key(&arm) && arms.len() >= MAX_ARMS_PER_CONTEXT {
-            return Err(LearnError::CapacityExceeded { what: "preference arms", limit: MAX_ARMS_PER_CONTEXT });
-        }
+        Ok(())
+    }
+
+    fn apply(&mut self, context: &PreferenceContext, arm: i64, feedback: Feedback) -> f32 {
+        let arms = self.contexts.entry(context.clone()).or_default();
         let entry = arms.entry(arm).or_default();
         entry.pulls = entry.pulls.saturating_add(1);
         entry.utility = (entry.utility + (feedback.reward() - entry.utility) / entry.pulls.min(PREFERENCE_WINDOW) as f32).clamp(-1.0, 1.0);
         self.feedback += 1;
         self.accepted += feedback.accepted() as u64;
-        Ok(entry.utility)
+        entry.utility
     }
 
     /// Share of feedback that was `accept` or `continue`; `None` before any.
@@ -807,7 +824,7 @@ pub struct OutcomeReceipt {
     /// The expression's utility for this listener after the update.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preference_utility: Option<f32>,
-    /// The latents belong to an older projection than the predictor's; they
+    /// The latents belong to a different projection from the active one; they
     /// are not comparable, so no prediction was scored or learned.
     pub stale_projection: bool,
     /// Why a learner that had evidence was not updated.
@@ -871,7 +888,7 @@ pub struct LearningStats {
 
 fn latent(values: &[f32], field: &'static str) -> Result<Latent, LearnError> {
     let latent: Latent = values.try_into().map_err(|_| LearnError::InvalidVector { field })?;
-    if latent.iter().all(|x| x.is_finite()) { Ok(latent) } else { Err(LearnError::InvalidVector { field }) }
+    if valid_latent(&latent) { Ok(latent) } else { Err(LearnError::InvalidVector { field }) }
 }
 
 /// All PR 3 learning state: bounded, in memory, lost on restart. It writes
@@ -889,13 +906,38 @@ pub struct LearningEngine {
     projection_revision: Option<i64>,
     projection_resets: u64,
     stale_projection: u64,
-    seen: HashSet<(Uuid, ObservationOrigin, bool)>,
-    seen_order: VecDeque<(Uuid, ObservationOrigin, bool)>,
+    predictions: Recent<(Uuid, Objective)>,
+    preferences: Recent<(Uuid, String)>,
+    diagnostics: Recent<(Uuid, ObservationOrigin, Objective)>,
 }
 
-/// The key the bandit files a listener's situation under.
-pub fn preference_context(listener_scope: &str, context: &str) -> String {
-    format!("{listener_scope}\u{1f}{context}")
+#[derive(Debug)]
+struct Recent<K> {
+    keys: HashSet<K>,
+    order: VecDeque<K>,
+}
+
+impl<K> Default for Recent<K> {
+    fn default() -> Self {
+        Self { keys: HashSet::new(), order: VecDeque::new() }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> Recent<K> {
+    fn insert(&mut self, key: K) {
+        if self.keys.insert(key.clone()) {
+            self.order.push_back(key);
+            if self.order.len() > MAX_RECENT_OUTCOMES {
+                self.keys.remove(&self.order.pop_front().unwrap());
+            }
+        }
+    }
+}
+
+pub type PreferenceContext = (String, String);
+
+pub fn preference_context(listener_scope: &str, context: &str) -> PreferenceContext {
+    (listener_scope.to_owned(), context.to_owned())
 }
 
 impl LearningEngine {
@@ -917,6 +959,17 @@ impl LearningEngine {
     /// external origin scores its prediction, then updates the predictor,
     /// and updates the preference only if feedback is present.
     pub fn record(&mut self, outcome: &ExpressionOutcome) -> Result<OutcomeReceipt, LearnError> {
+        self.record_with_projection(outcome, None, None)
+    }
+
+    /// The installed model wins. Standalone callers can explicitly replace
+    /// the current fingerprint by naming it as the expected predecessor.
+    pub fn record_with_projection(
+        &mut self,
+        outcome: &ExpressionOutcome,
+        active: Option<i64>,
+        replace: Option<i64>,
+    ) -> Result<OutcomeReceipt, LearnError> {
         if outcome.correlation_id.is_nil() {
             return Err(LearnError::NilCorrelationId);
         }
@@ -926,6 +979,7 @@ impl LearningEngine {
         if outcome.listener_scope.chars().count() > MAX_CONTEXT_CHARS || outcome.context.chars().count() > MAX_CONTEXT_CHARS {
             return Err(LearnError::InvalidContext { limit: MAX_CONTEXT_CHARS });
         }
+        validate_features(&outcome.action_features, &outcome.affect)?;
         let observed = outcome.observed_embedding.as_deref().map(|v| latent(v, "observed_embedding")).transpose()?;
         let state = outcome.state.as_deref().map(|v| latent(v, "state")).transpose()?;
         let previous_state = outcome.previous_state.as_deref().map(|v| latent(v, "previous_state")).transpose()?;
@@ -938,7 +992,6 @@ impl LearningEngine {
                     expression_id: outcome.expression_id,
                     action_features: outcome.action_features.clone(),
                 };
-                context.features()?;
                 Some((context, observed))
             }
             _ => None,
@@ -955,67 +1008,73 @@ impl LearningEngine {
             stale_projection: false,
             note: None,
         };
-        let key = (outcome.correlation_id, outcome.origin, outcome.objective == Objective::InternalState);
-        if self.seen.contains(&key) {
-            self.duplicates += 1;
-            return Ok(receipt);
-        }
-        if self.seen_order.len() == MAX_RECENT_OUTCOMES
-            && let Some(oldest) = self.seen_order.pop_front()
-        {
-            self.seen.remove(&oldest);
-        }
-        self.seen.insert(key);
-        self.seen_order.push_back(key);
-        *self.observations.slot(outcome.origin) += 1;
-
+        let id = outcome.correlation_id;
+        let revision = outcome.projection_revision;
         let Some(evidence) = ExternalEvidence::from_origin(outcome.origin) else {
-            // Self-generated. A diagnostic score at most; the projection
-            // revision, the weights, preferences and counters of external
-            // learning are all left exactly as they were.
-            receipt.disposition = Disposition::Quarantined;
+            let key = (id, outcome.origin, outcome.objective);
+            if self.diagnostics.keys.contains(&key) {
+                self.duplicates += 1;
+                return Ok(receipt);
+            }
             if let Some((context, observed)) = &transition
-                && self.projection_revision == Some(outcome.projection_revision)
+                && self.projection_revision == Some(revision)
+                && active.is_none_or(|current| current == revision)
             {
                 let score = self.predictor.score(outcome.objective, context, observed)?;
                 self.self_diagnostics.add(&score);
                 receipt.prediction = Some(score);
             }
+            self.diagnostics.insert(key);
+            *self.observations.slot(outcome.origin) += 1;
+            receipt.disposition = Disposition::Quarantined;
             return Ok(receipt);
         };
 
-        if let Some((context, observed)) = &transition {
-            match self.projection_revision {
-                Some(current) if outcome.projection_revision < current => {
-                    self.stale_projection += 1;
-                    receipt.stale_projection = true;
+        let prediction_key = (id, outcome.objective);
+        let preference_key = (id, outcome.listener_scope.clone());
+        let feedback = outcome.feedback.filter(|_| !self.preferences.keys.contains(&preference_key));
+        let prediction = transition.filter(|_| !self.predictions.keys.contains(&prediction_key));
+        if prediction.is_none() && feedback.is_none()
+            && (self.predictions.keys.contains(&prediction_key) || outcome.feedback.is_some())
+        {
+            self.duplicates += 1;
+            return Ok(receipt);
+        }
+        let key = preference_context(&outcome.listener_scope, &outcome.context);
+        if feedback.is_some() {
+            self.bandit.validate_update(&key, outcome.expression_id)?;
+        }
+        if let Some((context, observed)) = prediction {
+            let authorized = match active {
+                Some(current) => revision == current,
+                None => self.projection_revision == Some(revision) || self.projection_revision == replace,
+            };
+            if authorized {
+                let reset = self.projection_revision.is_some_and(|current| current != revision);
+                // Stage a replacement so a rejected first score cannot erase either head.
+                let mut fresh = reset.then(ActionOutcomePredictor::default);
+                let predictor = fresh.as_mut().unwrap_or(&mut self.predictor);
+                receipt.prediction = Some(predictor.learn(evidence, outcome.objective, &context, &observed)?);
+                if let Some(fresh) = fresh {
+                    self.predictor = fresh;
+                    self.projection_resets += 1;
                 }
-                current => {
-                    if current.is_some_and(|c| c != outcome.projection_revision) {
-                        // A refitted projection is another coordinate system:
-                        // weights and baselines from the old one mean nothing in it.
-                        self.predictor = ActionOutcomePredictor::default();
-                        self.projection_resets += 1;
-                    }
-                    self.projection_revision = Some(outcome.projection_revision);
-                    receipt.prediction = Some(self.predictor.learn(evidence, outcome.objective, context, observed)?);
-                    receipt.prediction_update_applied = true;
-                }
+                self.projection_revision = Some(revision);
+                self.predictions.insert(prediction_key);
+                receipt.prediction_update_applied = true;
+            } else {
+                self.stale_projection += 1;
+                receipt.stale_projection = true;
             }
         }
-        match outcome.feedback {
-            None => self.missing_feedback += 1,
-            Some(feedback) => {
-                let context = preference_context(&outcome.listener_scope, &outcome.context);
-                match self.bandit.update(evidence, &context, outcome.expression_id, feedback) {
-                    Ok(utility) => {
-                        receipt.preference_update_applied = true;
-                        receipt.preference_utility = Some(utility);
-                    }
-                    Err(error) => receipt.note = Some(error.to_string()),
-                }
-            }
+        if let Some(feedback) = feedback {
+            receipt.preference_utility = Some(self.bandit.apply(&key, outcome.expression_id, feedback));
+            receipt.preference_update_applied = true;
+            self.preferences.insert(preference_key);
+        } else if outcome.feedback.is_none() {
+            self.missing_feedback += 1;
         }
+        *self.observations.slot(outcome.origin) += 1;
         receipt.disposition = if receipt.prediction_update_applied || receipt.preference_update_applied {
             Disposition::Applied
         } else {
@@ -1165,10 +1224,10 @@ mod tests {
     #[test]
     fn predictor_stays_finite_and_bounded_on_hostile_input() {
         let mut predictor = ActionOutcomePredictor::default();
-        let huge = [f32::MAX; LATENT_DIM];
+        let huge = [MAX_LATENT_ABS; LATENT_DIM];
         let mut tiny = [0.0; LATENT_DIM];
         for step in 0..200 {
-            tiny[0] = if step % 2 == 0 { f32::MAX } else { -f32::MAX };
+            tiny[0] = if step % 2 == 0 { MAX_LATENT_ABS } else { -MAX_LATENT_ABS };
             let ctx = ActionContext { state: huge, previous_state: Some(tiny), affect: [f32::MAX; 3], expression_id: step, action_features: vec![f32::MAX; ACTION_FEATURES] };
             predictor.learn(external(), Objective::InternalState, &ctx, &tiny).unwrap();
         }
@@ -1199,36 +1258,39 @@ mod tests {
     #[test]
     fn bandit_learns_per_context_from_feedback_and_treats_silence_as_no_evidence() {
         let mut bandit = PreferenceBandit::default();
-        assert_eq!(bandit.utility("evening", 1), None, "no evidence is not zero");
+        let evening = preference_context("", "evening");
+        let morning = preference_context("", "morning");
+        let night = preference_context("", "night");
+        assert_eq!(bandit.utility(&evening, 1), None, "no evidence is not zero");
         assert_eq!(bandit.acceptance_rate(), None);
-        assert_eq!(bandit.select("evening", &[3, 1, 2]), Some(1), "ties go to the lowest id");
-        assert_eq!(bandit.select("evening", &[]), None);
+        assert_eq!(bandit.select(&evening, &[3, 1, 2]), Some(1), "ties go to the lowest id");
+        assert_eq!(bandit.select(&evening, &[]), None);
 
         // Evening: 1 is liked, 2 is not. Morning: the reverse.
         for _ in 0..20 {
-            bandit.update(external(), "evening", 1, Feedback::Accept).unwrap();
-            bandit.update(external(), "evening", 2, Feedback::Stop).unwrap();
-            bandit.update(external(), "morning", 1, Feedback::Reject).unwrap();
-            bandit.update(external(), "morning", 2, Feedback::Continue).unwrap();
+            bandit.update(external(), &evening, 1, Feedback::Accept).unwrap();
+            bandit.update(external(), &evening, 2, Feedback::Stop).unwrap();
+            bandit.update(external(), &morning, 1, Feedback::Reject).unwrap();
+            bandit.update(external(), &morning, 2, Feedback::Continue).unwrap();
         }
-        assert_eq!((bandit.utility("evening", 1), bandit.utility("evening", 2)), (Some(1.0), Some(-1.0)));
-        assert_eq!((bandit.select("evening", &[1, 2]), bandit.select("morning", &[1, 2])), (Some(1), Some(2)));
-        assert_eq!(bandit.select("evening", &[2]), Some(2), "only approved arms are ever returned");
-        assert_eq!(bandit.utility("night", 1), None, "contexts do not leak into each other");
+        assert_eq!((bandit.utility(&evening, 1), bandit.utility(&evening, 2)), (Some(1.0), Some(-1.0)));
+        assert_eq!((bandit.select(&evening, &[1, 2]), bandit.select(&morning, &[1, 2])), (Some(1), Some(2)));
+        assert_eq!(bandit.select(&evening, &[2]), Some(2), "only approved arms are ever returned");
+        assert_eq!(bandit.utility(&night, 1), None, "contexts do not leak into each other");
         // A prior tips a close call, is clamped, and never outweighs much evidence by itself.
-        assert_eq!(bandit.select_with("night", &[1, 2], &|arm| if arm == 2 { 0.3 } else { 0.0 }), Some(2));
-        assert_eq!(bandit.select_with("evening", &[1, 2], &|arm| if arm == 2 { 1e9 } else { f32::NAN }), Some(1));
-        assert_eq!(bandit.utility("evening", 2), Some(-1.0), "and it is not stored");
+        assert_eq!(bandit.select_with(&night, &[1, 2], &|arm| if arm == 2 { 0.3 } else { 0.0 }), Some(2));
+        assert_eq!(bandit.select_with(&evening, &[1, 2], &|arm| if arm == 2 { 1e9 } else { f32::NAN }), Some(1));
+        assert_eq!(bandit.utility(&evening, 2), Some(-1.0), "and it is not stored");
         assert_eq!(bandit.acceptance_rate(), Some(0.5));
 
         // A changed taste is followed; an adjustment request is a mild mark.
         for _ in 0..200 {
-            bandit.update(external(), "evening", 1, Feedback::Reject).unwrap();
+            bandit.update(external(), &evening, 1, Feedback::Reject).unwrap();
         }
-        assert!(bandit.utility("evening", 1).unwrap() < -0.9);
+        assert!(bandit.utility(&evening, 1).unwrap() < -0.9);
         let mut mild = PreferenceBandit::default();
-        assert_eq!(mild.update(external(), "c", 1, Feedback::Slower), Ok(-0.25));
-        assert_eq!(mild.update(external(), "c", 2, Feedback::Correct), Ok(-0.5));
+        assert_eq!(mild.update(external(), &preference_context("", "c"), 1, Feedback::Slower), Ok(-0.25));
+        assert_eq!(mild.update(external(), &preference_context("", "c"), 2, Feedback::Correct), Ok(-0.5));
         for feedback in [Feedback::Accept, Feedback::Reject, Feedback::Correct, Feedback::Repeat, Feedback::Slower, Feedback::Faster, Feedback::Calmer, Feedback::Continue, Feedback::Stop] {
             assert!((-1.0..=1.0).contains(&feedback.reward()));
         }
@@ -1238,15 +1300,15 @@ mod tests {
     fn bandit_is_bounded_and_refuses_instead_of_evicting() {
         let mut bandit = PreferenceBandit::default();
         for arm in 0..MAX_ARMS_PER_CONTEXT as i64 {
-            bandit.update(external(), "c0", arm, Feedback::Accept).unwrap();
+            bandit.update(external(), &preference_context("", "c0"), arm, Feedback::Accept).unwrap();
         }
-        assert_eq!(bandit.update(external(), "c0", 999, Feedback::Accept), Err(LearnError::CapacityExceeded { what: "preference arms", limit: MAX_ARMS_PER_CONTEXT }));
+        assert_eq!(bandit.update(external(), &preference_context("", "c0"), 999, Feedback::Accept), Err(LearnError::CapacityExceeded { what: "preference arms", limit: MAX_ARMS_PER_CONTEXT }));
         for context in 1..MAX_BANDIT_CONTEXTS {
-            bandit.update(external(), &format!("c{context}"), 0, Feedback::Accept).unwrap();
+            bandit.update(external(), &preference_context("", &format!("c{context}")), 0, Feedback::Accept).unwrap();
         }
-        assert_eq!(bandit.update(external(), "one more", 0, Feedback::Accept), Err(LearnError::CapacityExceeded { what: "preference contexts", limit: MAX_BANDIT_CONTEXTS }));
-        assert_eq!(bandit.update(external(), &"x".repeat(MAX_CONTEXT_CHARS + 1), 0, Feedback::Accept), Err(LearnError::InvalidContext { limit: MAX_CONTEXT_CHARS }));
-        assert!(bandit.update(external(), "c0", 0, Feedback::Reject).is_ok(), "known arms keep learning when full");
+        assert_eq!(bandit.update(external(), &preference_context("", "one more"), 0, Feedback::Accept), Err(LearnError::CapacityExceeded { what: "preference contexts", limit: MAX_BANDIT_CONTEXTS }));
+        assert_eq!(bandit.update(external(), &preference_context("", &"x".repeat(MAX_CONTEXT_CHARS + 1)), 0, Feedback::Accept), Err(LearnError::InvalidContext { limit: MAX_CONTEXT_CHARS }));
+        assert!(bandit.update(external(), &preference_context("", "c0"), 0, Feedback::Reject).is_ok(), "known arms keep learning when full");
         assert_eq!(bandit.feedback, (MAX_ARMS_PER_CONTEXT + MAX_BANDIT_CONTEXTS) as u64, "refused updates are not counted");
     }
 
@@ -1439,6 +1501,124 @@ mod tests {
     }
 
     #[test]
+    fn echo_flood_cannot_evict_external_retries() {
+        let mut clean = LearningEngine::default();
+        let mut noisy = LearningEngine::default();
+        let mut event = outcome(ExternalListener, &mut Noise(7), Some(Feedback::Accept));
+        event.correlation_id = Uuid::from_u128(1);
+        assert_eq!(clean.record(&event), noisy.record(&event));
+        let mut echo = event.clone();
+        echo.origin = SelfHeard;
+        for id in 2..=MAX_RECENT_OUTCOMES + 2 {
+            echo.correlation_id = Uuid::from_u128(id as u128);
+            assert_eq!(noisy.record(&echo).unwrap().disposition, Disposition::Quarantined);
+        }
+        assert_eq!(noisy.diagnostics.keys.len(), MAX_RECENT_OUTCOMES);
+        for engine in [&mut clean, &mut noisy] {
+            assert_eq!(engine.record(&event).unwrap().disposition, Disposition::Duplicate);
+        }
+        event.correlation_id = Uuid::from_u128(2);
+        assert_eq!(clean.record(&event), noisy.record(&event));
+        let probe = context([0.0; LATENT_DIM], 7);
+        assert_eq!(external_view(&clean, &probe), external_view(&noisy, &probe));
+    }
+
+    #[test]
+    fn predictions_and_verdicts_have_independent_retry_keys() {
+        let mut engine = LearningEngine::default();
+        let mut event = outcome(ExternalListener, &mut Noise(8), Some(Feedback::Accept));
+        event.correlation_id = Uuid::from_u128(1);
+        engine.record(&event).unwrap();
+        event.objective = Objective::InternalState;
+        let second = engine.record(&event).unwrap();
+        assert!(second.prediction_update_applied && !second.preference_update_applied);
+        assert_eq!(engine.stats().preference_feedback, 1);
+        event.correlation_id = Uuid::from_u128(2);
+        event.feedback = None;
+        assert!(engine.record(&event).unwrap().prediction_update_applied);
+        event.feedback = Some(Feedback::Accept);
+        event.origin = ExplicitCorrection;
+        let late = engine.record(&event).unwrap();
+        assert!(!late.prediction_update_applied && late.preference_update_applied);
+        assert_eq!(engine.record(&event).unwrap().disposition, Disposition::Duplicate);
+        event.listener_scope = "another".into();
+        assert!(engine.record(&event).unwrap().preference_update_applied);
+        let stats = engine.stats();
+        assert_eq!((stats.listener_response.scored, stats.internal_state.scored, stats.preference_feedback), (1, 2, 3));
+    }
+
+    #[test]
+    fn projection_authority_uses_identity_in_both_directions() {
+        let mut engine = LearningEngine::default();
+        let mut event = outcome(ExternalListener, &mut Noise(9), None);
+        for (i, revision) in [9, 2, i64::MAX, 4].into_iter().enumerate() {
+            event.correlation_id = Uuid::from_u128(1 + i as u128);
+            event.projection_revision = revision;
+            let previous = engine.stats().projection_revision;
+            let stale = engine.record_with_projection(&event, Some(99), previous).unwrap();
+            assert!(stale.stale_projection);
+            assert_eq!(engine.stats().projection_revision, previous);
+            let accepted = engine.record_with_projection(&event, Some(revision), None).unwrap();
+            assert!(accepted.prediction_update_applied);
+            assert_eq!(engine.stats().projection_resets, i as u64);
+            assert_eq!(engine.stats().listener_response.scored, 1);
+        }
+    }
+
+    #[test]
+    fn preference_keys_are_structured_and_capacity_failure_is_atomic() {
+        let mut engine = LearningEngine::default();
+        let mut event = outcome(ExternalListener, &mut Noise(10), Some(Feedback::Accept));
+        let first = preference_context("a", "b\u{001f}c");
+        let second = preference_context("a\u{001f}b", "c");
+        for (id, key, feedback) in [(1, first.clone(), Feedback::Accept), (2, second.clone(), Feedback::Stop),
+            (3, ("x".repeat(MAX_CONTEXT_CHARS), "y".repeat(MAX_CONTEXT_CHARS)), Feedback::Accept)] {
+            event.correlation_id = Uuid::from_u128(id);
+            (event.listener_scope, event.context) = key;
+            event.feedback = Some(feedback);
+            let result = engine.record(&event).unwrap();
+            assert!(result.prediction_update_applied && result.preference_update_applied);
+        }
+        assert_eq!(engine.bandit.utility(&first, 7), Some(1.0));
+        assert_eq!(engine.bandit.utility(&second, 7), Some(-1.0));
+        for i in 3..MAX_BANDIT_CONTEXTS {
+            engine.bandit.update(external(), &preference_context("scope", &i.to_string()), 7, Feedback::Accept).unwrap();
+        }
+        let before = engine.stats();
+        event.correlation_id = Uuid::from_u128(4);
+        event.context = "overflow".into();
+        assert!(matches!(engine.record(&event), Err(LearnError::CapacityExceeded { .. })));
+        assert_eq!(engine.stats(), before);
+        (event.listener_scope, event.context) = first;
+        let retry = engine.record(&event).unwrap();
+        assert!(retry.prediction_update_applied && retry.preference_update_applied);
+    }
+
+    #[test]
+    fn oversized_vectors_and_incomplete_feature_reports_leave_no_trace() {
+        let mut engine = LearningEngine::default();
+        let before = engine.stats();
+        let mut event = outcome(ExternalListener, &mut Noise(11), Some(Feedback::Accept));
+        event.correlation_id = Uuid::from_u128(1);
+        for missing_state in [true, false] {
+            let mut bad = event.clone();
+            if missing_state { bad.state = None; } else { bad.observed_embedding = None; }
+            bad.action_features = vec![0.0; ACTION_FEATURES + 1];
+            assert!(matches!(engine.record(&bad), Err(LearnError::TooManyActionFeatures { .. })));
+        }
+        let huge = [1e38; LATENT_DIM];
+        let head = Objective::ListenerResponse;
+        let ctx = context([0.0; LATENT_DIM], 7);
+        assert!(engine.predictor.learn(external(), head, &ctx, &huge).is_err());
+        assert!(engine.predictor.learn(external(), head, &context(huge, 7), &ctx.state).is_err());
+        assert!(engine.predictor.head(head).actions.is_empty());
+        assert!(engine.predictor.head(head).weights.iter().all(|w| *w == 0.0));
+        assert_eq!(engine.stats(), before);
+        let score = engine.record(&event).unwrap().prediction.unwrap();
+        assert!(score.error.is_finite() && score.error == score.mean_action_error);
+    }
+
+    #[test]
     fn outcomes_are_validated_deduplicated_and_bound_to_a_projection() {
         let mut engine = LearningEngine::default();
         let mut noise = Noise(3);
@@ -1470,14 +1650,14 @@ mod tests {
         // The same expression may also be reported as heard by the system itself: a separate record.
         assert_eq!(engine.record(&invalid(&|o| o.origin = SelfHeard)).unwrap().disposition, Disposition::Quarantined);
 
-        // An older projection is not comparable; a newer one starts the predictor over.
+        // Only an authorized change starts the predictor over.
         let mut old = outcome(ExternalListener, &mut noise, None);
         old.projection_revision = 2;
         let receipt = engine.record(&old).unwrap();
         assert!(receipt.stale_projection && !receipt.prediction_update_applied && receipt.prediction.is_none());
         let mut new = outcome(ExternalListener, &mut noise, None);
         new.projection_revision = 4;
-        let receipt = engine.record(&new).unwrap();
+        let receipt = engine.record_with_projection(&new, None, Some(3)).unwrap();
         let score = receipt.prediction.unwrap();
         assert_eq!(score.error, score.persistence_error, "reset to persistence before scoring");
         let stats = engine.stats();
@@ -1487,8 +1667,10 @@ mod tests {
 
         // The deduplication window is bounded.
         for _ in 0..MAX_RECENT_OUTCOMES + 10 {
-            engine.record(&outcome(ExternalSensor, &mut noise, None)).unwrap();
+            let mut current = outcome(ExternalSensor, &mut noise, None);
+            current.projection_revision = 4;
+            engine.record(&current).unwrap();
         }
-        assert_eq!((engine.seen.len(), engine.seen_order.len()), (MAX_RECENT_OUTCOMES, MAX_RECENT_OUTCOMES));
+        assert_eq!((engine.predictions.keys.len(), engine.predictions.order.len()), (MAX_RECENT_OUTCOMES, MAX_RECENT_OUTCOMES));
     }
 }

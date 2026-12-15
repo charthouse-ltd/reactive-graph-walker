@@ -1248,17 +1248,28 @@ struct FeedbackResponse {
     resources: crate::expression::ResourceMetrics,
 }
 
+#[derive(Deserialize)]
+struct FeedbackRequest {
+    #[serde(flatten)]
+    outcome: crate::learning::ExpressionOutcome,
+    /// Admin-only compare-and-swap when there is no fitted PR 1 projection.
+    previous_projection_revision: Option<i64>,
+}
+
 /// POST /learning/feedback — report what followed an expression. The
 /// prediction is scored before it is updated. An outcome the system produced
 /// itself is answered with 200 and `quarantined`: it is counted, and it
 /// changes no prediction, preference or vocabulary.
 async fn learning_feedback_endpoint(
     State(state): State<Arc<AppState>>,
-    Json(outcome): Json<crate::learning::ExpressionOutcome>,
+    Json(request): Json<FeedbackRequest>,
 ) -> Result<Json<FeedbackResponse>, ApiError> {
     use crate::learning::Disposition;
     let started = Instant::now();
-    let receipt = learning(&state).record(&outcome).map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let mut learning = learning(&state);
+    let active = crate::predictor::engine().and_then(|engine| engine.model().projection().map(|p| p.revision()));
+    let receipt = learning.record_with_projection(&request.outcome, active, request.previous_projection_revision)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
     Ok(Json(FeedbackResponse {
         update_applied: receipt.disposition == Disposition::Applied,
         quarantined: receipt.disposition == Disposition::Quarantined,
@@ -2090,6 +2101,9 @@ mod tests {
         let mut too_many = request.clone();
         too_many["actions"] = serde_json::json!(actions(MAX_PLAN_ACTIONS + 1));
         assert_eq!(send(&app, "POST", "/reasoning/plan", too_many).await.0, StatusCode::BAD_REQUEST);
+        let mut huge = request.clone();
+        huge["goal"] = serde_json::json!(vec![1e38f32; crate::predictor::LATENT_DIM]);
+        assert_eq!(send(&app, "POST", "/reasoning/plan", huge).await.0, StatusCode::BAD_REQUEST);
         let mut short = request;
         short["state"] = serde_json::json!([0.0, 1.0]);
         assert!(send(&app, "POST", "/reasoning/plan", short).await.0.is_client_error(), "a latent of the wrong length is refused");
@@ -2211,6 +2225,53 @@ mod tests {
         assert_eq!(body["entry"]["history"][0]["target"], motif(7));
         let end = stats().await;
         assert_eq!((end["vocabulary_entries"].as_u64(), end["vocabulary_corrections"].as_u64(), end["quarantined_teachings"].as_u64()), (Some(2), Some(1), Some(8)));
+    }
+
+    #[tokio::test]
+    async fn feedback_separates_objectives_verdicts_and_authorized_projection_changes() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let post = |body| send(&app, "POST", "/learning/feedback", body);
+        let mut event = serde_json::json!({
+            "correlation_id": uuid::Uuid::from_u128(1), "expression_id": 7,
+            "origin": "external_listener", "listener_scope": "a", "context": "b",
+            "state": latent_json(0.0), "observed_embedding": latent_json(1.0),
+            "feedback": "accept", "projection_revision": 9
+        });
+        let mut bad = event.clone();
+        bad["observed_embedding"] = serde_json::json!(vec![1e38f32; crate::predictor::LATENT_DIM]);
+        assert_eq!(post(bad.clone()).await.0, StatusCode::BAD_REQUEST);
+        bad["observed_embedding"] = serde_json::Value::Null;
+        bad["action_features"] = serde_json::json!(vec![0.0; 9]);
+        assert_eq!(post(bad).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(learning(&state).stats().external_observations, 0);
+        assert_eq!(post(event.clone()).await.0, StatusCode::OK);
+        event["objective"] = "internal_state".into();
+        let second = json(&post(event.clone()).await.2);
+        assert_eq!(second["prediction_update_applied"], true);
+        assert_eq!(second["preference_update_applied"], false);
+        event["correlation_id"] = serde_json::json!(uuid::Uuid::from_u128(2));
+        event["feedback"] = serde_json::Value::Null;
+        assert_eq!(json(&post(event.clone()).await.2)["prediction_update_applied"], true);
+        event["feedback"] = "accept".into();
+        let late = json(&post(event.clone()).await.2);
+        assert_eq!(late["prediction_update_applied"], false);
+        assert_eq!(late["preference_update_applied"], true);
+        let stats = learning(&state).stats();
+        assert_eq!((stats.listener_response.scored, stats.internal_state.scored, stats.preference_feedback), (1, 2, 2));
+
+        event["feedback"] = serde_json::Value::Null;
+        event["correlation_id"] = serde_json::json!(uuid::Uuid::from_u128(3));
+        event["projection_revision"] = i64::MAX.into();
+        assert_eq!(json(&post(event.clone()).await.2)["stale_projection"], true);
+        for (id, from, to) in [(4, 9, 2), (5, 2, i64::MAX), (6, i64::MAX, 7)] {
+            event["correlation_id"] = serde_json::json!(uuid::Uuid::from_u128(id));
+            event["previous_projection_revision"] = from.into();
+            event["projection_revision"] = to.into();
+            assert_eq!(json(&post(event.clone()).await.2)["prediction_update_applied"], true);
+            assert_eq!(learning(&state).stats().projection_revision, Some(to));
+        }
     }
 
     #[tokio::test]

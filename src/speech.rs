@@ -139,7 +139,13 @@ impl Drop for AudioTempDir {
 
 fn audio_temp_dir() -> Result<AudioTempDir, String> {
     let path = std::env::temp_dir().join(format!("rgw_speech_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&path).map_err(|e| format!("Failed to create a temporary directory: {e}"))?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&path).map_err(|e| format!("Failed to create a temporary directory: {e}"))?;
     Ok(AudioTempDir(path))
 }
 
@@ -371,6 +377,8 @@ mod tests {
     #[tokio::test]
     async fn backend_runs_are_timed_out_and_their_temporary_files_always_removed() {
         let dir = audio_temp_dir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
         let (path, output) = (dir.0.clone(), dir.0.join("speech.wav"));
         let shell = |script: &str| {
             let mut command = tokio::process::Command::new("sh");

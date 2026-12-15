@@ -21,24 +21,21 @@
 //! | Prerequisite | `A requires B`, `B` observed failed or deduced blocked | `A` is `blocked` |
 //! | Blocker | `C blocks A`, `C` observed active | `A` is `blocked` |
 //! | Consequence | `A causes B`, `A` observed active, `B` unknown | `B` is an `expected_hypothesis` |
-//! | Contradiction | `A contradicts B`, neither superseded | conflict |
+//! | Contradiction | `A contradicts B`, no authoritative supersession between the pair | conflict |
 //! | Temporal cycle | `happened_before` edges form a cycle | conflict |
 //! | Supersession cycle | `supersedes` edges form a cycle | conflict |
 //!
-//! A superseded node is stale: it neither blocks, fails a prerequisite, causes
-//! anything nor takes part in a contradiction, and nothing is deduced about
-//! it. A contradiction therefore counts as settled when either side has been
-//! superseded, which includes the case where one side supersedes the other.
+//! A stale node cannot block, fail a prerequisite or cause another fact.
+//! Only a supersession path between the conflicting facts settles their
+//! contradiction. Cycles and their descendants have no retirement authority.
 //! Hypotheses are one hop deep: an expected fact causes nothing further.
 //! `supports` is recorded and may be cited by a caller, but no rule fires on
 //! it: support is not proof.
 //!
 //! Bounds are checked before any work. A graph has at most
 //! [`MAX_REASONING_NODES`] nodes and [`MAX_REASONING_EDGES`] edges, and a
-//! deduction chain is at most [`MAX_DEDUCTION_STEPS`] hops deep; each rule
-//! visits every node and edge a bounded number of times, so evaluation is
-//! O(V + E) in time (proof chains add at most `MAX_DEDUCTION_STEPS` steps per
-//! deduced node). Cycles cannot loop: a node is deduced at most once per fact.
+//! deduction chain is at most [`MAX_DEDUCTION_STEPS`] hops deep. Contradictions can each require
+//! two bounded graph walks to check for a supersession path.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -321,8 +318,6 @@ fn components(adjacency: &[Vec<(usize, usize)>]) -> Vec<usize> {
 
 /// Cycles among the edges of one relation.
 struct Cycles {
-    /// Component number per node position.
-    component: Vec<usize>,
     /// Per cyclic component, ordered by lowest node id: its node positions
     /// (ascending by id) and one shortest cycle through the lowest of them,
     /// as edge positions in walking order.
@@ -378,7 +373,7 @@ fn relation_cycles(graph: &ReasoningGraph, position: &HashMap<i32, usize>, relat
         found.push((nodes, cycle));
     }
     found.sort_by_key(|(nodes, _)| graph.nodes[nodes[0]].id);
-    Cycles { component, found }
+    Cycles { found }
 }
 
 fn quoted(node: &FactNode) -> String {
@@ -414,12 +409,41 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
     let mut truncated = false;
     let mut conflicts = Vec::new();
 
-    // Supersession. Edges inside a cycle settle nothing; they are a conflict.
+    // Propagate uncertainty before selecting proofs, independent of edge order.
     let supersession = relation_cycles(graph, &position, CausalRelation::Supersedes);
+    let mut successors = vec![Vec::new(); n];
+    for e in &graph.edges {
+        if e.relation == CausalRelation::Supersedes {
+            successors[position[&e.from]].push(position[&e.to]);
+        }
+    }
+    let mut uncertain = vec![false; n];
+    let mut pending: Vec<_> = supersession.found.iter().flat_map(|(nodes, _)| nodes.iter().copied()).collect();
+    while let Some(node) = pending.pop() {
+        if !std::mem::replace(&mut uncertain[node], true) {
+            pending.extend(&successors[node]);
+        }
+    }
+    for (from, targets) in successors.iter_mut().enumerate() {
+        targets.retain(|&to| !uncertain[from] && !uncertain[to]);
+    }
+    let settles = |start: usize, target: usize| {
+        let mut visited = vec![false; n];
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if node == target {
+                return true;
+            }
+            if !std::mem::replace(&mut visited[node], true) {
+                stack.extend(&successors[node]);
+            }
+        }
+        false
+    };
     let mut superseded_via: Vec<Option<usize>> = vec![None; n];
     for (edge, e) in graph.edges.iter().enumerate() {
         let (from, to) = (position[&e.from], position[&e.to]);
-        if e.relation == CausalRelation::Supersedes && supersession.component[from] != supersession.component[to] {
+        if e.relation == CausalRelation::Supersedes && !uncertain[from] && !uncertain[to] {
             superseded_via[to].get_or_insert(edge);
         }
     }
@@ -508,8 +532,8 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
     for (edge, e) in graph.edges.iter().enumerate() {
         let (from, to) = (position[&e.from], position[&e.to]);
         if e.relation == CausalRelation::Contradicts
-            && !superseded(from)
-            && !superseded(to)
+            && !settles(from, to)
+            && !settles(to, from)
             && seen.insert((from.min(to), from.max(to)))
         {
             conflicts.push(conflict(graph, ConflictKind::Contradiction, vec![from, to], vec![node_step(from), node_step(to), edge_step(graph, edge)]));
@@ -671,14 +695,22 @@ impl std::fmt::Display for PlanError {
             Self::InvalidActionId { index } => write!(f, "action {index} needs an action_id of 1..={MAX_ACTION_ID_CHARS} characters"),
             Self::DuplicateActionId { action_id } => write!(f, "action_id {action_id:?} appears twice"),
             Self::TooManyNodeRefs { action_id, limit } => write!(f, "action {action_id:?} names more than {limit} nodes"),
-            Self::NonFiniteLatent => write!(f, "state, goal and action deltas must be finite"),
+            Self::NonFiniteLatent => write!(f, "latent coordinates must be finite and within ±{MAX_LATENT_ABS}"),
             Self::IncompleteDeduction => write!(f, "the deduction report is incomplete"),
         }
     }
 }
 
-fn distance(a: &Latent, b: &Latent) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>().sqrt() as f32
+/// Coordinate limit shared by planning and outcome learning.
+pub const MAX_LATENT_ABS: f32 = 1e6;
+
+pub(crate) fn valid_latent(z: &Latent) -> bool {
+    z.iter().all(|x| x.abs() <= MAX_LATENT_ABS)
+}
+
+pub(crate) fn distance(a: &Latent, b: &Latent) -> Option<f64> {
+    let norm = a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>().sqrt();
+    (norm <= f32::MAX as f64).then_some(norm)
 }
 
 /// `Ok(assumptions)` when the action may be ranked, else why not.
@@ -751,8 +783,7 @@ pub fn plan_with_model(
     if report.error.is_some() || report.truncated {
         return Err(PlanError::IncompleteDeduction);
     }
-    let finite = |latent: &Latent| latent.iter().all(|x| x.is_finite());
-    if !finite(z_t) || !finite(z_goal) || !actions.iter().all(|a| finite(&a.delta)) {
+    if !valid_latent(z_t) || !valid_latent(z_goal) || !actions.iter().all(|a| valid_latent(&a.delta)) {
         return Err(PlanError::NonFiniteLatent);
     }
     let mut ids = HashSet::new();
@@ -783,11 +814,11 @@ pub fn plan_with_model(
     struct Path {
         actions: Vec<usize>,
         state: Latent,
-        distances: Vec<f32>,
+        distances: Vec<f64>,
         utility: f32,
-        score: f32,
+        score: f64,
     }
-    let initial_distance = distance(z_t, z_goal);
+    let initial_distance = distance(z_t, z_goal).ok_or(PlanError::NonFiniteLatent)?;
     let weight = if config.utility_weight.is_finite() { config.utility_weight.clamp(0.0, 1.0) } else { 0.0 };
     let utility = |action: &PlanAction| {
         action.utility.filter(|u| u.is_finite()).map_or(0.0, |u| u.clamp(-MAX_PREFERENCE_UTILITY, MAX_PREFERENCE_UTILITY))
@@ -805,21 +836,25 @@ pub fn plan_with_model(
                 if path.actions.contains(&index) {
                     continue;
                 }
-                let state = model(&path.state, action).filter(finite).unwrap_or_else(|| {
+                let state = model(&path.state, action).filter(valid_latent).unwrap_or_else(|| {
                     let mut next = path.state;
                     next.iter_mut().zip(&action.delta).for_each(|(x, d)| *x += d);
                     next
                 });
-                if !finite(&state) {
-                    continue;
+                if !valid_latent(&state) {
+                    return Err(PlanError::NonFiniteLatent);
                 }
-                let after = distance(&state, z_goal);
+                let after = distance(&state, z_goal).ok_or(PlanError::NonFiniteLatent)?;
                 let total = path.utility + utility(action);
                 let mut actions = path.actions.clone();
                 actions.push(index);
                 let mut distances = path.distances.clone();
                 distances.push(after);
-                grown.push(Path { actions, state, distances, utility: total, score: initial_distance - after + weight * total });
+                let score = initial_distance - after + weight as f64 * total as f64;
+                if !score.is_finite() || score.abs() > f32::MAX as f64 {
+                    return Err(PlanError::NonFiniteLatent);
+                }
+                grown.push(Path { actions, state, distances, utility: total, score });
             }
         }
         grown.sort_by(better);
@@ -844,12 +879,12 @@ pub fn plan_with_model(
                     .actions
                     .iter()
                     .zip(&path.distances)
-                    .map(|(i, after)| PlanStep { action_id: legal[*i].0.action_id.clone(), distance_after: *after, utility: utility(legal[*i].0) })
+                    .map(|(i, after)| PlanStep { action_id: legal[*i].0.action_id.clone(), distance_after: *after as f32, utility: utility(legal[*i].0) })
                     .collect(),
-                final_distance,
-                distance_reduction: initial_distance - final_distance,
+                final_distance: final_distance as f32,
+                distance_reduction: (initial_distance - final_distance) as f32,
                 utility: path.utility,
-                score: path.score,
+                score: path.score as f32,
                 assumptions,
             }
         })
@@ -858,7 +893,7 @@ pub fn plan_with_model(
         best: ranked.first().filter(|plan| plan.score > 0.0).cloned(),
         ranked,
         pruned,
-        initial_distance,
+        initial_distance: initial_distance as f32,
         resources: ResourceMetrics::since(started, 0, 0),
     })
 }
@@ -1082,6 +1117,29 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_supersession_preserves_hard_constraints() {
+        let nodes = [(1, ObservedActive), (2, ObservedActive), (3, ObservedActive), (4, ObservedActive), (5, Unknown), (6, ObservedActive)];
+        for (extra, active) in [
+            (vec![(1, Supersedes, 3)], 3),
+            (vec![(3, Supersedes, 1)], 1),
+            (vec![(6, Supersedes, 3), (1, Supersedes, 6)], 3),
+        ] {
+            let mut edges = vec![(1, Supersedes, 2), (2, Supersedes, 1), (active, Contradicts, 4), (active, Blocks, 5)];
+            edges.extend(extra);
+            let report = evaluate_graph(&graph(&nodes, &edges));
+            assert!(!report.node(active).unwrap().superseded);
+            assert!(report.node(5).unwrap().blocked);
+            assert!(report.conflicts.iter().any(|c| c.kind == ConflictKind::Contradiction && c.nodes == [active, 4]));
+            let forbidden = PlanAction { forbidden: vec![active], ..action("unsafe", 1.0) };
+            let plan = plan_toward_goal(&latent(0.0), &latent(1.0), &[forbidden], &report, PlanConfig::default()).unwrap();
+            assert!(plan.ranked.is_empty());
+            assert_eq!(plan.pruned[0].reason, PruneReason::ForbiddenActive { node: active });
+        }
+        let report = evaluate_graph(&graph(&nodes, &[(1, Supersedes, 3), (3, Contradicts, 4)]));
+        assert_eq!(report.conflicts[0].nodes, [3, 4]);
+    }
+
+    #[test]
     fn illegal_actions_are_pruned_first_with_the_proof_that_removed_them() {
         // 2 requires 1 (failed) so 2 is blocked; 4 is active; 5 is unknown.
         let report = evaluate_graph(&graph(
@@ -1196,6 +1254,7 @@ mod tests {
         assert_eq!(plan(&latent(0.0), &[action("a", 1.0), action("a", 2.0)], &report), Err(PlanError::DuplicateActionId { action_id: "a".into() }));
         let greedy = PlanAction { requires: vec![1; MAX_ACTION_NODE_REFS + 1], ..action("a", 1.0) };
         assert_eq!(plan(&latent(0.0), &[greedy], &report), Err(PlanError::TooManyNodeRefs { action_id: "a".into(), limit: MAX_ACTION_NODE_REFS }));
+        assert_eq!(plan(&[1e38; LATENT_DIM], &[], &report), Err(PlanError::NonFiniteLatent));
         assert_eq!(plan(&latent(f32::NAN), &[], &report), Err(PlanError::NonFiniteLatent));
         assert_eq!(plan(&latent(0.0), &[action("a", f32::INFINITY)], &report), Err(PlanError::NonFiniteLatent));
 
