@@ -942,21 +942,28 @@ async fn request_frame(state: &AppState, frame: Option<crate::expression::Expres
     }
 }
 
-/// Compose within the admission limit on music length (`RGW_MAX_MUSIC_SECONDS`).
+/// Compose within the admission limit on music length (`RGW_MAX_MUSIC_SECONDS`),
+/// capped further by [`crate::music::MAX_WAV_SECONDS`] when synthesizing PCM.
 ///
-/// Only whole bars are composed, as many as fit in the limit once rendered
-/// (release tail included), so the returned composer state is exactly the
-/// state after what is rendered. When not even one bar fits at the frame's
+/// Only whole bars are composed, as many as fit in the effective ceiling once
+/// rendered (release tail included), so the returned composer state is exactly
+/// the state after what is rendered. When not even one bar fits at the frame's
 /// tempo the request is refused with 400 and nothing is composed: a cut-off
 /// bar would leave the state ahead of the audio.
 fn compose(
     limits: &crate::admission::Limits,
     frame: &crate::expression::ExpressionFrame,
     req: ComposeRequest,
+    wav: bool,
 ) -> Result<(crate::music::Composition, crate::music::ComposerState), StatusCode> {
     let frame = frame.sanitized();
     let tempo = crate::music::affect_to_music(frame.valence, frame.arousal, frame.energy).tempo_bpm;
-    let most = crate::music::bars_within(tempo, limits.music_seconds as f64);
+    let max_seconds = if wav {
+        (limits.music_seconds as f64).min(crate::music::MAX_WAV_SECONDS as f64)
+    } else {
+        limits.music_seconds as f64
+    };
+    let most = crate::music::bars_within(tempo, max_seconds);
     if most == 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -987,7 +994,7 @@ async fn music_render_endpoint(
 ) -> Result<Response, StatusCode> {
     let frame = request_frame(&state, req.frame).await;
     let sample_rate = req.sample_rate;
-    let (composition, composer) = compose(&state.admission.limits, &frame, req)?;
+    let (composition, composer) = compose(&state.admission.limits, &frame, req, true)?;
     let mut response = wav_response(synthesize(&state.admission.limits, composition, sample_rate).await?);
     if let Ok(value) = serde_json::to_string(&composer).unwrap_or_default().parse() {
         response.headers_mut().insert("x-rgw-composer-state", value);
@@ -1114,7 +1121,12 @@ async fn expression_render_endpoint(
     let (mut midi_bytes, mut wav_bytes) = (0, 0);
     if req.audio != AudioFormat::None {
         let sample_rate = req.compose.sample_rate;
-        let (composition, composer) = compose(&state.admission.limits, &response.plan.frame, req.compose)?;
+        let (composition, composer) = compose(
+            &state.admission.limits,
+            &response.plan.frame,
+            req.compose,
+            req.audio == AudioFormat::Wav,
+        )?;
         response.composer_state = Some(composer);
         if req.audio == AudioFormat::Midi {
             let midi = composition.to_midi();
@@ -1947,6 +1959,34 @@ mod tests {
             let midi = json(&send(&app, "POST", "/expression/render", expression).await.2);
             assert_eq!(midi["composer_state"]["phrase_position"], bars, "MIDI is sized by the same budget");
         }
+
+        // Configured limit above MAX_WAV_SECONDS (90 s at 60 BPM): WAV routes
+        // budget against min(music_seconds, MAX_WAV_SECONDS) = 60 s -> 14 whole
+        // bars (56.09 s), matching an independently composed, untruncated score
+        // so composer state never runs ahead of rendered audio.
+        let app_90 = app_with_music_seconds(90).await;
+        let expected_frame = crate::expression::ExpressionFrame::from_affect(0.0, 0.0, 0.5);
+        let mut expected_state = crate::music::ComposerState::new(3);
+        let expected_comp = crate::music::compose_from_frame(&mut expected_state, &expected_frame, 14);
+        let expected_wav = crate::music::render_wav(&expected_comp, RATE as u32);
+        let expected_state_json = serde_json::to_value(&expected_state).unwrap();
+        assert_eq!(expected_state.phrase_position, 14);
+
+        let (status, headers, wav) = send(&app_90, "POST", "/music/render", request(0.0)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(wav, expected_wav, "WAV must be untruncated 14-bar score");
+        let wav_duration_secs = (wav.len() - 44) as f64 / (2 * RATE) as f64;
+        assert!((wav_duration_secs - 56.09).abs() < 1e-3, "{wav_duration_secs}");
+        assert_eq!(json(headers["x-rgw-composer-state"].as_bytes()), expected_state_json);
+
+        let mut expr_90 = request(0.0);
+        expr_90["audio"] = "wav".into();
+        let (status, _, body) = send(&app_90, "POST", "/expression/render", expr_90).await;
+        let rendered = json(&body);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rendered["composer_state"], expected_state_json);
+        assert_eq!(rendered["wav_base64"].as_str(), Some(crate::expression::base64(&expected_wav).as_str()));
+        assert_eq!(rendered["resources"]["wav_bytes"].as_u64(), Some(expected_wav.len() as u64));
     }
 
     #[tokio::test]
