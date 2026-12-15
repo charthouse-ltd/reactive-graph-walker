@@ -24,6 +24,7 @@ fn state(pool: sqlx::PgPool, ollama_url: &str) -> Arc<AppState> {
         julian_url: String::new(),
         provider: None,
         learning: Default::default(),
+        brain: Default::default(),
     })
 }
 

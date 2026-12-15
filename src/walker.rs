@@ -84,6 +84,53 @@ pub fn fan_divide(scored: &mut [(&str, f32)]) {
     }
 }
 
+/// Largest change one reinforcement may make to an edge weight, either way.
+pub const MAX_PLASTICITY_DELTA: f32 = 0.25;
+
+/// Three-factor plasticity: how much to strengthen an edge a walk used.
+///
+/// The first two factors are the classic pair, co-activity (`base_delta`,
+/// what plain Hebbian reinforcement would add) and how eligible the synapse
+/// still is (`eligibility`, `0..=1`). The third is the neuromodulator:
+/// `prediction_error` in `0..=1`, the surprise the walk met. A walk that
+/// found what was expected reinforces little; one that was surprised
+/// reinforces more.
+///
+/// `base_delta * (0.5 + prediction_error) * (0.5 + eligibility)`: at the
+/// neutral point (0.5, 0.5) this is exactly `base_delta`, and it stays
+/// within a quarter to two and a quarter times it. Inputs are clamped; a
+/// factor that is not a number is read as neutral, a `base_delta` that is
+/// not a number as no change. The result is finite and within
+/// `±`[`MAX_PLASTICITY_DELTA`].
+pub fn three_factor_plasticity_delta(base_delta: f32, prediction_error: f32, eligibility: f32) -> f32 {
+    if !base_delta.is_finite() {
+        return 0.0;
+    }
+    let factor = |x: f32| 0.5 + if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.5 };
+    (base_delta * factor(prediction_error) * factor(eligibility)).clamp(-MAX_PLASTICITY_DELTA, MAX_PLASTICITY_DELTA)
+}
+
+/// Most of an edge's score lateral inhibition may take away.
+pub const MAX_LATERAL_INHIBITION: f32 = 0.5;
+
+/// Lateral inhibition between competing walkers, as a share of the score to
+/// remove (`0..=`[`MAX_LATERAL_INHIBITION`]).
+///
+/// `contradicts` and `blocks` are the graph's inhibitory edges: they lead to
+/// the other side of a conflict. When other walkers have already put energy
+/// there (`competitor_energy`, for example their visits to the target), a
+/// walker about to cross is damped, so the walkers spread over a conflict
+/// instead of piling onto one side of it. The damping saturates,
+/// `e / (1 + e)` of the maximum, and never silences an edge. Every other
+/// edge type, and no competing energy, gives 0.
+pub fn lateral_inhibition_penalty(edge_type: &str, competitor_energy: f32) -> f32 {
+    let inhibitory = matches!(edge_type.trim().to_ascii_lowercase().as_str(), "contradicts" | "blocks");
+    if !inhibitory || !competitor_energy.is_finite() || competitor_energy <= 0.0 {
+        return 0.0;
+    }
+    MAX_LATERAL_INHIBITION * competitor_energy / (1.0 + competitor_energy)
+}
+
 /// Which walk a request gets (decided once per walk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalkKind {
@@ -370,7 +417,10 @@ pub fn walk_single(
                         self_model.active_audience_id.as_deref(),
                     )
                 };
-                (e, score)
+                // Lateral inhibition: an inhibitory edge toward a node other
+                // walkers already occupy is damped (0 for every other edge).
+                let competitor_energy = collective_ref.and_then(|c| c.visited_nodes.get(&next_id)).copied().unwrap_or(0) as f32;
+                (e, score * (1.0 - lateral_inhibition_penalty(&e.edge_type, competitor_energy)))
             }).collect()
         };
 
@@ -2105,6 +2155,80 @@ mod tests {
         let mut s = vec![("similar", 0.6), ("similar", 0.3), ("causes", 0.5)];
         fan_divide(&mut s);
         assert_eq!(s, vec![("similar", 0.3), ("similar", 0.15), ("causes", 0.5)]);
+    }
+
+    #[test]
+    fn three_factor_plasticity_scales_with_surprise_and_stays_bounded() {
+        let base = 0.02;
+        assert!((three_factor_plasticity_delta(base, 0.5, 0.5) - base).abs() < 1e-9, "neutral factors leave the Hebbian base as it was");
+        // More surprise, more strengthening; more eligibility, more strengthening.
+        let by_surprise: Vec<f32> = [0.0, 0.25, 0.5, 0.75, 1.0].iter().map(|pe| three_factor_plasticity_delta(base, *pe, 0.5)).collect();
+        assert!(by_surprise.windows(2).all(|w| w[0] < w[1]), "{by_surprise:?}");
+        assert!(three_factor_plasticity_delta(base, 0.5, 1.0) > three_factor_plasticity_delta(base, 0.5, 0.0));
+        assert!((three_factor_plasticity_delta(base, 0.0, 0.0) - base * 0.25).abs() < 1e-9);
+        assert!((three_factor_plasticity_delta(base, 1.0, 1.0) - base * 2.25).abs() < 1e-9);
+        // Out-of-range factors are clamped, not-a-number is neutral, and the sign of the base is kept.
+        assert_eq!(three_factor_plasticity_delta(base, 9.0, -4.0), three_factor_plasticity_delta(base, 1.0, 0.0));
+        assert_eq!(three_factor_plasticity_delta(base, f32::NAN, f32::INFINITY), three_factor_plasticity_delta(base, 0.5, 0.5));
+        assert!(three_factor_plasticity_delta(-base, 1.0, 1.0) < 0.0);
+        for wild in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(three_factor_plasticity_delta(wild, 0.5, 0.5), 0.0);
+        }
+        for huge in [1e30, -1e30, f32::MAX, 10.0] {
+            let delta = three_factor_plasticity_delta(huge, 1.0, 1.0);
+            assert!(delta.is_finite() && delta.abs() <= MAX_PLASTICITY_DELTA, "{huge} -> {delta}");
+        }
+    }
+
+    #[test]
+    fn lateral_inhibition_damps_only_inhibitory_edges_under_competition() {
+        for edge_type in ["contradicts", "blocks", " Contradicts ", "BLOCKS"] {
+            assert_eq!(lateral_inhibition_penalty(edge_type, 0.0), 0.0, "nobody to compete with");
+            let levels: Vec<f32> = [1.0, 2.0, 5.0, 100.0, 1e9].iter().map(|e| lateral_inhibition_penalty(edge_type, *e)).collect();
+            assert!(levels.windows(2).all(|w| w[0] <= w[1]) && levels[0] > 0.0, "{levels:?}");
+            assert!((levels[0] - MAX_LATERAL_INHIBITION / 2.0).abs() < 1e-6);
+            assert!(levels.iter().all(|p| *p <= MAX_LATERAL_INHIBITION), "an edge is damped, never silenced");
+            for wild in [f32::NAN, f32::INFINITY, -3.0] {
+                assert_eq!(lateral_inhibition_penalty(edge_type, wild), 0.0);
+            }
+        }
+        for edge_type in ["similar", "caused", "reinforces", "reminds_of", "requires", "", "contradict"] {
+            assert_eq!(lateral_inhibition_penalty(edge_type, 50.0), 0.0, "{edge_type:?} is not inhibitory");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_inhibitory_edge_toward_an_occupied_node_is_drawn_less_often() {
+        // Node 1 has two equal edges: `contradicts` to 2 and `similar` to 3.
+        // Both targets are equally crowded, so whatever else the collective
+        // does to a visited node it does to both: only the inhibition differs.
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused").unwrap();
+        let cache = EdgeCache::new(pool);
+        for (id, target, edge_type) in [(1, 2, "contradicts"), (2, 3, "similar")] {
+            cache.cache_new_edge(&db::MemoryEdge {
+                id, source_id: 1, target_id: target, edge_type: edge_type.into(), weight: 0.5, emotional_charge: 0.0, traversal_count: 0,
+            });
+        }
+        let knowledge = std::collections::HashSet::new();
+        let draws = |crowd: u32| {
+            let mut to_conflict = 0;
+            for seed in 0..400u64 {
+                let mut collective = WalkerCollective::new();
+                if crowd > 0 {
+                    collective.visited_nodes.insert(2, crowd);
+                    collective.visited_nodes.insert(3, crowd);
+                }
+                let collective = Arc::new(Mutex::new(collective));
+                let mut model = SelfModel::new();
+                model.mode = core::CognitiveMode::Autonomous;
+                let result = walk_single(&cache, 1, WalkerBias::Random, &EmotionalState::default(), 1, &mut model, &collective, None, &knowledge, None, Some(seed));
+                to_conflict += (result.path.get(1) == Some(&2)) as usize;
+            }
+            to_conflict
+        };
+        let (alone, crowded) = (draws(0), draws(50));
+        assert!(alone > 0 && crowded > 0, "damped, not silenced: {alone} {crowded}");
+        assert!(crowded * 10 < alone * 9, "competition draws walkers off the inhibitory edge: {alone} alone, {crowded} crowded");
     }
 
     #[test]

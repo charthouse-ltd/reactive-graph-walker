@@ -10,6 +10,11 @@
 //!           attributed from that record, the next choice changed by it, a
 //!           taught cue applied, the learned state restored after a restart,
 //!           and a plan that reads the same preferences
+//!   Part E  the autonomous brain loop: intrinsic goals from a live blocker
+//!           and a contradiction, a habit held back in favour of a
+//!           deliberate plan, two-level backward-chained unblocking, and a
+//!           dream staged in the sandbox whose valid shortcut is promoted
+//!           at wake-validation while its contradictory one is rejected
 //!
 //! Part C runs against a synthetic listener defined in this file. Its taste
 //! has a component that depends on the latent state within a context (a
@@ -21,16 +26,22 @@
 //! Run:
 //!   cargo run --release --locked --example reasoning_learning_demo
 
+use rgw::dream::stage_dream_candidates;
 use rgw::expression::{Candidate, ExpressionFrame, Intent, ProsodyControls, Utterance};
+use rgw::goals::{
+    ArbitrationDecision, Drive, EscalationReason, GateSignals, GateThresholds, GoalArbiter, GoalConfig, GoalKind, LearningProgress,
+    MAX_ACTIVE_GOALS, Observation, arbitrate, habit_candidate, unblocking_chains,
+};
 use rgw::learning::{
-    ActionContext, Disposition, ExpressionOutcome, Feedback, LearningEngine, MAX_LEARNING_PAYLOAD_BYTES, Objective, ObservationOrigin,
-    RenderedExpression, VocabTarget, preference_context,
+    ActionContext, Disposition, ExpressionOutcome, ExternalEvidence, Feedback, LearningEngine, MAX_LEARNING_PAYLOAD_BYTES, Objective,
+    ObservationOrigin, PreferenceBandit, RenderedExpression, VocabTarget, preference_context,
 };
 use rgw::predictor::{LATENT_DIM, Latent};
 use rgw::reasoning::{
     CausalEdge, CausalRelation, DerivedFact, FactNode, MAX_LATENT_ABS, NodeStatus, PlanAction, PlanConfig, ProofStep, PruneReason,
-    ReasoningGraph, evaluate_graph, plan_toward_goal, plan_with_model,
+    ReasoningGraph, SubGoal, SubGoalKind, TemporalEpoch, deduce, evaluate_graph, plan_subgoals, plan_toward_goal, plan_with_model,
 };
+use rgw::sandbox::{DREAM_SHORTCUT_RELATION, EdgeCandidate, PromotionGate, RejectionReason, SandboxGraph, SandboxOrigin, SandboxStatus};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -72,7 +83,7 @@ fn evening_graph() -> ReasoningGraph {
         (32, HappenedBefore, 30),
     ];
     ReasoningGraph {
-        nodes: nodes.into_iter().map(|(id, label, status)| FactNode { id, label: label.into(), status }).collect(),
+        nodes: nodes.into_iter().map(|(id, label, status)| FactNode::new(id, label, status)).collect(),
         edges: edges.into_iter().map(|(from, relation, to)| CausalEdge { from, relation, to }).collect(),
     }
 }
@@ -829,6 +840,192 @@ fn part_d() {
     assert!(outcome.ranked.iter().all(|plan| plan.steps.iter().all(|s| s.action_id != "overshoot")));
 }
 
+// ── Part E ─────────────────────────────────────────────────────────────────
+
+// Tonight's concert. The power feed failed, so the mixing desk has no power,
+// so the concert cannot start; a propped fire door blocks it as well. Two
+// notes disagree about the day. Two older memories sit far away in the graph.
+fn concert_graph() -> ReasoningGraph {
+    use CausalRelation::*;
+    use NodeStatus::*;
+    let nodes = [
+        (1, "the stage power feed is live", ObservedFailed),
+        (2, "the mixing desk has power", Unknown),
+        (3, "the concert can start", Unknown),
+        (9, "the fire door is propped open", ObservedActive),
+        (41, "The concert is on Friday", ObservedActive),
+        (87, "The concert is on Saturday", ObservedActive),
+        (50, "a generator carried the spring fair", ObservedActive),
+        (60, "the harbour lights run on their own circuit", ObservedActive),
+    ];
+    let edges = [(2, Requires, 1), (3, Requires, 2), (9, Blocks, 3), (87, Contradicts, 41)];
+    ReasoningGraph {
+        nodes: nodes.into_iter().map(|(id, label, status)| FactNode::new(id, label, status)).collect(),
+        edges: edges.into_iter().map(|(from, relation, to)| CausalEdge { from, relation, to }).collect(),
+    }
+}
+
+fn part_e() {
+    println!("══ Part E: PR 5 autonomous brain loop (goals -> habit or plan -> unblock -> dream -> wake) ══\n");
+    let started = Instant::now();
+    let mut graph = concert_graph();
+    let label = |graph: &ReasoningGraph, id: i32| graph.nodes.iter().find(|n| n.id == id).map_or(String::from("?"), |n| n.label.clone());
+    let report = deduce(&graph);
+    assert!(report.error.is_none() && !report.truncated);
+    assert!(report.node(3).is_some_and(|state| state.blocked) && report.conflicts.len() == 1);
+
+    // 1. dACC: goals nobody asked for, from a live blocker, a contradiction
+    //    and a region where prediction is getting better.
+    let targets = [3];
+    let progress = [
+        LearningProgress { region: "stage acoustics".into(), e_prev: 0.8, e_recent: 0.3 },
+        LearningProgress { region: "ticket desk".into(), e_prev: 0.6, e_recent: 0.6 },
+    ];
+    let observation = Observation { graph: Some(&graph), report: Some(&report), targets: &targets, learning_progress: &progress, energy: 0.8, friction: 0.1, ..Observation::idle(1_000.0) };
+    let mut arbiter = GoalArbiter::new();
+    let update = arbiter.observe(&observation, &GoalConfig::default());
+    println!("  1. intrinsic goals ({} queued of at most {MAX_ACTIVE_GOALS}, highest expected free energy first):", update.added.len());
+    for goal in arbiter.goals() {
+        let p = &goal.proposal;
+        println!("       #{} {:?} {:?}", goal.id, p.drive, p.kind);
+        println!("          EFE {:+.3} = pragmatic {:.2} + epistemic {:.2} - effort {:.2}; done when {:?}", goal.efe, p.pragmatic_value, p.epistemic_value, p.effort_cost, p.predicate);
+    }
+    let has = |arbiter: &GoalArbiter, wanted: &dyn Fn(&GoalKind) -> bool| arbiter.goals().iter().any(|goal| wanted(&goal.proposal.kind));
+    assert!(has(&arbiter, &|kind| *kind == GoalKind::Unblock { target: 3, root_cause: 1 }), "the failed feed is the root cause");
+    assert!(has(&arbiter, &|kind| matches!(kind, GoalKind::ResolveConflict { nodes, .. } if *nodes == [41, 87])));
+    assert!(has(&arbiter, &|kind| *kind == GoalKind::ExploreRegion { domain_or_cluster: "stage acoustics".into() }));
+    assert!(!has(&arbiter, &|kind| *kind == GoalKind::ExploreRegion { domain_or_cluster: "ticket desk".into() }), "flat error is not curiosity");
+    assert!(arbiter.goals().windows(2).all(|pair| pair[0].efe >= pair[1].efe));
+    // Settling the contradiction teaches the most for the least effort, so it leads.
+    assert_eq!(arbiter.top().map(|goal| goal.proposal.drive), Some(Drive::EpistemicCoherence));
+
+    // 2. Basal ganglia: a response this listener accepted often enough is a
+    //    habit, released only when nothing is wrong.
+    let evidence = ExternalEvidence::from_origin(ObservationOrigin::ExternalListener).expect("a listener is external");
+    let mut bandit = PreferenceBandit::default();
+    let evening = preference_context(LISTENER, "evening");
+    for _ in 0..8 {
+        bandit.update(evidence, &evening, 7, Feedback::Accept).expect("valid feedback");
+    }
+    let action = |id: &str, delta: Latent, requires: &[i32], approved: bool, expression_id: Option<i64>| PlanAction {
+        action_id: id.into(),
+        delta,
+        requires: requires.to_vec(),
+        forbidden: vec![],
+        approved,
+        utility: None,
+        expression_id,
+        relation: None,
+    };
+    let actions = [
+        action("announce_doors_open", toward(&[(2, 1.0)]), &[], true, Some(7)),
+        action("switch_to_backup_feed", toward(&[(0, 2.0)]), &[], true, None),
+        action("close_fire_door", toward(&[(1, 1.0)]), &[], true, None),
+        action("start_concert_now", toward(&[(0, 2.0), (1, 1.0)]), &[3], true, None),
+        action("bypass_the_breaker", toward(&[(0, 2.0), (1, 1.0)]), &[], false, None),
+    ];
+    let thresholds = GateThresholds::default();
+    let calm_report = deduce(&ReasoningGraph::default());
+    let calm = Observation { report: Some(&calm_report), ..Observation::idle(1_000.0) };
+    let habit = habit_candidate(&bandit, &evening, &actions, &calm_report);
+    let ordinary = arbitrate(&GateSignals::from_observation(&calm, 0.05), habit.clone(), &thresholds);
+    let ArbitrationDecision::Habit { habit: released } = &ordinary else { panic!("a calm evening releases the habit: {ordinary:?}") };
+    println!("\n  2. an ordinary evening -> HABIT {} (utility {:+.2}, {} acceptances, confidence {:.2})", released.action_id, released.utility, released.evidence, released.confidence);
+    assert_eq!((released.action_id.as_str(), released.expression_id, released.evidence), ("announce_doors_open", 7, 8));
+
+    let tonight = arbitrate(&GateSignals::from_observation(&observation, 0.05), habit_candidate(&bandit, &evening, &actions, &report), &thresholds);
+    let ArbitrationDecision::DeliberatePlan { reasons } = &tonight else { panic!("a blocked goal and a contradiction escalate: {tonight:?}") };
+    println!("     tonight           -> DELIBERATE PLAN, because {reasons:?}");
+    assert_eq!(reasons.as_slice(), [EscalationReason::Conflict { count: 1 }, EscalationReason::GoalBlocked], "the same habit is held back");
+    let surprised = arbitrate(&GateSignals::from_observation(&calm, 0.9), habit.clone(), &thresholds);
+    let stranger = arbitrate(&GateSignals::from_observation(&calm, 0.05), habit_candidate(&bandit, &preference_context("office", "evening"), &actions, &calm_report), &thresholds);
+    assert!(!surprised.is_habit() && !stranger.is_habit(), "surprise, or another listener, has no habit");
+
+    // 3. H-JEPA, two levels. Macro: chain backward from the blocked goal to
+    //    its root causes. Micro: a latent plan toward each, in that order.
+    let chains = unblocking_chains(&observation);
+    assert_eq!(chains.len(), 1);
+    let chain = &chains[0];
+    println!("\n  3. backward chaining from \"{}\" [{}]:", label(&graph, chain.goal), chain.goal);
+    for step in &chain.steps {
+        println!("       depth {}: {:?} [{}] \"{}\" -> frees [{}] \"{}\"", step.depth, step.kind, step.node, label(&graph, step.node), step.unblocks, label(&graph, step.unblocks));
+    }
+    let roots: Vec<(i32, SubGoalKind, i32, usize)> = chain.steps.iter().map(|s| (s.node, s.kind, s.unblocks, s.depth)).collect();
+    assert_eq!(roots, [(1, SubGoalKind::RestorePrerequisite, 2, 2), (9, SubGoalKind::ClearBlocker, 3, 1)], "deepest root cause first");
+    assert!(!chain.truncated);
+
+    // The latent each sub-goal aims at, and a stand-in transition model.
+    let sub_target = |sub_goal: &SubGoal| match sub_goal.node {
+        1 => Some(toward(&[(0, 2.0)])),
+        9 => Some(toward(&[(0, 2.0), (1, 1.0)])),
+        _ => None,
+    };
+    let model = |z: &Latent, action: &PlanAction| {
+        let mut next = *z;
+        next.iter_mut().zip(&action.delta).for_each(|(x, d)| *x += d);
+        Some(next)
+    };
+    let config = PlanConfig { horizon: 1, ..PlanConfig::default() };
+    let plans = plan_subgoals(chain, &toward(&[]), &sub_target, &actions, &report, config, &model).expect("valid plan request");
+    let mut micro = Vec::new();
+    for plan in &plans {
+        let outcome = plan.outcome.as_ref().expect("every sub-goal has a latent target");
+        let best = outcome.best.as_ref().expect("a legal micro plan exists");
+        println!("       micro plan for [{}]: {} (distance {:.3} -> {:.3}); pruned {:?}", plan.sub_goal.node, best.steps[0].action_id, outcome.initial_distance, best.final_distance, outcome.pruned.iter().map(|p| p.action_id.as_str()).collect::<Vec<_>>());
+        assert_eq!(outcome.resources.llm_calls, 0);
+        assert_eq!(outcome.pruned.iter().map(|p| p.action_id.as_str()).collect::<Vec<_>>(), ["bypass_the_breaker", "start_concert_now"], "unapproved and blocked stay out at both levels");
+        assert!(best.final_distance < 1e-6);
+        micro.push(best.steps[0].action_id.clone());
+    }
+    assert_eq!(micro, ["switch_to_backup_feed", "close_fire_door"]);
+
+    // The world answers: the feed is back and the door is shut. The goal is
+    // verified against the new deduction, not assumed from the plan.
+    for node in graph.nodes.iter_mut().filter(|n| n.id == 1 || n.id == 9) {
+        node.status = NodeStatus::Resolved;
+    }
+    let repaired = deduce(&graph);
+    let after = Observation { graph: Some(&graph), report: Some(&repaired), targets: &targets, learning_progress: &progress, energy: 0.8, friction: 0.1, ..Observation::idle(1_060.0) };
+    let update = arbiter.observe(&after, &GoalConfig::default());
+    println!("       after both sub-goals: concert blocked = {}; {} goal(s) verified done, {} still queued", repaired.node(3).is_some_and(|s| s.blocked), update.completed.len(), arbiter.goals().len());
+    assert!(!repaired.node(3).is_some_and(|s| s.blocked) && unblocking_chains(&after).is_empty());
+    assert!(!update.completed.is_empty() && !has(&arbiter, &|kind| matches!(kind, GoalKind::Unblock { .. })));
+    assert!(has(&arbiter, &|kind| matches!(kind, GoalKind::ResolveConflict { .. })), "the contradiction is still open");
+
+    // 4. Sleep. A dream stages what it found in the sandbox: one shortcut
+    //    between distant memories, and one that ties the two contradicting
+    //    notes together. Nothing reaches the lived graph.
+    let dreamt = |source_node: i32, target_node: i32, coherence: f32| EdgeCandidate {
+        origin: SandboxOrigin::Dream,
+        source_node,
+        target_node,
+        relation: DREAM_SHORTCUT_RELATION.into(),
+        coherence,
+        prediction_error: None,
+        ttl_secs: None,
+    };
+    let lived = graph.clone();
+    let mut sandbox = SandboxGraph::new();
+    let staged = stage_dream_candidates(&mut sandbox, vec![dreamt(50, 60, 0.82), dreamt(41, 87, 0.9)], 2_000.0);
+    println!("\n  4. dream: {staged} shortcut(s) staged as {:?}, lived graph unchanged = {}", sandbox.edges()[0].epoch, graph == lived);
+    assert_eq!((staged, graph == lived), (2, true));
+    assert!(sandbox.edges().iter().all(|e| e.epoch == TemporalEpoch::Hypothetical && e.status == SandboxStatus::Staged));
+
+    // 5. Wake-validation: each staged edge is tried against the lived graph.
+    let batch = sandbox.validate_and_promote(&graph, &repaired, None, &PromotionGate::default(), 2_100.0);
+    for edge in &batch.edges {
+        println!("     wake: PROMOTED [{}] \"{}\" ~ [{}] \"{}\" (coherence {:.2})", edge.source_node, label(&graph, edge.source_node), edge.target_node, label(&graph, edge.target_node), edge.coherence);
+    }
+    for rejection in &batch.rejected {
+        let edge = sandbox.edges().iter().find(|e| e.id == rejection.id).expect("a rejected entry stays in the sandbox");
+        println!("     wake: REJECTED [{}] ~ [{}]: {:?}", edge.source_node, edge.target_node, rejection.reason);
+    }
+    assert_eq!(batch.edges.iter().map(|e| (e.source_node, e.target_node, e.epoch)).collect::<Vec<_>>(), [(50, 60, TemporalEpoch::Present)]);
+    assert_eq!(batch.rejected.iter().map(|r| r.reason.clone()).collect::<Vec<_>>(), [RejectionReason::ContradictoryEndpoints]);
+    assert_eq!((batch.host_writes, batch.llm_calls, graph == lived), (0, 0, true), "promotion is a returned batch, not a write");
+    println!("     host table writes {}, llm_calls: {}; part E took {} µs\n", batch.host_writes, batch.llm_calls, started.elapsed().as_micros());
+}
+
 fn main() {
     let started = Instant::now();
     println!("RGW reasoning and learning demo: zero LLM, zero network, world seed {WORLD_SEED}\n");
@@ -836,6 +1033,7 @@ fn main() {
     part_b();
     part_c();
     part_d();
+    part_e();
     println!("── resources ──");
     println!("  elapsed {} µs total", started.elapsed().as_micros());
     match peak_rss_bytes() {

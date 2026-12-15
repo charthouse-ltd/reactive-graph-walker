@@ -27,7 +27,18 @@
 //!
 //! A stale node cannot block, fail a prerequisite or cause another fact.
 //! Cycles and their descendants have no retirement authority.
-//! Hypotheses are one hop deep: an expected fact causes nothing further.
+//! Under [`evaluate_graph`] hypotheses are one hop deep: an expected fact
+//! causes nothing further. [`deduce`] follows `causes` up to
+//! [`MAX_CAUSAL_HOPS`] hops; every hop is still a hypothesis, with a longer
+//! proof and a lower [`hypothesis_confidence`].
+//!
+//! Every node lives in a [`TemporalEpoch`]. A `hypothetical` node is a
+//! what-if: it never blocks, fails or retires a lived (`past` or `present`)
+//! fact, and never raises a contradiction against a `past` one. A consequence
+//! is never expected of a node recorded as having happened before its cause.
+//!
+//! [`backward_chain_unblock`] reads a report the other way round: from a
+//! blocked node back to the observations that block it, as ordered sub-goals.
 //! `supports` is recorded and may be cited by a caller, but no rule fires on
 //! it: support is not proof.
 //!
@@ -83,7 +94,41 @@ impl NodeStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// When a fact holds. `Present` is the default, so a graph that never
+/// mentions an epoch reasons exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalEpoch {
+    /// Lived and settled. A what-if cannot reopen it.
+    Past,
+    #[default]
+    Present,
+    /// A dream, counterfactual or untested hypothesis. It has no authority
+    /// over lived facts until it is promoted to `Present`.
+    Hypothetical,
+}
+
+impl TemporalEpoch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Past => "past",
+            Self::Present => "present",
+            Self::Hypothetical => "hypothetical",
+        }
+    }
+
+    /// A stored epoch. Anything unreadable is `Hypothetical`, the epoch with
+    /// the least authority.
+    pub fn from_stored(text: &str) -> TemporalEpoch {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "past" => Self::Past,
+            "present" => Self::Present,
+            _ => Self::Hypothetical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactNode {
     pub id: i32,
     /// Shown verbatim in clarifying questions. Never parsed.
@@ -91,6 +136,41 @@ pub struct FactNode {
     pub label: String,
     #[serde(default)]
     pub status: NodeStatus,
+    #[serde(default)]
+    pub epoch: TemporalEpoch,
+    /// When the fact was stored, Unix seconds. Feeds [`salience_weight`];
+    /// no deduction rule reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_at_secs: Option<f64>,
+}
+
+impl FactNode {
+    /// A present-epoch fact with no storage time.
+    pub fn new(id: i32, label: impl Into<String>, status: NodeStatus) -> FactNode {
+        FactNode { id, label: label.into(), status, epoch: TemporalEpoch::Present, stored_at_secs: None }
+    }
+}
+
+/// Retrieval salience falls off with age as a power law and never reaches
+/// zero: the memory stays archived, it just stops crowding out fresher ones.
+pub const SALIENCE_DECAY: f32 = 0.5;
+/// Lowest fraction of its importance an old, never revisited memory keeps.
+pub const SALIENCE_FLOOR: f32 = 0.02;
+const SALIENCE_TIME_SCALE_SECS: f64 = 86_400.0;
+
+/// Retrieval salience of a memory in `0..=1`: its importance, discounted by
+/// a power law of its age (the forgetting curve) that every access flattens.
+///
+/// `(1 + age_days)^(-d / (1 + ln(1 + access_count)))` with `d` =
+/// [`SALIENCE_DECAY`], floored at [`SALIENCE_FLOOR`]. Nothing is deleted
+/// here or anywhere downstream of it: salience only orders retrieval.
+/// Non-finite or negative inputs read as age 0 and importance 0.
+pub fn salience_weight(age_secs: f64, access_count: u32, base_importance: f32) -> f32 {
+    let importance = if base_importance.is_finite() { base_importance.clamp(0.0, 1.0) } else { 0.0 };
+    let age_days = if age_secs.is_finite() && age_secs > 0.0 { age_secs / SALIENCE_TIME_SCALE_SECS } else { 0.0 };
+    let exponent = SALIENCE_DECAY as f64 / (1.0 + (1.0 + access_count as f64).ln());
+    let retention = (1.0 + age_days).powf(-exponent).clamp(SALIENCE_FLOOR as f64, 1.0);
+    (importance as f64 * retention) as f32
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +220,7 @@ pub struct CausalEdge {
     pub to: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReasoningGraph {
     #[serde(default)]
     pub nodes: Vec<FactNode>,
@@ -236,7 +316,7 @@ pub struct Deduction {
     pub proof: Vec<ProofStep>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictKind {
     Contradiction,
@@ -281,6 +361,25 @@ pub struct NodeState {
     pub superseded: bool,
     pub blocked: bool,
     pub expected: bool,
+    /// `causes` hops from the observed cause to this expected node; 0 when
+    /// the node is not expected. See [`hypothesis_confidence`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub expected_hops: u8,
+}
+
+fn is_zero(hops: &u8) -> bool {
+    *hops == 0
+}
+
+/// Longest chain of `causes` edges [`deduce`] follows from an observed cause.
+pub const MAX_CAUSAL_HOPS: usize = 3;
+/// Confidence kept per `causes` hop.
+pub const CAUSAL_HOP_DECAY: f32 = 0.6;
+
+/// Confidence of a hypothesis `hops` causal hops from its observed cause:
+/// [`CAUSAL_HOP_DECAY`]`^hops`, and 0 for a node that is not expected.
+pub fn hypothesis_confidence(hops: u8) -> f32 {
+    if hops == 0 { 0.0 } else { CAUSAL_HOP_DECAY.powi(hops as i32) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
@@ -301,6 +400,11 @@ pub struct DeductionReport {
 impl DeductionReport {
     pub fn node(&self, id: i32) -> Option<&NodeState> {
         self.nodes.binary_search_by_key(&id, |n| n.id).ok().map(|i| &self.nodes[i])
+    }
+
+    /// Confidence that an expected node follows from its observed cause.
+    pub fn confidence(&self, node: i32) -> Option<f32> {
+        self.node(node).filter(|state| state.expected).map(|state| hypothesis_confidence(state.expected_hops))
     }
 
     /// The proof that `fact` holds of `node`, if it was deduced.
@@ -444,14 +548,41 @@ fn conflict(graph: &ReasoningGraph, kind: ConflictKind, mut members: Vec<usize>,
 /// Apply the deduction rules. Deterministic: the same graph gives the same
 /// report, proofs included. A graph that fails [`ReasoningGraph::validate`]
 /// is not evaluated: the report carries the error and nothing else.
+///
+/// Consequences are one hop deep here. [`deduce`] is the same evaluation
+/// with consequences followed up to [`MAX_CAUSAL_HOPS`] hops.
 pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
+    evaluate_with_hops(graph, 1)
+}
+
+/// [`evaluate_graph`] with multi-hop consequence simulation: an expected
+/// node may itself cause the next one, up to [`MAX_CAUSAL_HOPS`] hops from
+/// the observed cause. Every derived node stays a
+/// [`DerivedFact::ExpectedHypothesis`]; its proof cites the whole chain and
+/// its [`hypothesis_confidence`] decays per hop. A blocked or superseded
+/// node passes nothing on, and a node is expected at most once, by its
+/// shortest chain, so cycles end.
+pub fn deduce(graph: &ReasoningGraph) -> DeductionReport {
+    evaluate_with_hops(graph, MAX_CAUSAL_HOPS)
+}
+
+/// A what-if never contradicts a settled past fact; it has to be promoted
+/// to the present first.
+fn lived_past_against_what_if(a: TemporalEpoch, b: TemporalEpoch) -> bool {
+    matches!((a, b), (TemporalEpoch::Past, TemporalEpoch::Hypothetical) | (TemporalEpoch::Hypothetical, TemporalEpoch::Past))
+}
+
+fn evaluate_with_hops(graph: &ReasoningGraph, causal_hops: usize) -> DeductionReport {
     if let Err(error) = graph.validate() {
         return DeductionReport { error: Some(error), ..DeductionReport::default() };
     }
     let n = graph.nodes.len();
     let position: HashMap<i32, usize> = graph.nodes.iter().enumerate().map(|(i, node)| (node.id, i)).collect();
     let status = |i: usize| graph.nodes[i].status;
-    let node_step = |i: usize| ProofStep::Node { node: graph.nodes[i].id, status: graph.nodes[i].status };
+    let epoch = |i: usize| graph.nodes[i].epoch;
+    // A what-if has no say over a lived fact: it may only act on another what-if.
+    let authority = |cause: usize, target: usize| epoch(cause) != TemporalEpoch::Hypothetical || epoch(target) == TemporalEpoch::Hypothetical;
+    let node_step =|i: usize| ProofStep::Node { node: graph.nodes[i].id, status: graph.nodes[i].status };
     let mut truncated = false;
     let mut conflicts = Vec::new();
 
@@ -473,7 +604,7 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
     let mut superseded_via: Vec<Option<usize>> = vec![None; n];
     for (edge, e) in graph.edges.iter().enumerate() {
         let (from, to) = (position[&e.from], position[&e.to]);
-        if e.relation == CausalRelation::Supersedes && !uncertain[from] && !uncertain[to] {
+        if e.relation == CausalRelation::Supersedes && !uncertain[from] && !uncertain[to] && authority(from, to) {
             superseded_via[to].get_or_insert(edge);
         }
     }
@@ -511,7 +642,7 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
             CausalRelation::Blocks => (to, (status(from) == NodeStatus::ObservedActive).then_some(from)),
             _ => continue,
         };
-        if let Some(cause) = cause.filter(|c| !superseded(*c))
+        if let Some(cause) = cause.filter(|c| !superseded(*c) && authority(*c, target))
             && may_be_blocked(target)
             && blocked_proof[target].is_none()
         {
@@ -524,7 +655,7 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
         let mut next = Vec::new();
         for &via in &frontier {
             for &(edge, dependent) in &dependents[via] {
-                if blocked_proof[dependent].is_some() || !may_be_blocked(dependent) {
+                if blocked_proof[dependent].is_some() || !may_be_blocked(dependent) || !authority(via, dependent) {
                     continue;
                 }
                 if depth >= MAX_DEDUCTION_STEPS {
@@ -542,19 +673,68 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
         depth += 1;
     }
 
-    // Consequences of observed causes, one hop, only for what is not yet observed.
+    // Chronology: `a` precedes `b` when `happened_before` edges lead from a to b.
+    let mut later: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for e in &graph.edges {
+        if e.relation == CausalRelation::HappenedBefore {
+            later[position[&e.from]].push(position[&e.to]);
+        }
+    }
+    let mut reach: HashMap<usize, Vec<bool>> = HashMap::new();
+    let mut precedes = |a: usize, b: usize| {
+        if later[a].is_empty() {
+            return false;
+        }
+        reach.entry(a).or_insert_with(|| {
+            let mut seen = vec![false; n];
+            let mut pending = later[a].clone();
+            while let Some(at) = pending.pop() {
+                if !std::mem::replace(&mut seen[at], true) {
+                    pending.extend(&later[at]);
+                }
+            }
+            seen
+        })[b]
+    };
+
+    // Consequences of observed causes, only for what is not yet observed.
+    // Hop 1 starts at an observed, unblocked cause; each further hop starts
+    // at a node the previous hop expected. A node is expected once, by the
+    // shortest chain (ties: the earliest edge), so a causal cycle ends.
     let mut expected_proof: Vec<Option<Vec<ProofStep>>> = vec![None; n];
-    for (edge, e) in graph.edges.iter().enumerate() {
-        let (from, to) = (position[&e.from], position[&e.to]);
-        if e.relation == CausalRelation::Causes
-            && status(from) == NodeStatus::ObservedActive
-            && blocked_proof[from].is_none()
-            && status(to) == NodeStatus::Unknown
-            && !superseded(from)
-            && !superseded(to)
-            && expected_proof[to].is_none()
-        {
-            expected_proof[to] = Some(vec![node_step(from), edge_step(graph, edge)]);
+    let mut expected_hops = vec![0u8; n];
+    for hop in 1..=causal_hops.clamp(1, MAX_CAUSAL_HOPS) as u8 {
+        let mut found: Vec<(usize, Vec<ProofStep>)> = Vec::new();
+        for (edge, e) in graph.edges.iter().enumerate() {
+            let (from, to) = (position[&e.from], position[&e.to]);
+            if e.relation != CausalRelation::Causes || blocked_proof[from].is_some() || superseded(from) || superseded(to) {
+                continue;
+            }
+            let causing = if hop == 1 { status(from) == NodeStatus::ObservedActive } else { expected_hops[from] == hop - 1 };
+            if !causing || status(to) != NodeStatus::Unknown || expected_proof[to].is_some() || found.iter().any(|(node, _)| *node == to) {
+                continue;
+            }
+            // An effect recorded as earlier than its cause is not expected of it.
+            if precedes(to, from) {
+                continue;
+            }
+            let proof = match &expected_proof[from] {
+                Some(chain) => {
+                    let mut proof = chain.clone();
+                    proof.push(ProofStep::Derived { node: e.from, fact: DerivedFact::ExpectedHypothesis });
+                    proof.push(edge_step(graph, edge));
+                    proof
+                }
+                None => vec![node_step(from), edge_step(graph, edge)],
+            };
+            found.push((to, proof));
+        }
+        if found.is_empty() {
+            break;
+        }
+        for (node, proof) in found {
+            expected_proof[node] = Some(proof);
+            expected_hops[node] = hop;
         }
     }
 
@@ -567,6 +747,7 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
             && status(to) == NodeStatus::ObservedActive
             && !superseded(from)
             && !superseded(to)
+            && !lived_past_against_what_if(epoch(from), epoch(to))
             && seen.insert((from.min(to), from.max(to)))
         {
             conflicts.push(conflict(graph, ConflictKind::Contradiction, vec![from, to], vec![node_step(from), node_step(to), edge_step(graph, edge)]));
@@ -596,6 +777,7 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
             superseded: facts[0].1.is_some(),
             blocked: facts[1].1.is_some(),
             expected: facts[2].1.is_some(),
+            expected_hops: expected_hops[i],
         });
         for (fact, proof) in facts {
             if let Some(proof) = proof {
@@ -788,6 +970,13 @@ fn legality(action: &PlanAction, report: &DeductionReport) -> Result<Vec<i32>, (
     Ok(assumptions)
 }
 
+/// Whether an action survives symbolic pruning under `report`: approved,
+/// every prerequisite neither failed nor blocked, nothing forbidden active.
+/// The same test [`plan_with_model`] applies before it ranks anything.
+pub fn action_is_legal(action: &PlanAction, report: &DeductionReport) -> bool {
+    report.error.is_none() && !report.truncated && legality(action, report).is_ok()
+}
+
 /// Plan with each action's own `delta` as its effect.
 pub fn plan_toward_goal(
     z_t: &Latent,
@@ -947,6 +1136,161 @@ pub fn plan_with_model(
     })
 }
 
+// ── Backward chaining: from a blocked goal to what blocks it ───────────────
+
+/// What has to happen to a root cause before the goal above it is free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubGoalKind {
+    /// A prerequisite observed failed: it has to hold again.
+    RestorePrerequisite,
+    /// A blocker observed active: it has to stop being active.
+    ClearBlocker,
+}
+
+/// One root cause on the way to a blocked goal. Root causes are
+/// observations, never deductions: a blocked prerequisite is followed
+/// further back instead of being reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SubGoal {
+    /// The observed node to act on.
+    pub node: i32,
+    pub kind: SubGoalKind,
+    /// The blocked node this one directly holds up.
+    pub unblocks: i32,
+    /// Edges between `node` and the goal, 1 for a direct cause.
+    pub depth: usize,
+    /// Position of the `requires` or `blocks` edge that ties `node` to `unblocks`.
+    pub edge: usize,
+}
+
+/// The sub-goals that unblock one goal, deepest root cause first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackwardChain {
+    pub goal: i32,
+    /// Whether the report has the goal as blocked. `false` means there is
+    /// nothing to unblock and `steps` is empty.
+    pub goal_blocked: bool,
+    /// Deepest first, then by node id: doing them in order frees every
+    /// intermediate node before the one that needs it.
+    pub steps: Vec<SubGoal>,
+    /// The search reached [`MAX_DEDUCTION_STEPS`] and stopped: more root
+    /// causes may exist.
+    pub truncated: bool,
+}
+
+/// Trace a blocked goal back to its root causes.
+///
+/// From `goal`, `requires` edges are followed to prerequisites and `blocks`
+/// edges to blockers, exactly as the deduction rules read them: a failed
+/// prerequisite or an active blocker (neither superseded, and with authority
+/// over the node it holds up) is a root cause; a prerequisite that is itself
+/// blocked is followed further. Each node is expanded once, so requirement
+/// cycles end, and the search is at most [`MAX_DEDUCTION_STEPS`] deep.
+///
+/// `report` must be the deduction of `graph`. A refused or truncated report,
+/// or a goal the report does not know, gives an empty chain.
+pub fn backward_chain_unblock(graph: &ReasoningGraph, report: &DeductionReport, goal: i32) -> BackwardChain {
+    let mut chain = BackwardChain { goal, goal_blocked: false, steps: Vec::new(), truncated: false };
+    if report.error.is_some() || !report.node(goal).is_some_and(|state| state.blocked) {
+        return chain;
+    }
+    chain.goal_blocked = true;
+    let epochs: HashMap<i32, TemporalEpoch> = graph.nodes.iter().map(|node| (node.id, node.epoch)).collect();
+    let authority = |cause: i32, target: i32| {
+        epochs.get(&cause) != Some(&TemporalEpoch::Hypothetical) || epochs.get(&target) == Some(&TemporalEpoch::Hypothetical)
+    };
+    let mut seen_nodes = HashSet::from([goal]);
+    let mut seen_steps = HashSet::new();
+    let mut frontier = vec![goal];
+    let mut depth = 1;
+    while !frontier.is_empty() {
+        if depth > MAX_DEDUCTION_STEPS {
+            chain.truncated = true;
+            break;
+        }
+        let mut next = Vec::new();
+        for &at in &frontier {
+            for (edge, e) in graph.edges.iter().enumerate() {
+                let (cause, kind) = match e.relation {
+                    CausalRelation::Requires if e.from == at => (e.to, SubGoalKind::RestorePrerequisite),
+                    CausalRelation::Blocks if e.to == at => (e.from, SubGoalKind::ClearBlocker),
+                    _ => continue,
+                };
+                let Some(state) = report.node(cause).filter(|state| !state.superseded) else { continue };
+                if !authority(cause, at) {
+                    continue;
+                }
+                let root = match kind {
+                    SubGoalKind::RestorePrerequisite => state.status == NodeStatus::ObservedFailed,
+                    SubGoalKind::ClearBlocker => state.status == NodeStatus::ObservedActive,
+                };
+                if root {
+                    if seen_steps.insert((cause, kind)) {
+                        chain.steps.push(SubGoal { node: cause, kind, unblocks: at, depth, edge });
+                    }
+                } else if kind == SubGoalKind::RestorePrerequisite && state.blocked && seen_nodes.insert(cause) {
+                    next.push(cause);
+                }
+            }
+        }
+        frontier = next;
+        depth += 1;
+    }
+    chain.steps.sort_by(|a, b| b.depth.cmp(&a.depth).then(a.node.cmp(&b.node)).then(a.kind.cmp(&b.kind)));
+    chain
+}
+
+/// One macro step of a hierarchical plan and the micro plan found for it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SubGoalPlan {
+    pub sub_goal: SubGoal,
+    /// `None` when the caller has no latent target for this sub-goal.
+    pub outcome: Option<PlanOutcome>,
+}
+
+/// Two-level planning. The macro level is a [`BackwardChain`]: which root
+/// causes to settle, in which order. The micro level is [`plan_with_model`],
+/// run once per sub-goal from wherever the previous micro plan ended, toward
+/// the latent `target` the caller has for that sub-goal.
+///
+/// Every micro plan is pruned by the same `report`, so an action that is not
+/// approved or rests on a blocked prerequisite stays out at both levels.
+/// A sub-goal without a target, or without a plan that improves on staying,
+/// leaves the state where it was.
+pub fn plan_subgoals(
+    chain: &BackwardChain,
+    z_t: &Latent,
+    target: &dyn Fn(&SubGoal) -> Option<Latent>,
+    actions: &[PlanAction],
+    report: &DeductionReport,
+    config: PlanConfig,
+    model: &dyn Fn(&Latent, &PlanAction) -> Option<Latent>,
+) -> Result<Vec<SubGoalPlan>, PlanError> {
+    let mut state = *z_t;
+    let mut plans = Vec::with_capacity(chain.steps.len());
+    for sub_goal in &chain.steps {
+        let Some(goal) = target(sub_goal) else {
+            plans.push(SubGoalPlan { sub_goal: *sub_goal, outcome: None });
+            continue;
+        };
+        let outcome = plan_with_model(&state, &goal, actions, report, config, model)?;
+        if let Some(best) = &outcome.best {
+            // Replay the chosen steps to find where the micro plan ends.
+            for step in &best.steps {
+                let Some(action) = actions.iter().find(|action| action.action_id == step.action_id) else { continue };
+                state = model(&state, action).filter(valid_latent).unwrap_or_else(|| {
+                    let mut next = state;
+                    next.iter_mut().zip(&action.delta).for_each(|(x, d)| *x += d);
+                    next
+                });
+            }
+        }
+        plans.push(SubGoalPlan { sub_goal: *sub_goal, outcome: Some(outcome) });
+    }
+    Ok(plans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -956,7 +1300,7 @@ mod tests {
 
     fn graph(nodes: &[(i32, NodeStatus)], edges: &[(i32, CausalRelation, i32)]) -> ReasoningGraph {
         ReasoningGraph {
-            nodes: nodes.iter().map(|(id, status)| FactNode { id: *id, label: format!("fact {id}"), status: *status }).collect(),
+            nodes: nodes.iter().map(|(id, status)| FactNode::new(*id, format!("fact {id}"), *status)).collect(),
             edges: edges.iter().map(|(from, relation, to)| CausalEdge { from: *from, relation: *relation, to: *to }).collect(),
         }
     }
@@ -1364,5 +1708,266 @@ mod tests {
         assert_eq!(plan(&latent(0.0), &[action("a", 1.0)], &refused), Err(PlanError::IncompleteDeduction));
         let cut = DeductionReport { truncated: true, ..DeductionReport::default() };
         assert_eq!(plan(&latent(0.0), &[action("a", 1.0)], &cut), Err(PlanError::IncompleteDeduction));
+    }
+
+    fn derived(node: i32) -> ProofStep {
+        ProofStep::Derived { node, fact: DerivedFact::ExpectedHypothesis }
+    }
+
+    #[test]
+    fn deduce_follows_causes_three_hops_with_full_proofs_and_decaying_confidence() {
+        // 1 (active) -> 2 -> 3 -> 4 -> 5: the fifth node is a hop too far.
+        let g = graph(
+            &[(1, ObservedActive), (2, Unknown), (3, Unknown), (4, Unknown), (5, Unknown)],
+            &[(1, Causes, 2), (2, Causes, 3), (3, Causes, 4), (4, Causes, 5)],
+        );
+        let report = deduce(&g);
+        assert_eq!(facts(&report), [(2, DerivedFact::ExpectedHypothesis), (3, DerivedFact::ExpectedHypothesis), (4, DerivedFact::ExpectedHypothesis)]);
+        assert_eq!(report.proof(2, DerivedFact::ExpectedHypothesis).unwrap(), [node(1, ObservedActive), edge(0, 1, Causes, 2)]);
+        assert_eq!(report.proof(4, DerivedFact::ExpectedHypothesis).unwrap(), [
+            node(1, ObservedActive),
+            edge(0, 1, Causes, 2),
+            derived(2),
+            edge(1, 2, Causes, 3),
+            derived(3),
+            edge(2, 3, Causes, 4),
+        ]);
+        let hops: Vec<u8> = report.nodes.iter().map(|n| n.expected_hops).collect();
+        assert_eq!(hops, [0, 1, 2, 3, 0]);
+        let confidence: Vec<f32> = (2..=4).map(|id| report.confidence(id).unwrap()).collect();
+        assert!(confidence.windows(2).all(|w| w[0] > w[1]) && (confidence[2] - CAUSAL_HOP_DECAY.powi(3)).abs() < 1e-6);
+        assert_eq!((report.confidence(1), report.confidence(5), hypothesis_confidence(0)), (None, None, 0.0));
+        assert!(report.nodes.iter().all(|n| !n.expected || n.status == Unknown), "every hop is a hypothesis, never an observation");
+        assert_eq!(report, deduce(&g), "deterministic");
+        assert_eq!(MAX_CAUSAL_HOPS, 3);
+
+        // The one-hop evaluation is unchanged, and agrees on everything else.
+        let single = evaluate_graph(&g);
+        assert_eq!(facts(&single), [(2, DerivedFact::ExpectedHypothesis)]);
+        assert_eq!(single.proof(2, DerivedFact::ExpectedHypothesis), report.proof(2, DerivedFact::ExpectedHypothesis));
+        // The hop count is only serialized where there is one.
+        let json = serde_json::to_value(&single).unwrap();
+        assert_eq!((json["nodes"][1]["expected_hops"].as_u64(), json["nodes"][0].get("expected_hops")), (Some(1), None));
+    }
+
+    #[test]
+    fn multi_hop_causes_stop_at_cycles_observations_and_blocked_or_superseded_links() {
+        // A causal cycle through the observed cause ends: each node once.
+        let looped = deduce(&graph(&[(1, ObservedActive), (2, Unknown), (3, Unknown)], &[(1, Causes, 2), (2, Causes, 3), (3, Causes, 1), (3, Causes, 2)]));
+        assert_eq!(facts(&looped), [(2, DerivedFact::ExpectedHypothesis), (3, DerivedFact::ExpectedHypothesis)]);
+        assert_eq!(looped.node(2).unwrap().expected_hops, 1, "the shortest chain wins");
+
+        // 2 is expected but blocked (it requires failed 9): it passes nothing on.
+        // 5 is superseded: it is neither expected nor a link. 7 is observed: left alone.
+        let report = deduce(&graph(
+            &[(1, ObservedActive), (2, Unknown), (3, Unknown), (4, Unknown), (5, Unknown), (6, Unknown), (7, Resolved), (8, Unknown), (9, ObservedFailed), (10, ObservedActive)],
+            &[(1, Causes, 2), (2, Causes, 3), (2, Requires, 9), (1, Causes, 4), (4, Causes, 5), (10, Supersedes, 5), (5, Causes, 6), (4, Causes, 7), (7, Causes, 8)],
+        ));
+        assert!(report.node(2).unwrap().expected && report.node(2).unwrap().blocked);
+        assert!(!report.node(3).unwrap().expected, "a blocked hypothesis causes nothing");
+        assert!(report.node(4).unwrap().expected && !report.node(5).unwrap().expected && !report.node(6).unwrap().expected);
+        assert!(!report.node(7).unwrap().expected && !report.node(8).unwrap().expected, "an observed node is not a hypothetical link");
+
+        // Two routes to one node: the shorter one is the proof.
+        let two = deduce(&graph(&[(1, ObservedActive), (2, Unknown), (3, Unknown)], &[(1, Causes, 2), (2, Causes, 3), (1, Causes, 3)]));
+        assert_eq!(two.proof(3, DerivedFact::ExpectedHypothesis).unwrap(), [node(1, ObservedActive), edge(2, 1, Causes, 3)]);
+    }
+
+    fn in_epoch(mut g: ReasoningGraph, epochs: &[(i32, TemporalEpoch)]) -> ReasoningGraph {
+        for (id, epoch) in epochs {
+            g.nodes.iter_mut().find(|n| n.id == *id).unwrap().epoch = *epoch;
+        }
+        g
+    }
+
+    #[test]
+    fn a_hypothetical_node_has_no_authority_over_lived_facts() {
+        use TemporalEpoch::*;
+        // 1 and 2 actively contradict. 3 (active) blocks 4; 5 requires failed 6; 7 supersedes 8.
+        let base = graph(
+            &[(1, ObservedActive), (2, ObservedActive), (3, ObservedActive), (4, Unknown), (5, Unknown), (6, ObservedFailed), (7, ObservedActive), (8, ObservedActive)],
+            &[(1, Contradicts, 2), (3, Blocks, 4), (5, Requires, 6), (7, Supersedes, 8)],
+        );
+        let lived = evaluate_graph(&base);
+        assert_eq!((lived.conflicts.len(), facts(&lived).len()), (1, 3));
+        // Default epochs deserialize to the present, and old payloads still parse.
+        let parsed: FactNode = serde_json::from_str(r#"{"id":1}"#).unwrap();
+        assert_eq!((parsed.epoch, parsed.stored_at_secs, parsed.status), (Present, None, Unknown));
+
+        // The same causes, imagined: none of them touches a lived fact.
+        let imagined = evaluate_graph(&in_epoch(base.clone(), &[(1, Hypothetical), (2, Past), (3, Hypothetical), (6, Hypothetical), (7, Hypothetical)]));
+        assert!(imagined.conflicts.is_empty(), "a what-if never contradicts the lived past");
+        assert!(imagined.deductions.is_empty(), "a what-if blocks, fails and retires nothing lived");
+        // Against the present, a what-if contradiction is still a question worth asking.
+        let present = evaluate_graph(&in_epoch(base.clone(), &[(1, Hypothetical)]));
+        assert_eq!(present.conflicts.len(), 1);
+        // Among themselves, what-ifs reason normally.
+        let dreamt = evaluate_graph(&in_epoch(base.clone(), &[(3, Hypothetical), (4, Hypothetical), (5, Hypothetical), (6, Hypothetical), (7, Hypothetical), (8, Hypothetical)]));
+        assert_eq!(facts(&dreamt), [(4, DerivedFact::Blocked), (5, DerivedFact::Blocked), (8, DerivedFact::Superseded)]);
+        // Promotion is explicit: the same node as present has its authority back.
+        let promoted = evaluate_graph(&in_epoch(base.clone(), &[(2, Past)]));
+        assert_eq!(promoted.conflicts.len(), 1);
+        // Lived facts keep their authority over what-ifs.
+        let over = evaluate_graph(&in_epoch(base, &[(4, Hypothetical), (8, Hypothetical)]));
+        assert!(over.node(4).unwrap().blocked && over.node(8).unwrap().superseded);
+
+        for epoch in [Past, Present, Hypothetical] {
+            assert_eq!(TemporalEpoch::from_stored(epoch.as_str()), epoch);
+            assert_eq!(serde_json::to_value(epoch).unwrap(), epoch.as_str());
+        }
+        assert_eq!(TemporalEpoch::from_stored("certain"), Hypothetical, "an unreadable epoch has the least authority");
+    }
+
+    #[test]
+    fn an_effect_recorded_before_its_cause_is_not_expected() {
+        use TemporalEpoch::Past;
+        // 2 happened before 9 happened before 1, so 1 cannot have caused 2. 3 has no such record.
+        let g = in_epoch(
+            graph(&[(1, ObservedActive), (2, Unknown), (3, Unknown), (9, Unknown)], &[(1, Causes, 2), (1, Causes, 3), (2, HappenedBefore, 9), (9, HappenedBefore, 1)]),
+            &[(1, Past), (2, Past), (9, Past)],
+        );
+        for report in [evaluate_graph(&g), deduce(&g)] {
+            assert_eq!(facts(&report), [(3, DerivedFact::ExpectedHypothesis)]);
+        }
+        // The other way round the chronology agrees with the cause.
+        let forward = deduce(&graph(&[(1, ObservedActive), (2, Unknown)], &[(1, Causes, 2), (1, HappenedBefore, 2)]));
+        assert!(forward.node(2).unwrap().expected);
+        // A chronology that contradicts itself supports no consequence, and is still reported.
+        let knot = deduce(&graph(&[(1, ObservedActive), (2, Unknown)], &[(1, Causes, 2), (1, HappenedBefore, 2), (2, HappenedBefore, 1)]));
+        assert!(!knot.node(2).unwrap().expected && knot.conflicts.iter().any(|c| c.kind == ConflictKind::TemporalCycle));
+    }
+
+    #[test]
+    fn salience_decays_as_a_power_law_and_never_forgets() {
+        let day = 86_400.0;
+        assert_eq!(salience_weight(0.0, 0, 0.8), 0.8, "fresh: the importance itself");
+        let ages: Vec<f32> = [0.0, 1.0, 7.0, 30.0, 365.0, 3650.0].iter().map(|days| salience_weight(days * day, 0, 1.0)).collect();
+        assert!(ages.windows(2).all(|w| w[0] > w[1]), "{ages:?}");
+        assert!((ages[1] - 2f32.powf(-SALIENCE_DECAY)).abs() < 1e-6, "(1 + age_days)^-d");
+        // Reinforcement flattens the curve.
+        let year = 365.0 * day;
+        assert!(salience_weight(year, 20, 1.0) > salience_weight(year, 1, 1.0) && salience_weight(year, 1, 1.0) > salience_weight(year, 0, 1.0));
+        // Archived, not deleted: even an ancient memory keeps a floor.
+        assert_eq!(salience_weight(1e15, 0, 1.0), SALIENCE_FLOOR);
+        assert!(salience_weight(1e15, 0, 0.5) > 0.0);
+        // Bounded and finite whatever comes in.
+        for (age, importance) in [(f64::NAN, 1.0), (f64::INFINITY, 1.0), (-5.0, 1.0), (0.0, f32::NAN), (0.0, 9.0), (0.0, -1.0), (f64::MAX, f32::INFINITY)] {
+            let w = salience_weight(age, u32::MAX, importance);
+            assert!(w.is_finite() && (0.0..=1.0).contains(&w), "{age} {importance} -> {w}");
+        }
+        assert_eq!((salience_weight(0.0, 0, f32::NAN), salience_weight(f64::NAN, 0, 0.6)), (0.0, 0.6));
+    }
+
+    #[test]
+    fn backward_chaining_returns_root_causes_deepest_first() {
+        // 1 needs 2 and 3. 2 needs 4 (failed) and is blocked by 5 (active). 3 needs 6, 6 needs 7 (failed).
+        // 8 (active) blocks 1 directly. 10 needs resolved 11: fine.
+        let g = graph(
+            &[(1, Unknown), (2, Unknown), (3, Unknown), (4, ObservedFailed), (5, ObservedActive), (6, Unknown), (7, ObservedFailed), (8, ObservedActive), (10, Unknown), (11, Resolved)],
+            &[(1, Requires, 2), (1, Requires, 3), (2, Requires, 4), (5, Blocks, 2), (3, Requires, 6), (6, Requires, 7), (8, Blocks, 1), (10, Requires, 11)],
+        );
+        let report = deduce(&g);
+        let chain = backward_chain_unblock(&g, &report, 1);
+        assert!(chain.goal_blocked && !chain.truncated);
+        let steps: Vec<_> = chain.steps.iter().map(|s| (s.node, s.kind, s.unblocks, s.depth, s.edge)).collect();
+        assert_eq!(steps, [
+            (7, SubGoalKind::RestorePrerequisite, 6, 3, 5),
+            (4, SubGoalKind::RestorePrerequisite, 2, 2, 2),
+            (5, SubGoalKind::ClearBlocker, 2, 2, 3),
+            (8, SubGoalKind::ClearBlocker, 1, 1, 6),
+        ]);
+        // Every step is an observation in the graph, tied to it by the edge it cites.
+        for step in &chain.steps {
+            let e = g.edges[step.edge];
+            let cited = match step.kind {
+                SubGoalKind::RestorePrerequisite => (e.relation, e.from, e.to) == (Requires, step.unblocks, step.node),
+                SubGoalKind::ClearBlocker => (e.relation, e.from, e.to) == (Blocks, step.node, step.unblocks),
+            };
+            assert!(cited && report.node(step.unblocks).unwrap().blocked && !report.node(step.node).unwrap().blocked);
+        }
+        // Settling exactly those roots frees the goal.
+        let mut settled = g.clone();
+        for step in &chain.steps {
+            settled.nodes.iter_mut().find(|n| n.id == step.node).unwrap().status = Resolved;
+        }
+        assert!(!deduce(&settled).node(1).unwrap().blocked);
+        assert_eq!(chain, backward_chain_unblock(&g, &report, 1), "deterministic");
+
+        // Nothing to unblock: a free node, an unknown node, a refused report.
+        for (goal, rep) in [(10, &report), (99, &report), (1, &DeductionReport { error: Some(GraphError::SelfEdge { edge: 0 }), ..DeductionReport::default() })] {
+            let none = backward_chain_unblock(&g, rep, goal);
+            assert!(!none.goal_blocked && none.steps.is_empty());
+        }
+        // A stale failure is not a root cause, and a what-if blocker is not one either.
+        let mut stale = g.clone();
+        stale.nodes.push(FactNode::new(20, "newer", ObservedActive));
+        stale.edges.push(CausalEdge { from: 20, relation: Supersedes, to: 8 });
+        assert!(backward_chain_unblock(&stale, &deduce(&stale), 1).steps.iter().all(|s| s.node != 8));
+    }
+
+    #[test]
+    fn backward_chaining_survives_cycles_and_is_depth_bounded() {
+        // 1 -> 2 -> 3 -> 1 requirement cycle, and 3 also needs failed 0.
+        let g = graph(&[(0, ObservedFailed), (1, Unknown), (2, Unknown), (3, Unknown)], &[(1, Requires, 2), (2, Requires, 3), (3, Requires, 1), (3, Requires, 0)]);
+        let chain = backward_chain_unblock(&g, &deduce(&g), 1);
+        assert_eq!(chain.steps.iter().map(|s| (s.node, s.depth)).collect::<Vec<_>>(), [(0, 3)]);
+        assert!(!chain.truncated);
+
+        // A requirement chain longer than the bound: the search stops and says so.
+        let length = MAX_DEDUCTION_STEPS as i32 + 10;
+        let nodes: Vec<_> = (0..=length).map(|id| (id, if id == 0 { ObservedFailed } else { Unknown })).collect();
+        let edges: Vec<_> = (1..=length).map(|id| (id, Requires, id - 1)).collect();
+        let long = graph(&nodes, &edges);
+        // Report every node as blocked, as a deeper deduction would.
+        let mut report = deduce(&long);
+        report.truncated = false;
+        for state in &mut report.nodes {
+            state.blocked = state.id != 0;
+        }
+        let deep = backward_chain_unblock(&long, &report, length);
+        assert!(deep.truncated && deep.steps.is_empty());
+        let near = backward_chain_unblock(&long, &report, MAX_DEDUCTION_STEPS as i32);
+        assert_eq!((near.truncated, near.steps.len(), near.steps[0].depth), (false, 1, MAX_DEDUCTION_STEPS));
+    }
+
+    #[test]
+    fn two_level_planning_runs_a_micro_plan_per_sub_goal_under_the_same_pruning() {
+        // 1 needs 2 (failed) and is blocked by 3 (active).
+        let g = graph(&[(1, Unknown), (2, ObservedFailed), (3, ObservedActive)], &[(1, Requires, 2), (3, Blocks, 1)]);
+        let report = deduce(&g);
+        let chain = backward_chain_unblock(&g, &report, 1);
+        assert_eq!(chain.steps.iter().map(|s| s.node).collect::<Vec<_>>(), [2, 3]);
+        // Sub-goal 2 sits at 4.0, sub-goal 3 at 10.0 on the first axis.
+        let target = |step: &SubGoal| match step.node {
+            2 => Some(latent(4.0)),
+            3 => Some(latent(10.0)),
+            _ => None,
+        };
+        let actions = vec![
+            action("repair", 4.0),
+            action("clear", 6.0),
+            PlanAction { requires: vec![1], ..action("shortcut", 10.0) },
+            PlanAction { approved: false, ..action("unapproved", 10.0) },
+        ];
+        let plans = plan_subgoals(&chain, &latent(0.0), &target, &actions, &report, PlanConfig::default(), &|_, _| None).unwrap();
+        assert_eq!(plans.len(), 2);
+        let steps = |plan: &SubGoalPlan| plan.outcome.as_ref().unwrap().best.as_ref().unwrap().steps.iter().map(|s| s.action_id.clone()).collect::<Vec<_>>();
+        assert_eq!(steps(&plans[0]), ["repair"]);
+        assert_eq!(steps(&plans[1]), ["clear"], "the second micro plan starts where the first ended");
+        for plan in &plans {
+            let outcome = plan.outcome.as_ref().unwrap();
+            assert_eq!(outcome.best.as_ref().unwrap().final_distance, 0.0);
+            assert_eq!(outcome.resources.llm_calls, 0);
+            let pruned: Vec<_> = outcome.pruned.iter().map(|p| p.action_id.as_str()).collect();
+            assert_eq!(pruned, ["shortcut", "unapproved"], "blocked and unapproved actions stay out at both levels");
+        }
+        // No target for a sub-goal: it is listed, unplanned, and the state does not move.
+        let partial = plan_subgoals(&chain, &latent(0.0), &|step| (step.node == 3).then(|| latent(10.0)), &actions, &report, PlanConfig::default(), &|_, _| None).unwrap();
+        assert!(partial[0].outcome.is_none());
+        assert_eq!(partial[1].outcome.as_ref().unwrap().initial_distance, 10.0);
+        // A refused deduction plans nothing.
+        let cut = DeductionReport { truncated: true, ..DeductionReport::default() };
+        assert_eq!(plan_subgoals(&chain, &latent(0.0), &target, &actions, &cut, PlanConfig::default(), &|_, _| None), Err(PlanError::IncompleteDeduction));
+        assert!(action_is_legal(&actions[0], &report) && !action_is_legal(&actions[2], &report) && !action_is_legal(&actions[3], &report) && !action_is_legal(&actions[0], &cut));
     }
 }

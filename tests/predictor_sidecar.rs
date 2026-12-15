@@ -14,6 +14,11 @@ use rgw::{
     db,
     motor::{DispatchOutcome, MotorCommand, MotorGate, MotorMode, MotorOutcome, ProposalStatus},
     predictor::{self, Delivery, Engine, GraphScope, JepaMode, Model, Resolution, Transition, TransitionStatus},
+    reasoning::{self, CausalEdge, CausalRelation, ConflictKind, FactNode, NodeStatus, ReasoningGraph, TemporalEpoch},
+    sandbox::{
+        DEFAULT_SANDBOX_TTL_SECS, DREAM_SHORTCUT_RELATION, EdgeCandidate, MAX_SANDBOX_TTL_SECS, NodeCandidate, PromotionGate, RejectionReason,
+        SandboxError, SandboxOrigin, SandboxStatus,
+    },
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -276,6 +281,7 @@ async fn observed_decision_is_resolved_by_a_verified_callback() -> anyhow::Resul
         julian_url: String::new(),
         provider: None,
         learning: Default::default(),
+        brain: Default::default(),
     });
     let (url, server) = backend().await;
 
@@ -1616,5 +1622,208 @@ async fn a_persona_arriving_during_graph_load_is_not_trained_on() -> anyhow::Res
     // A load that starts now sees both personas, and refuses.
     let refused = db::predictor_graph(&pool, &unscoped, MAX_NODES, MAX_EDGES).await;
     assert!(matches!(refused, Err(sqlx::Error::Protocol(_))), "a shared graph needs an owner");
+    Ok(())
+}
+
+// ── The world sandbox: staged speculation, never the memory tables ──
+
+const SANDBOX_TABLES: &str = "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema() AND tablename IN ('rgw_world_sandbox_nodes', 'rgw_world_sandbox_edges')";
+
+async fn memory_rows(pool: &sqlx::PgPool) -> anyhow::Result<(i64, i64, i64)> {
+    Ok((
+        count(pool, "SELECT count(*) FROM memory_vectors").await?,
+        count(pool, "SELECT count(*) FROM memory_edges").await?,
+        // Weights and traversals too: a speculative edge must not move them.
+        count(pool, "SELECT (coalesce(sum(weight), 0) * 1000)::bigint + coalesce(sum(traversal_count), 0)::bigint FROM memory_edges").await?,
+    ))
+}
+
+fn staged_edge(origin: SandboxOrigin, source_node: i32, relation: &str, target_node: i32, ttl_secs: Option<f64>) -> EdgeCandidate {
+    EdgeCandidate { origin, source_node, target_node, relation: relation.to_owned(), coherence: 0.9, prediction_error: Some(0.1), ttl_secs }
+}
+
+// The lived graph of the fixture's hub cluster: two of its facts contradict.
+fn lived_graph() -> ReasoningGraph {
+    ReasoningGraph {
+        nodes: [HUB, A1, A2, A3].into_iter().map(|id| FactNode::new(id, format!("fact {id}"), NodeStatus::ObservedActive)).collect(),
+        edges: vec![CausalEdge { from: A1, relation: CausalRelation::Contradicts, to: A2 }],
+    }
+}
+
+#[tokio::test]
+async fn sandbox_tables_are_created_lazily_and_isolated_by_persona_and_graph() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_sandbox_staging").await?;
+    let memory = memory_rows(&pool).await?;
+    let dream = || staged_edge(SandboxOrigin::Dream, HUB, DREAM_SHORTCUT_RELATION, A3, None);
+
+    // Reading a sandbox that was never written creates nothing.
+    assert!(db::load_sandbox(&pool, "one", "g1").await?.is_empty());
+    assert_eq!(count(&pool, SANDBOX_TABLES).await?, 0);
+
+    // The first write creates the two tables, and only those.
+    let id = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.stage_edge(dream(), 1_000.0)).await?.map_err(anyhow::Error::new)?;
+    assert_eq!(count(&pool, SANDBOX_TABLES).await?, 2);
+    let what_if = NodeCandidate {
+        origin: SandboxOrigin::Counterfactual,
+        node: A1,
+        label: "what if it had failed".into(),
+        assumed_status: NodeStatus::ObservedFailed,
+        coherence: 0.75,
+        prediction_error: None,
+        ttl_secs: Some(60.0),
+    };
+    let node = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.stage_node(what_if, 1_000.0)).await?.map_err(anyhow::Error::new)?;
+
+    // What was staged is read back exactly, as a hypothesis.
+    let stored = db::load_sandbox(&pool, "one", "g1").await?;
+    assert_eq!((stored.edges().len(), stored.nodes().len()), (1, 1));
+    let edge = &stored.edges()[0];
+    assert_eq!((edge.id, edge.source_node, edge.target_node, edge.relation.as_str()), (id, HUB, A3, DREAM_SHORTCUT_RELATION));
+    assert_eq!((edge.origin, edge.epoch, edge.status), (SandboxOrigin::Dream, TemporalEpoch::Hypothetical, SandboxStatus::Staged));
+    assert_eq!((edge.created_at_secs, edge.expires_at_secs, edge.prediction_error), (1_000.0, 1_000.0 + DEFAULT_SANDBOX_TTL_SECS, Some(0.1)));
+    let counterfactual = &stored.nodes()[0];
+    assert_eq!((counterfactual.id, counterfactual.node, counterfactual.assumed_status, counterfactual.expires_at_secs), (node, A1, NodeStatus::ObservedFailed, 1_060.0));
+    assert_eq!((counterfactual.epoch, counterfactual.status, counterfactual.prediction_error), (TemporalEpoch::Hypothetical, SandboxStatus::Staged, None));
+
+    // The same dream again is the same entry, and an unchanged sandbox rewrites nothing.
+    let again = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.stage_edge(dream(), 1_000.0)).await?.map_err(anyhow::Error::new)?;
+    assert_eq!(again, id);
+    assert_eq!(db::load_sandbox(&pool, "one", "g1").await?, stored);
+
+    // A refused candidate leaves the stored sandbox as it was.
+    let self_edge = staged_edge(SandboxOrigin::Dream, HUB, DREAM_SHORTCUT_RELATION, HUB, None);
+    let refused = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.stage_edge(self_edge, 1_000.0)).await?;
+    assert_eq!(refused, Err(SandboxError::SelfEdge));
+    assert_eq!(db::load_sandbox(&pool, "one", "g1").await?, stored);
+
+    // Another persona, and another graph of the same persona, see nothing of
+    // it and keep their own entries.
+    for (persona, graph_key) in [("two", "g1"), ("one", "g2")] {
+        assert!(db::load_sandbox(&pool, persona, graph_key).await?.is_empty(), "{persona}/{graph_key}");
+        let hypothesis = staged_edge(SandboxOrigin::Hypothesis, A2, "causes", A3, None);
+        db::update_sandbox(&pool, persona, graph_key, |sandbox| sandbox.stage_edge(hypothesis, 1_000.0)).await?.map_err(anyhow::Error::new)?;
+        let other = db::load_sandbox(&pool, persona, graph_key).await?;
+        assert_eq!(other.edges().iter().map(|e| (e.source_node, e.target_node)).collect::<Vec<_>>(), [(A2, A3)]);
+        assert!(other.nodes().is_empty());
+    }
+    assert_eq!(db::load_sandbox(&pool, "one", "g1").await?, stored);
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_sandbox_edges").await?, 3);
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_sandbox_edges WHERE epoch <> 'hypothetical' OR status <> 'staged'").await?, 0);
+
+    // Staging wrote the sidecar and nothing else.
+    assert_eq!(memory_rows(&pool).await?, memory);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sandbox_entries_expire_by_ttl_without_reaching_memory() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_sandbox_ttl").await?;
+    let memory = memory_rows(&pool).await?;
+    let dream = |target: i32, ttl: Option<f64>| staged_edge(SandboxOrigin::Dream, HUB, DREAM_SHORTCUT_RELATION, target, ttl);
+    let staged = db::update_sandbox(&pool, "one", "g1", |sandbox| {
+        [dream(A1, Some(10.0)), dream(A2, Some(100.0)), dream(A3, None)].into_iter().filter_map(|candidate| sandbox.stage_edge(candidate, 1_000.0).ok()).count()
+    })
+    .await?;
+    assert_eq!(staged, 3);
+    // A time to live outside the bounds is refused at staging.
+    for ttl in [0.0, -5.0, f64::NAN, MAX_SANDBOX_TTL_SECS * 2.0] {
+        let candidate = staged_edge(SandboxOrigin::Dream, A1, DREAM_SHORTCUT_RELATION, A3, Some(ttl));
+        let refused = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.stage_edge(candidate, 1_000.0)).await?;
+        assert_eq!(refused, Err(SandboxError::InvalidTtl), "{ttl}");
+    }
+
+    // Before the first deadline nothing goes; at it, exactly the first entry does.
+    assert_eq!(db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.prune_expired(1_009.0)).await?, 0);
+    assert_eq!(db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.prune_expired(1_010.0)).await?, 1);
+    let left = db::load_sandbox(&pool, "one", "g1").await?;
+    assert_eq!(left.edges().iter().map(|e| e.target_node).collect::<Vec<_>>(), [A2, A3]);
+
+    // An entry that ran out before waking life looked at it is never promoted.
+    let graph = lived_graph();
+    let report = reasoning::deduce(&graph);
+    let batch = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.validate_and_promote(&graph, &report, None, &PromotionGate::default(), 1_200.0)).await?;
+    assert_eq!((batch.expired, batch.host_writes), (1, 0));
+    assert_eq!(batch.edges.iter().map(|e| e.target_node).collect::<Vec<_>>(), [A3]);
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_sandbox_edges WHERE status = 'promoted'").await?, 1);
+
+    // Everything is gone once the longest deadline passed; the tables stay.
+    let dropped = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.prune_expired(1_000.0 + DEFAULT_SANDBOX_TTL_SECS)).await?;
+    assert!(dropped >= 1);
+    assert!(db::load_sandbox(&pool, "one", "g1").await?.is_empty());
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_sandbox_edges").await?, 0);
+    assert_eq!(count(&pool, SANDBOX_TABLES).await?, 2);
+    assert_eq!(memory_rows(&pool).await?, memory);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wake_validation_promotes_into_a_batch_and_never_into_the_memory_tables() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_sandbox_promotion").await?;
+    let memory = memory_rows(&pool).await?;
+    let graph = lived_graph();
+    let report = reasoning::deduce(&graph);
+    assert_eq!(report.conflicts.len(), 1, "the lived contradiction");
+    let gate = PromotionGate::default();
+
+    // One dream holds; one associates two contradicting facts; a hypothesis
+    // and a counterfactual between them would close a temporal cycle.
+    // Another persona stages the contradictory dream too.
+    let ids = db::update_sandbox(&pool, "one", "g1", |sandbox| {
+        [
+            staged_edge(SandboxOrigin::Dream, HUB, DREAM_SHORTCUT_RELATION, A3, None),
+            staged_edge(SandboxOrigin::Dream, A1, DREAM_SHORTCUT_RELATION, A2, None),
+            staged_edge(SandboxOrigin::Hypothesis, HUB, "happened_before", A3, None),
+            staged_edge(SandboxOrigin::Counterfactual, A3, "happened_before", HUB, None),
+        ]
+        .into_iter()
+        .filter_map(|candidate| sandbox.stage_edge(candidate, 1_000.0).ok())
+        .collect::<Vec<i64>>()
+    })
+    .await?;
+    assert_eq!(ids.len(), 4);
+    let (valid, contradictory, earlier, cycle) = (ids[0], ids[1], ids[2], ids[3]);
+    let twin = staged_edge(SandboxOrigin::Dream, A1, DREAM_SHORTCUT_RELATION, A2, None);
+    db::update_sandbox(&pool, "two", "g1", |sandbox| sandbox.stage_edge(twin, 1_000.0)).await?.map_err(anyhow::Error::new)?;
+
+    // Waking life has only observed the hub and A3 so far: the rest waits.
+    let observed = [HUB, A3];
+    let first = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.validate_and_promote(&graph, &report, Some(&observed), &gate, 1_100.0)).await?;
+    assert_eq!(first.edges.iter().map(|e| e.id).collect::<Vec<_>>(), [valid, earlier]);
+    assert!(first.edges.iter().all(|e| e.status == SandboxStatus::Promoted && e.epoch == TemporalEpoch::Present));
+    assert_eq!(first.deferred, 1, "the dream about A1 and A2 was not observed yet");
+    assert_eq!(first.rejected.len(), 1, "{:?}", first.rejected);
+    assert_eq!(first.rejected[0].id, cycle);
+    assert!(matches!(first.rejected[0].reason, RejectionReason::IntroducesConflict { conflict: ConflictKind::TemporalCycle, .. }), "{:?}", first.rejected);
+    assert_eq!((first.host_writes, first.llm_calls, first.refused), (0, 0, false));
+
+    // Everything observed: the contradictory dream is rejected.
+    let second = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.validate_and_promote(&graph, &report, None, &gate, 1_200.0)).await?;
+    assert!(second.edges.is_empty());
+    assert_eq!(second.rejected.iter().map(|r| (r.id, r.reason.clone())).collect::<Vec<_>>(), [(contradictory, RejectionReason::ContradictoryEndpoints)]);
+
+    // The verdicts are stored, the rejected dream stays a hypothesis, and a
+    // third pass has nothing left to judge.
+    let stored = db::load_sandbox(&pool, "one", "g1").await?;
+    let verdict = |id: i64| stored.edges().iter().find(|e| e.id == id).map(|e| (e.status, e.epoch));
+    assert_eq!(verdict(valid), Some((SandboxStatus::Promoted, TemporalEpoch::Present)));
+    assert_eq!(verdict(contradictory), Some((SandboxStatus::Rejected, TemporalEpoch::Hypothetical)));
+    assert_eq!(verdict(cycle), Some((SandboxStatus::Rejected, TemporalEpoch::Hypothetical)));
+    assert_eq!(stored.counts().staged, 0);
+    let third = db::update_sandbox(&pool, "one", "g1", |sandbox| sandbox.validate_and_promote(&graph, &report, None, &gate, 1_300.0)).await?;
+    assert!(third.edges.is_empty() && third.rejected.is_empty());
+
+    // A truncated deduction judges nothing, and the other persona's copy of
+    // the dream was never touched by the first one's validation.
+    let mut cut_short = report.clone();
+    cut_short.truncated = true;
+    let refused = db::update_sandbox(&pool, "two", "g1", |sandbox| sandbox.validate_and_promote(&graph, &cut_short, None, &gate, 1_300.0)).await?;
+    assert!(refused.refused && refused.edges.is_empty() && refused.rejected.is_empty());
+    let other = db::load_sandbox(&pool, "two", "g1").await?;
+    assert_eq!(other.edges().iter().map(|e| e.status).collect::<Vec<_>>(), [SandboxStatus::Staged]);
+
+    // Promotion is a returned batch. No memory row appeared, vanished or
+    // changed, and no dreamt edge exists in the permanent graph.
+    assert_eq!(memory_rows(&pool).await?, memory);
+    assert_eq!(count(&pool, "SELECT count(*) FROM memory_edges WHERE edge_type = 'dream_insight'").await?, 0);
     Ok(())
 }

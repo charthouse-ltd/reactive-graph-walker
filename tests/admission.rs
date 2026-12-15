@@ -70,6 +70,7 @@ async fn state(pool: sqlx::PgPool, mode: CognitiveMode, limits: Limits, model_ur
         provider: None,
         motor_gate: Arc::new(rgw::motor::MotorGate::new(rgw::motor::MotorMode::Off)),
         learning: Default::default(),
+        brain: Default::default(),
     })
 }
 

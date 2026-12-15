@@ -36,6 +36,8 @@ mod predictor;
 mod expression;
 mod reasoning;
 mod learning;
+mod sandbox;
+mod goals;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;

@@ -598,9 +598,13 @@ impl Diverger {
                                 crate::walker::integrate_background_walk(&mut shared, &base, &walked);
                             }
 
-                            // Hebbian: reinforce the edges this walk traversed.
+                            // Three-factor reinforcement of the edges this walk
+                            // traversed: the Hebbian base, gated by plasticity,
+                            // scaled by how much of the walk was a surprise.
                             if !result.edges_traversed.is_empty() {
-                                cache.strengthen_edges(&result.edges_traversed, 0.02);
+                                let surprise = result.surprises as f32 / result.hops().max(1) as f32;
+                                let delta = crate::walker::three_factor_plasticity_delta(0.02, surprise, walked.plasticity_gate);
+                                cache.strengthen_edges(&result.edges_traversed, delta);
                             }
 
                             // Tension release after this spontaneous walk (spec §5.1):

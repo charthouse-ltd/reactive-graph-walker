@@ -68,6 +68,11 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | POST | `/learning/feedback` | admin | Records an attributed expression outcome; scores the prediction before updating; self-generated origins are quarantined |
 | POST | `/learning/teach` | admin | Teaches a scoped label; 403 unless the origin is a listener or an explicit correction; 409 when a meaning would be replaced without one |
 | POST | `/learning/resolve` | admin | Looks up a taught label, or a phrase mentioning one, in a listener scope; 404 when nothing matches; no side effects |
+| GET | `/goals/state` | read | The bounded queue of intrinsic goals (at most 16) and whether `RGW_GOALS_ENABLED` is set; no side effects |
+| POST | `/goals/arbitrate` | admin | Proposes goals from a typed fact graph, decides habit versus deliberate plan, and backward-chains blocked targets to their root causes. A side-effect-free preview unless `commit: true`, which is 409 while goals are disabled. A habit is only ever an approved, legal action taught by the same `listener_scope` |
+| GET | `/sandbox/state` | read | Staged, promoted and rejected speculative nodes and edges of this persona and graph |
+| POST | `/sandbox/stage` | admin | Stages dream, counterfactual or hypothesis entries in the sandbox sidecar (at most 512 nodes, 1024 edges, each with a time to live); 409 while `RGW_SANDBOX_ENABLED` is off |
+| POST | `/sandbox/validate` | admin | Wake-validation: tries each staged entry against a typed fact graph and returns the promoted batch and the rejections with reasons. Never writes `memory_vectors` or `memory_edges`; 409 while disabled |
 | GET | `/learning/stats` | read | External and self-generated observation counts, prequential prediction error against baselines, preference acceptance, vocabulary size |
 
 Only the existing OpenAI routes have a `/v1` prefix; general `/v1` aliases are not implemented.
@@ -136,6 +141,8 @@ The learning receipt is committed before reflection, while self-state retains it
 | `RGW_TENSION_MODE` | `observe` | `off`, `observe`, `brakes`, `live` |
 | `RGW_SEED_MODE` | `shadow` | `fixed`, `shadow`, `query` |
 | `RGW_JEPA_MODE` | `off` | `off` or `observe`; unknown values are `off`. See "Latent predictor" |
+| `RGW_GOALS_ENABLED` | `false` | Lets `POST /goals/arbitrate` with `commit: true` update the in-memory goal queue. Off: previews only. Goals never dispatch an action by themselves |
+| `RGW_SANDBOX_ENABLED` | `false` | Enables the speculative sandbox (`rgw_world_sandbox_nodes`, `rgw_world_sandbox_edges`, created on first write). On: dreams stage their shortcuts there for wake-validation and write no memory edge. Off: no sandbox table is created or written |
 | `RGW_JEPA_PERSONA_KEY` | `default` | Namespace of the predictor's stored snapshots and projection |
 | `RGW_JEPA_GRAPH_PERSONA` | unset | Train only on `memory_vectors` rows with this `persona`. Required when the graph tables hold more than one |
 | `RGW_ENABLE_AUTO_PRUNE` | off | Opt-in destructive node pruning in the dream loop |

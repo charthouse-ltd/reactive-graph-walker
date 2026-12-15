@@ -610,6 +610,11 @@ impl PreferenceBandit {
         self.contexts.get(context)?.get(&arm).filter(|a| a.pulls > 0).map(|a| a.utility)
     }
 
+    /// How many rewards this arm has drawn in this context. Reads only.
+    pub fn evidence(&self, context: &PreferenceContext, arm: i64) -> u32 {
+        self.contexts.get(context).and_then(|arms| arms.get(&arm)).map_or(0, |a| a.pulls)
+    }
+
     /// The arm to try among `approved`, by upper confidence bound. Only the
     /// caller's approved arms are ever returned; ties go to the lowest id.
     /// Deterministic: no randomness, reads only.
