@@ -47,6 +47,7 @@ async fn state(pool: sqlx::PgPool) -> Arc<AppState> {
         motor_url: String::new(),
         provider: None,
         learning: Default::default(),
+        brain: Default::default(),
     })
 }
 

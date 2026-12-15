@@ -69,6 +69,11 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | POST | `/learning/feedback` | admin | Records an attributed expression outcome; scores the prediction before updating; self-generated origins are quarantined |
 | POST | `/learning/teach` | admin | Teaches a scoped label; 403 unless the origin is a listener or an explicit correction; 409 when a meaning would be replaced without one |
 | POST | `/learning/resolve` | admin | Looks up a taught label, or a phrase mentioning one, in a listener scope; 404 when nothing matches; no side effects |
+| GET | `/goals/state` | read | The bounded queue of intrinsic goals (at most 16) and whether `RGW_GOALS_ENABLED` is set; no side effects |
+| POST | `/goals/arbitrate` | admin | Proposes goals from a typed fact graph, decides habit versus deliberate plan, and backward-chains blocked targets to their root causes. A side-effect-free preview unless `commit: true`, which is 409 while goals are disabled. A habit is only ever an approved, legal action taught by the same `listener_scope` |
+| GET | `/sandbox/state` | read | Staged, promoted and rejected speculative nodes and edges of this persona and graph |
+| POST | `/sandbox/stage` | admin | Stages dream, counterfactual or hypothesis entries in the sandbox sidecar (at most 512 nodes, 1024 edges, each with a time to live); 409 while `RGW_SANDBOX_ENABLED` is off |
+| POST | `/sandbox/validate` | admin | Wake-validation: tries each staged entry against a typed fact graph and returns the promoted batch and the rejections with reasons. Never writes `memory_vectors` or `memory_edges`; 409 while disabled |
 | GET | `/learning/stats` | read | External and self-generated observation counts, prequential prediction error against baselines, preference acceptance, vocabulary size |
 
 Only the existing OpenAI routes have a `/v1` prefix; general `/v1` aliases are not implemented.
@@ -138,6 +143,8 @@ Autonomous sleep runs via `POST /dream` or an enabled daily schedule at 03:30 in
 2. REM explores read-only with 24 roots, up to 128 walkers, 600 steps, and 64 lazy loads. Seeded noise and a weak-edge boost encourage exploration. It ranks up to ten candidate bridges using distance, dormancy, tension, and node degree.
 3. Cortical verification checks contradictions, chronology, grounded text, and stored embedding cosine. It can write four `analogous_to` edges at 0.22 and retain two thematic residues for 24 hours. Successful publication feedback using an outcome of the form `published:<id>` consumes the residues supplied with the walk.
 
+With `RGW_SANDBOX_ENABLED=true`, both manual and scheduled sleep skip graph maintenance and permanent bridge writes. Long-range shortcuts from persona-scoped REM paths are staged as `dream_insight` candidates for wake validation. Staging failures never fall back to memory writes.
+
 Walker context labels lived episodes, archival flashbacks, reading notes, and metaphors. Excluded sources and disallowed personas are filtered before graph traversal. Each `RGW_PERSONA_ID` stores its snapshot at `rgw_self_model:<persona_id>` and the previous snapshot at `rgw_self_model:<persona_id>:prev`. The default persona can bootstrap from the legacy unscoped row. Compliant walks use deterministic traversal with frozen consolidation, and Compliant sleep is disabled. A seed or `RGW_DETERMINISTIC=1` also disables automatic Wake reinforcement so repeated traversal can use the same graph snapshot.
 
 For an existing database, run the [incoming-edge index migration](docs/migrate-incoming-edge-index.sql) in autocommit mode. Sleep maintenance uses a one-second lock deadline and a five-second deadline per SQL statement. A maintenance timeout rolls back the transaction.
@@ -175,7 +182,9 @@ A pre-release audit resolved the following correctness, security, and concurrenc
 | `RGW_SEED_MODE` | `query` | `fixed`, `shadow`, `query` |
 | `RGW_JEPA_MODE` | `off` | `off` or `observe`; unknown values are `off`. See "Latent predictor" |
 | `RGW_JEPA_PERSONA_KEY` | `RGW_PERSONA_ID` | Namespace of the predictor's stored snapshots and projection |
-| `RGW_JEPA_GRAPH_PERSONA` | unset | Train only on `memory_vectors` rows with this `persona`. Required when the graph tables hold more than one |
+| `RGW_GOALS_ENABLED` | `false` | Lets `POST /goals/arbitrate` with `commit: true` update the in-memory goal queue. Off: previews only. Goals never dispatch an action by themselves |
+| `RGW_SANDBOX_ENABLED` | `false` | Enables the speculative sandbox (`rgw_world_sandbox_nodes`, `rgw_world_sandbox_edges`, created on first write). On: dreams stage their shortcuts there for wake-validation and write no memory edge. Off: no sandbox table is created or written |
+| `RGW_JEPA_GRAPH_PERSONA` | unset | Train only on `memory_vectors` rows with this `persona`. Required when the graph tables hold more than one. Use `:untagged:` for empty persona tags |
 | `RGW_EVAL` | off | `1` enables per-request evaluation arms |
 | `RGW_DETERMINISTIC` | off | `1` enables deterministic walker execution |
 | `RGW_NARRATIVE_EXCLUDE_SOURCE_TYPES` | built-in private-source exclusions | Comma-separated source types excluded from graph reads |

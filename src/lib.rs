@@ -32,5 +32,7 @@ pub mod predictor;
 pub mod expression;
 pub mod reasoning;
 pub mod learning;
+pub mod sandbox;
+pub mod goals;
 
 pub use core::persona_id;

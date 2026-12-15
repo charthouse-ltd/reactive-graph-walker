@@ -132,6 +132,7 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
         provider: None,
         motor_gate: motor_gate.clone(),
         learning: Default::default(),
+        brain: Default::default(),
     }));
 
     let edges_snapshot = || sqlx::query_scalar::<_, String>(

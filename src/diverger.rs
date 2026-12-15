@@ -666,6 +666,18 @@ impl Diverger {
                                 crate::walker::record_walk_end(&mut shared, std::iter::once(&result));
                             }
 
+                            // Three-factor reinforcement of the edges this walk
+                            // traversed: the Hebbian base, gated by plasticity,
+                            // scaled by how much of the walk was a surprise.
+                            if !result.edges_traversed.is_empty() {
+                                let surprise = result.surprises as f32 / result.hops().max(1) as f32;
+                                let delta = crate::walker::three_factor_plasticity_delta(0.02, surprise, walked.plasticity_gate);
+                                cache.strengthen_edges(&result.edges_traversed, delta);
+                                if let Err(error) = cache.flush().await {
+                                    tracing::warn!(%error, "spontaneous reinforcement failed");
+                                }
+                            }
+
                             // Tension release after this spontaneous walk (spec §5.1):
                             // activity feeds activity, no clock.
                             let _ = crate::tension::spawn_after_walk(pool.clone(), sm_walk.clone());

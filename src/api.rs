@@ -40,6 +40,40 @@ pub struct AppState {
     /// to a graph node or edge. `serve` restores it from, and saves it to,
     /// the `rgw_world_learning` sidecar table.
     pub learning: Arc<std::sync::Mutex<crate::learning::LearningEngine>>,
+    /// Intrinsic goals and the two opt-in switches of the goal and sandbox
+    /// routes. `Default` is everything off and an empty queue.
+    pub brain: Arc<BrainState>,
+}
+
+/// The goal queue (in memory, bounded, never persisted) and whether the
+/// goal queue and the sandbox may be changed at all.
+#[derive(Default)]
+pub struct BrainState {
+    pub goals: std::sync::Mutex<crate::goals::GoalArbiter>,
+    /// `RGW_GOALS_ENABLED`. Off: `/goals/arbitrate` previews only.
+    pub goals_enabled: std::sync::atomic::AtomicBool,
+    /// `RGW_SANDBOX_ENABLED`. Off: nothing is staged or validated, and no
+    /// sandbox table is created.
+    pub sandbox_enabled: std::sync::atomic::AtomicBool,
+}
+
+impl BrainState {
+    pub fn from_env() -> BrainState {
+        let flag = |name: &str| std::env::var(name).ok();
+        BrainState {
+            goals: Default::default(),
+            goals_enabled: crate::goals::enabled_from_env_value(flag("RGW_GOALS_ENABLED").as_deref()).into(),
+            sandbox_enabled: crate::sandbox::enabled_from_env_value(flag("RGW_SANDBOX_ENABLED").as_deref()).into(),
+        }
+    }
+
+    fn goals_enabled(&self) -> bool {
+        self.goals_enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn sandbox_enabled(&self) -> bool {
+        self.sandbox_enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// Walk request (matches Python WalkRequest)
@@ -186,9 +220,10 @@ pub async fn serve(
         e.attach_energy_view(diverger.energy_view());
     }
 
+    let brain = Arc::new(BrainState::from_env());
     // Dreaming requires explicit operator opt-in.
     if dream_enabled {
-        crate::dream::start_dream_loop(pool.clone(), self_model.clone(), motor_gate.clone());
+        crate::dream::start_dream_loop(pool.clone(), self_model.clone(), motor_gate.clone(), brain.clone());
     }
 
     // Seed initial energy from high-importance nodes
@@ -226,7 +261,10 @@ pub async fn serve(
         provider,
         motor_gate: motor_gate.clone(),
         learning: Arc::new(std::sync::Mutex::new(restored_learning)),
+        brain,
     });
+    tracing::info!(goals_enabled = state.brain.goals_enabled(), sandbox_enabled = state.brain.sandbox_enabled(),
+        "Intrinsic goals and sandbox (both off unless enabled; neither writes memory tables)");
 
     // RGW_API_KEY is validated in main() before startup (refuse to start without
     // it); require_auth additionally rejects every request if it is missing.
@@ -929,6 +967,7 @@ async fn list_tools() -> Json<Vec<crate::tools::Tool>> {
 
 /// POST /tools/execute — execute a tool by name
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ToolExecRequest {
     tool: String,
     params: serde_json::Value,
@@ -938,6 +977,16 @@ async fn execute_tool_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ToolExecRequest>,
 ) -> (StatusCode, Json<crate::tools::ToolResult>) {
+    if state.brain.sandbox_enabled() && req.tool == "edge_create"
+        && (req.params["edge_type"].as_str().is_none_or(crate::sandbox::speculative_relation)
+            || req.params.as_object().is_none_or(|params| params.keys().any(|key|
+                !matches!(key.as_str(), "source_id" | "target_id" | "edge_type" | "weight"))))
+    {
+        return (StatusCode::CONFLICT, Json(crate::tools::ToolResult {
+            tool: req.tool, success: false, content: "Use /sandbox/stage for speculative edges".into(),
+            metadata: serde_json::json!({"disabled": true}),
+        }));
+    }
     let result = crate::tools::execute_tool_with_motor(&req.tool, req.params, &state.pool, &state.motor_url, &state.motor_gate).await;
 
     // Feed tool result through self-model
@@ -1218,7 +1267,7 @@ struct ExpressionResponse {
 const MAX_LISTENER_SCOPE_CHARS: usize = 128;
 
 /// The sidecar namespace of this instance (`RGW_JEPA_PERSONA_KEY`).
-fn persona_key() -> String {
+pub(crate) fn persona_key() -> String {
     std::env::var("RGW_JEPA_PERSONA_KEY").ok().filter(|k| !k.trim().is_empty()).unwrap_or_else(crate::persona_id)
 }
 
@@ -1528,6 +1577,12 @@ enum RequestError {
     AttributionMismatch,
     ProjectionReplacementForbidden,
     LearningUnavailable,
+    TooMany { field: &'static str, limit: usize },
+    /// `commit` needs `RGW_GOALS_ENABLED`.
+    GoalsDisabled,
+    /// Staging and validation need `RGW_SANDBOX_ENABLED`.
+    SandboxDisabled,
+    SandboxUnavailable,
 }
 
 impl std::fmt::Display for RequestError {
@@ -1545,6 +1600,10 @@ impl std::fmt::Display for RequestError {
             Self::AttributionMismatch => write!(f, "feedback identifiers do not match the rendering"),
             Self::ProjectionReplacementForbidden => write!(f, "feedback cannot replace a projection"),
             Self::LearningUnavailable => write!(f, "learning persistence is blocked"),
+            Self::TooMany { field, limit } => write!(f, "{field} holds more than {limit} entries"),
+            Self::GoalsDisabled => write!(f, "the goal queue is read-only: set RGW_GOALS_ENABLED to commit, or omit commit to preview"),
+            Self::SandboxDisabled => write!(f, "the sandbox is disabled: set RGW_SANDBOX_ENABLED to stage or validate"),
+            Self::SandboxUnavailable => write!(f, "the sandbox could not be read or written"),
             Self::MissingExpressionId => write!(f, "expression_id is required when correlation_id is not one this server rendered"),
         }
     }
@@ -1734,6 +1793,335 @@ async fn plan_request(
         body["graph"] = serde_json::json!(graph);
     }
     Ok(Json(body))
+}
+
+// ── Intrinsic goals and the habit-or-plan gate ───────────────────
+
+/// Never held across an await; see [`learning`].
+fn goal_queue(state: &AppState) -> std::sync::MutexGuard<'_, crate::goals::GoalArbiter> {
+    state.brain.goals.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// GET /goals/state — the queue of active goals, best first. Reads only.
+async fn goals_state_endpoint(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let mut queue = goal_queue(&state).clone();
+    queue.expire(crate::core::now());
+    Json(serde_json::json!({
+        "enabled": state.brain.goals_enabled(),
+        "max_active_goals": crate::goals::MAX_ACTIVE_GOALS,
+        "goals": queue.goals(),
+        "completed_total": queue.completed_total(),
+        "expired_total": queue.expired_total(),
+        "llm_calls": 0,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ArbitrateRequest {
+    #[serde(flatten)]
+    source: GraphSource,
+    /// Nodes that are wanted. A blocked one becomes an unblocking goal.
+    #[serde(default)]
+    targets: Vec<i32>,
+    /// Prediction error per region over two windows; only falling error
+    /// (learning progress) makes a region worth exploring.
+    #[serde(default)]
+    learning_progress: Vec<crate::goals::LearningProgress>,
+    /// Recent prediction error (surprise) in `0..=1`; 0 when absent.
+    #[serde(default)]
+    prediction_error: Option<f32>,
+    /// What could be done. A habit is only ever one of these, and only one
+    /// that is `approved` and legal under the deduction.
+    #[serde(default)]
+    actions: Vec<crate::reasoning::PlanAction>,
+    /// Whose learned preferences a habit is read from.
+    #[serde(default)]
+    listener_scope: String,
+    #[serde(default)]
+    context: String,
+    #[serde(default)]
+    config: Option<crate::goals::GoalConfig>,
+    #[serde(default)]
+    thresholds: Option<crate::goals::GateThresholds>,
+    /// `false` (the default) previews: the queue is not changed. `true`
+    /// takes the observation into the queue, and needs `RGW_GOALS_ENABLED`.
+    #[serde(default)]
+    commit: bool,
+}
+
+/// POST /goals/arbitrate — what the four drives want now, and whether the
+/// learned habit may go ahead or the situation needs a deliberate plan.
+///
+/// The observation is the graph of the request (inline or loaded, as for
+/// `/reasoning/evaluate`), deduced with multi-hop consequences, together
+/// with the self-model's energy, friction and open questions. No model is
+/// called, and nothing is executed, rendered, approved or stored: the
+/// answer is a recommendation. A habit is chosen only among the request's
+/// approved, legal actions, from what `listener_scope` taught in `context`.
+///
+/// By default this is a preview and changes nothing at all. With
+/// `"commit": true` the goal queue (in memory) takes the observation in;
+/// that needs `RGW_GOALS_ENABLED` and is refused (409) without it.
+async fn goals_arbitrate_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(mut req): Json<ArbitrateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::goals::{GateSignals, MAX_GOAL_TARGETS, MAX_PROGRESS_REGIONS, Observation};
+    let started = Instant::now();
+    let refuse = |error: RequestError| api_error(StatusCode::BAD_REQUEST, error);
+    for (field, len, limit) in [
+        ("targets", req.targets.len(), MAX_GOAL_TARGETS),
+        ("learning_progress", req.learning_progress.len(), MAX_PROGRESS_REGIONS),
+        ("actions", req.actions.len(), crate::reasoning::MAX_PLAN_ACTIONS),
+    ] {
+        if len > limit {
+            return Err(refuse(RequestError::TooMany { field, limit }));
+        }
+    }
+    if req.listener_scope.chars().count() > crate::learning::MAX_CONTEXT_CHARS || req.context.chars().count() > crate::learning::MAX_CONTEXT_CHARS {
+        return Err(api_error(StatusCode::BAD_REQUEST, crate::learning::LearnError::InvalidContext { limit: crate::learning::MAX_CONTEXT_CHARS }));
+    }
+    if req.commit && !state.brain.goals_enabled() {
+        return Err(api_error(StatusCode::CONFLICT, RequestError::GoalsDisabled));
+    }
+
+    let (graph, loaded, truncated) = request_graph(&state, std::mem::take(&mut req.source)).await?;
+    if truncated {
+        return Err(refuse(RequestError::GraphTruncated));
+    }
+    let report = crate::reasoning::deduce(&graph);
+    let (energy, friction, open_questions) = {
+        let model = state.self_model.lock().await;
+        (model.energy, crate::goals::friction_of(&model.wounds), model.open_questions.clone())
+    };
+    let obs = Observation {
+        graph: Some(&graph),
+        report: Some(&report),
+        targets: &req.targets,
+        open_questions: &open_questions,
+        learning_progress: &req.learning_progress,
+        energy,
+        friction,
+        now_secs: crate::core::now(),
+    };
+    let prediction_error = req.prediction_error.unwrap_or(0.0);
+    let signals = GateSignals::from_observation(&obs, prediction_error);
+    let habit = crate::goals::habit_candidate(
+        learning(&state).bandit(),
+        &crate::learning::preference_context(&req.listener_scope, &req.context),
+        &req.actions,
+        &report,
+    );
+    let decision = crate::goals::arbitrate(&signals, habit, &req.thresholds.unwrap_or_default());
+    let chains = crate::goals::unblocking_chains(&obs);
+    let sub_goals = crate::goals::ordered_sub_goals(&chains);
+    let config = req.config.unwrap_or_default();
+    let (queue, update) = if req.commit {
+        let mut queue = goal_queue(&state);
+        let update = queue.observe(&obs, &config);
+        (queue.clone(), update)
+    } else {
+        goal_queue(&state).preview(&obs, &config)
+    };
+
+    let mut body = serde_json::json!({
+        "arbitration": decision,
+        "signals": signals,
+        "goals": queue.goals(),
+        "top_goal": queue.top(),
+        "update": update,
+        "sub_goals": sub_goals,
+        "chains": chains,
+        "committed": req.commit,
+        "energy": energy,
+        "friction": friction,
+        "report": report,
+        "resources": crate::expression::ResourceMetrics::since(started, 0, 0),
+    });
+    if loaded {
+        body["graph"] = serde_json::json!(graph);
+    }
+    Ok(Json(body))
+}
+
+// ── Sandbox: staged dreams, counterfactuals and hypotheses ───────
+
+/// The `(persona_key, graph_key)` the sandbox of this instance is stored under.
+async fn sandbox_namespace(state: &AppState) -> Result<(String, String), ApiError> {
+    let scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
+    let graph_key = db::predictor_graph_key(&state.pool, &scope).await.map_err(sandbox_unavailable)?;
+    Ok((persona_key(), graph_key))
+}
+
+fn sandbox_unavailable(error: sqlx::Error) -> ApiError {
+    // Database errors are logged, not echoed.
+    tracing::warn!(%error, "sandbox unavailable");
+    api_error(StatusCode::SERVICE_UNAVAILABLE, RequestError::SandboxUnavailable)
+}
+
+fn sandbox_limits() -> serde_json::Value {
+    serde_json::json!({
+        "max_nodes": crate::sandbox::MAX_SANDBOX_NODES,
+        "max_edges": crate::sandbox::MAX_SANDBOX_EDGES,
+        "default_ttl_secs": crate::sandbox::DEFAULT_SANDBOX_TTL_SECS,
+        "max_ttl_secs": crate::sandbox::MAX_SANDBOX_TTL_SECS,
+    })
+}
+
+/// GET /sandbox/state — what is staged, promoted and rejected. Reads only,
+/// and creates nothing: a database that never staged anything has no
+/// sandbox tables and reports an empty sandbox.
+async fn sandbox_state_endpoint(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, ApiError> {
+    let (persona_key, graph_key) = sandbox_namespace(&state).await?;
+    let sandbox = db::load_sandbox(&state.pool, &persona_key, &graph_key).await.map_err(sandbox_unavailable)?;
+    Ok(Json(serde_json::json!({
+        "enabled": state.brain.sandbox_enabled(),
+        "counts": sandbox.counts(),
+        "nodes": sandbox.nodes(),
+        "edges": sandbox.edges(),
+        "limits": sandbox_limits(),
+        "host_writes": 0,
+    })))
+}
+
+#[derive(Deserialize)]
+struct StageRequest {
+    #[serde(default)]
+    nodes: Vec<crate::sandbox::NodeCandidate>,
+    #[serde(default)]
+    edges: Vec<crate::sandbox::EdgeCandidate>,
+}
+
+/// Stage every candidate, or none: the first one the sandbox refuses undoes
+/// the ones before it.
+fn stage_all(
+    sandbox: &mut crate::sandbox::SandboxGraph,
+    nodes: &[crate::sandbox::NodeCandidate],
+    edges: &[crate::sandbox::EdgeCandidate],
+    now_secs: f64,
+) -> Result<(Vec<i64>, Vec<i64>), crate::sandbox::SandboxError> {
+    let before = sandbox.clone();
+    let staged = (|| {
+        let nodes = nodes.iter().map(|candidate| sandbox.stage_node(candidate.clone(), now_secs)).collect::<Result<Vec<_>, _>>()?;
+        let edges = edges.iter().map(|candidate| sandbox.stage_edge(candidate.clone(), now_secs)).collect::<Result<Vec<_>, _>>()?;
+        Ok((nodes, edges))
+    })();
+    if staged.is_err() {
+        *sandbox = before;
+    }
+    staged
+}
+
+/// POST /sandbox/stage — put speculative nodes and edges in the sandbox, as
+/// `hypothetical` entries with an expiry. All of the request is staged, or
+/// none of it. Needs `RGW_SANDBOX_ENABLED` (409 without it).
+///
+/// The sandbox is two sidecar tables of RGW's own, created by the first
+/// staging. Nothing here reads or writes `memory_vectors` or `memory_edges`.
+async fn sandbox_stage_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StageRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::sandbox::{MAX_SANDBOX_EDGES, MAX_SANDBOX_NODES, SandboxGraph};
+    let refuse = |error: RequestError| api_error(StatusCode::BAD_REQUEST, error);
+    if req.nodes.len() > MAX_SANDBOX_NODES {
+        return Err(refuse(RequestError::TooMany { field: "nodes", limit: MAX_SANDBOX_NODES }));
+    }
+    if req.edges.len() > MAX_SANDBOX_EDGES {
+        return Err(refuse(RequestError::TooMany { field: "edges", limit: MAX_SANDBOX_EDGES }));
+    }
+    let now_secs = crate::core::now();
+    // Every candidate is checked against an empty sandbox first, so a
+    // malformed request is refused before the database is asked anything.
+    stage_all(&mut SandboxGraph::new(), &req.nodes, &req.edges, now_secs).map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    if !state.brain.sandbox_enabled() {
+        return Err(api_error(StatusCode::CONFLICT, RequestError::SandboxDisabled));
+    }
+    let (persona_key, graph_key) = sandbox_namespace(&state).await?;
+    let (staged, counts) = db::update_sandbox(&state.pool, &persona_key, &graph_key, |sandbox| {
+        let staged = stage_all(sandbox, &req.nodes, &req.edges, now_secs);
+        (staged, sandbox.counts())
+    })
+    .await
+    .map_err(sandbox_unavailable)?;
+    // Valid candidates, but no room left among live staged entries.
+    let (nodes, edges) = staged.map_err(|error| api_error(StatusCode::CONFLICT, error))?;
+    Ok(Json(serde_json::json!({
+        "staged_nodes": nodes,
+        "staged_edges": edges,
+        "counts": counts,
+        "host_writes": 0,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ValidateRequest {
+    /// The lived graph to validate against, inline or loaded.
+    #[serde(flatten)]
+    source: GraphSource,
+    /// Nodes observed while awake. When given, an entry whose nodes are not
+    /// among them is left staged.
+    #[serde(default)]
+    observed_nodes: Option<Vec<i32>>,
+    #[serde(default)]
+    gate: Option<crate::sandbox::PromotionGate>,
+    /// Report what validation would decide and change nothing.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// POST /sandbox/validate — wake-validation. Every staged entry is tried
+/// against the lived graph of the request: one that would introduce a
+/// contradiction or a cycle, or misses the coherence and prediction-error
+/// gate, is rejected; the rest are promoted; what has expired is dropped.
+/// Needs `RGW_SANDBOX_ENABLED` (409 without it).
+///
+/// Promotion is a status in the sandbox tables and a `promotion` batch in
+/// the response. It writes no memory node or edge. Reserved speculative
+/// labels are also rejected by the permanent edge routes while enabled.
+async fn sandbox_validate_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(mut req): Json<ValidateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::sandbox::{MAX_SANDBOX_NODES, PromotionGate};
+    let started = Instant::now();
+    let refuse = |error: RequestError| api_error(StatusCode::BAD_REQUEST, error);
+    let observed_limit = crate::reasoning::MAX_REASONING_NODES + MAX_SANDBOX_NODES;
+    if req.observed_nodes.as_ref().is_some_and(|nodes| nodes.len() > observed_limit) {
+        return Err(refuse(RequestError::TooMany { field: "observed_nodes", limit: observed_limit }));
+    }
+    let gate = req.gate.unwrap_or_default();
+    if !(0.0..=1.0).contains(&gate.min_coherence) || !gate.max_prediction_error.is_finite() || gate.max_prediction_error < 0.0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, crate::sandbox::SandboxError::InvalidCoherence));
+    }
+    let (graph, _, truncated) = request_graph(&state, std::mem::take(&mut req.source)).await?;
+    if truncated {
+        return Err(refuse(RequestError::GraphTruncated));
+    }
+    if !state.brain.sandbox_enabled() {
+        return Err(api_error(StatusCode::CONFLICT, RequestError::SandboxDisabled));
+    }
+    let report = crate::reasoning::deduce(&graph);
+    let observed = req.observed_nodes.as_deref();
+    let now_secs = crate::core::now();
+    let (persona_key, graph_key) = sandbox_namespace(&state).await?;
+    let judge = |sandbox: &mut crate::sandbox::SandboxGraph| {
+        let promotion = sandbox.validate_and_promote(&graph, &report, observed, &PromotionGate { ..gate }, now_secs);
+        (promotion, sandbox.counts())
+    };
+    let (promotion, counts) = if req.dry_run {
+        let mut copy = db::load_sandbox(&state.pool, &persona_key, &graph_key).await.map_err(sandbox_unavailable)?;
+        judge(&mut copy)
+    } else {
+        db::update_sandbox(&state.pool, &persona_key, &graph_key, judge).await.map_err(sandbox_unavailable)?
+    };
+    Ok(Json(serde_json::json!({
+        "promotion": promotion,
+        "counts": counts,
+        "dry_run": req.dry_run,
+        "host_writes": 0,
+        "resources": crate::expression::ResourceMetrics::since(started, 0, 0),
+    })))
 }
 
 #[derive(Serialize)]
@@ -2013,7 +2401,7 @@ async fn dream_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Json<crate::dream::DreamReport> {
     let config = crate::dream::DreamConfig::default();
-    let report = crate::dream::dream(&state.pool, &state.self_model, &state.motor_gate, config).await;
+    let report = crate::dream::dream_with_sandbox(&state.pool, &state.self_model, &state.motor_gate, config, state.brain.sandbox_enabled()).await;
     Json(report)
 }
 
@@ -2112,6 +2500,7 @@ async fn diverger_stats(
 
 /// Notification that an edge changed — the Diverger reacts
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NotifyRequest {
     edge_id: i32,
     source_id: i32,
@@ -2129,6 +2518,9 @@ async fn diverger_notify(
     if !req.delta.is_finite() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if state.brain.sandbox_enabled() && crate::sandbox::speculative_relation(&req.edge_type) {
+        return Err(StatusCode::CONFLICT);
+    }
     let queued = state.diverger.notify_edge_change(EdgeChange {
         edge_id: req.edge_id,
         source_id: req.source_id,
@@ -2142,6 +2534,7 @@ async fn diverger_notify(
 
 /// POST /edge — create a new edge (node genesis / graph expansion)
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateEdgeRequest {
     source_id: i32,
     target_id: i32,
@@ -2161,6 +2554,9 @@ async fn create_edge_endpoint(
         return Err(StatusCode::BAD_REQUEST);
     }
     let weight = req.weight.clamp(0.01, 1.0) as f32;
+    if state.brain.sandbox_enabled() && crate::sandbox::speculative_relation(&req.edge_type) {
+        return Err(StatusCode::CONFLICT);
+    }
     match db::create_edge(
         &state.pool,
         req.source_id,
@@ -3050,6 +3446,257 @@ mod tests {
             assert_eq!(learning(&state).stats().projection_revision, Some(9));
             assert_eq!(learning(&state).stats().internal_state.scored, 2);
         }
+    }
+
+    fn blocker_and_contradiction() -> serde_json::Value {
+        // The projector (1) failed and the talk (2) requires it; the room (3)
+        // requires the talk. Two dates (41, 87) contradict each other.
+        serde_json::json!({
+            "nodes": [
+                {"id": 1, "label": "projector works", "status": "observed_failed"},
+                {"id": 2, "label": "talk can start"},
+                {"id": 3, "label": "room is used"},
+                {"id": 41, "label": "The meeting is on Friday", "status": "observed_active"},
+                {"id": 87, "label": "The meeting is on Monday", "status": "observed_active"},
+            ],
+            "edges": [
+                {"from": 2, "relation": "requires", "to": 1},
+                {"from": 3, "relation": "requires", "to": 2},
+                {"from": 41, "relation": "contradicts", "to": 87},
+            ],
+        })
+    }
+
+    #[tokio::test]
+    async fn goal_and_sandbox_routes_are_scoped_and_change_nothing_by_default() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let _keys = EnvGuard::set(&[("RGW_READ_KEY", Some("test-read-key")), ("RGW_INGEST_KEY", Some("test-ingest-key")),
+            ("RGW_APPROVE_KEY", Some("test-approve-key")), ("RGW_GOALS_ENABLED", None), ("RGW_SANDBOX_ENABLED", None)]);
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let call = |method: &'static str, path: &'static str, key: Option<&'static str>| {
+            use tower::ServiceExt;
+            let mut request = Request::builder().method(method).uri(path).header("content-type", "application/json");
+            if let Some(key) = key {
+                request = request.header("X-RGW-Key", key);
+            }
+            app.clone().oneshot(request.body(axum::body::Body::from("{}")).unwrap())
+        };
+        // Reads need the read scope; everything that could change something is admin only.
+        for path in ["/goals/state", "/sandbox/state"] {
+            assert_eq!(route_scope("GET", path), Scope::Read, "{path}");
+            assert_eq!(call("GET", path, None).await.unwrap().status(), StatusCode::UNAUTHORIZED, "{path}");
+            for key in ["test-ingest-key", "test-approve-key"] {
+                assert_eq!(call("GET", path, Some(key)).await.unwrap().status(), StatusCode::FORBIDDEN, "{path} {key}");
+            }
+            assert_ne!(call("GET", path, Some("test-read-key")).await.unwrap().status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        for path in ["/goals/arbitrate", "/sandbox/stage", "/sandbox/validate"] {
+            assert_eq!(route_scope("POST", path), Scope::Admin, "{path}");
+            assert_eq!(call("POST", path, None).await.unwrap().status(), StatusCode::UNAUTHORIZED, "{path}");
+            for key in ["test-read-key", "test-ingest-key", "test-approve-key"] {
+                assert_eq!(call("POST", path, Some(key)).await.unwrap().status(), StatusCode::FORBIDDEN, "{path} {key}");
+            }
+        }
+
+        // The defaults: both switches off, an empty queue.
+        let defaults = BrainState::from_env();
+        assert!(!defaults.goals_enabled() && !defaults.sandbox_enabled());
+        let (status, _, body) = send(&app, "GET", "/goals/state", serde_json::json!({})).await;
+        let body = json(&body);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!((body["enabled"].as_bool(), body["goals"].as_array().map(Vec::len), body["llm_calls"].as_u64()), (Some(false), Some(0), Some(0)));
+        assert_eq!(body["max_active_goals"], crate::goals::MAX_ACTIVE_GOALS);
+
+        // Disabled: a commit is refused, staging and validation are refused, and the queue stays empty.
+        let mut commit = blocker_and_contradiction();
+        commit["targets"] = serde_json::json!([3]);
+        commit["commit"] = true.into();
+        let (status, _, body) = send(&app, "POST", "/goals/arbitrate", commit).await;
+        assert_eq!((status, json(&body)["reason"]["kind"].as_str()), (StatusCode::CONFLICT, Some("goals_disabled")));
+        assert!(goal_queue(&state).goals().is_empty());
+        let dream = serde_json::json!({"edges": [{"origin": "dream", "source_node": 1, "target_node": 2, "relation": "dream_insight", "coherence": 0.9}]});
+        let (status, _, body) = send(&app, "POST", "/sandbox/stage", dream.clone()).await;
+        assert_eq!((status, json(&body)["reason"]["kind"].as_str()), (StatusCode::CONFLICT, Some("sandbox_disabled")));
+        let (status, _, body) = send(&app, "POST", "/sandbox/validate", blocker_and_contradiction()).await;
+        assert_eq!((status, json(&body)["reason"]["kind"].as_str()), (StatusCode::CONFLICT, Some("sandbox_disabled")));
+
+        // Malformed staging is refused before the switch or the database is consulted.
+        let stage = |edge: serde_json::Value| send(&app, "POST", "/sandbox/stage", serde_json::json!({"edges": [edge]}));
+        for (bad, kind) in [
+            (serde_json::json!({"origin": "dream", "source_node": 1, "target_node": 2, "relation": "similar", "coherence": 2.0}), "invalid_coherence"),
+            (serde_json::json!({"origin": "dream", "source_node": 1, "target_node": 1, "relation": "similar", "coherence": 0.5}), "self_edge"),
+            (serde_json::json!({"origin": "dream", "source_node": 1, "target_node": 2, "relation": "", "coherence": 0.5}), "invalid_relation"),
+            (serde_json::json!({"origin": "dream", "source_node": 1, "target_node": 2, "relation": "similar", "coherence": 0.5, "ttl_secs": -1.0}), "invalid_ttl"),
+            (serde_json::json!({"origin": "dream", "source_node": 1, "target_node": 2, "relation": "similar", "coherence": 0.5, "prediction_error": -0.5}), "invalid_prediction_error"),
+        ] {
+            let (status, _, body) = stage(bad).await;
+            assert_eq!((status, json(&body)["reason"]["kind"].as_str()), (StatusCode::BAD_REQUEST, Some(kind)));
+        }
+        // An origin that is not speculation cannot be staged at all.
+        let memory = serde_json::json!({"origin": "memory", "source_node": 1, "target_node": 2, "relation": "similar", "coherence": 0.5});
+        assert_eq!(stage(memory).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        let many = vec![dream["edges"][0].clone(); crate::sandbox::MAX_SANDBOX_EDGES + 1];
+        assert_eq!(send(&app, "POST", "/sandbox/stage", serde_json::json!({"edges": many})).await.0, StatusCode::BAD_REQUEST);
+        let observed = serde_json::json!({"observed_nodes": vec![1; crate::reasoning::MAX_REASONING_NODES + crate::sandbox::MAX_SANDBOX_NODES + 1]});
+        assert_eq!(send(&app, "POST", "/sandbox/validate", observed).await.0, StatusCode::BAD_REQUEST);
+
+        // Enabled, with the database gone: unavailable, said plainly, and nothing falls back to anywhere else.
+        state.brain.sandbox_enabled.store(true, std::sync::atomic::Ordering::Release);
+        let edge = serde_json::json!({"source_id": 1, "target_id": 2, "edge_type": " Dream_Insight "});
+        for (path, body) in [
+            ("/edge", edge.clone()),
+            ("/tools/execute", serde_json::json!({"tool":"edge_create", "params":edge})),
+            ("/tools/execute", serde_json::json!({"tool":"edge_create", "params":{"edge_type":"similar", "origin":"hypothesis"}})),
+            ("/diverger/notify", serde_json::json!({"edge_id":1,"source_id":1,"target_id":2,"delta":0.2,"edge_type":"hypothesis"})),
+        ] {
+            assert_eq!(send(&app, "POST", path, body).await.0, StatusCode::CONFLICT);
+        }
+        for (method, path, body) in [("GET", "/sandbox/state", serde_json::json!({})), ("POST", "/sandbox/stage", dream), ("POST", "/sandbox/validate", blocker_and_contradiction())] {
+            let (status, _, body) = send(&app, method, path, body).await;
+            let text = String::from_utf8_lossy(&body).to_string();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {text}");
+            assert!(text.contains("sandbox_unavailable") && !text.contains("postgresql"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn arbitration_previews_goals_escalates_on_a_blocker_and_commits_only_when_enabled() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let before = (serde_json::to_value(&*state.self_model.lock().await).unwrap(), serde_json::to_value(learning(&state).stats()).unwrap());
+
+        let mut request = blocker_and_contradiction();
+        request["targets"] = serde_json::json!([3, 41]);
+        request["learning_progress"] = serde_json::json!([
+            {"region": "orbits", "e_prev": 0.8, "e_recent": 0.2},
+            {"region": "static", "e_prev": 0.9, "e_recent": 0.9},
+        ]);
+        let (status, _, body) = send(&app, "POST", "/goals/arbitrate", request.clone()).await;
+        let body = json(&body);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // A blocked goal and a contradiction: no habit goes ahead, and every reason is given.
+        assert_eq!(body["arbitration"], serde_json::json!({"decision": "deliberate_plan", "reasons": [
+            {"reason": "conflict", "count": 1}, {"reason": "goal_blocked"}, {"reason": "no_habit"},
+        ]}));
+        assert_eq!(body["signals"], serde_json::json!({"conflict_count": 1, "goal_blocked": true, "prediction_error": 0.0}));
+        // Backward chaining: the room needs the talk, the talk needs the projector, the projector failed.
+        assert_eq!(body["sub_goals"], serde_json::json!([{"node": 1, "kind": "restore_prerequisite", "unblocks": 2, "depth": 2, "edge": 0}]));
+        assert_eq!((body["chains"][0]["goal"].as_i64(), body["chains"][0]["goal_blocked"].as_bool()), (Some(3), Some(true)));
+        let kinds: Vec<(String, String)> = body["goals"].as_array().unwrap().iter()
+            .map(|goal| (goal["drive"].as_str().unwrap().to_owned(), goal["kind"].as_str().unwrap().to_owned())).collect();
+        for expected in [("dependency_unblocking", "unblock"), ("epistemic_coherence", "resolve_conflict"), ("predictive_curiosity", "explore_region")] {
+            assert!(kinds.contains(&(expected.0.to_owned(), expected.1.to_owned())), "{expected:?} in {kinds:?}");
+        }
+        let unblock = body["goals"].as_array().unwrap().iter().find(|goal| goal["kind"] == "unblock").unwrap();
+        assert_eq!((unblock["target"].as_i64(), unblock["root_cause"].as_i64()), (Some(3), Some(1)));
+        assert_eq!(unblock["predicate"], serde_json::json!({"check": "node_unblocked", "node": 3}));
+        assert!(unblock["expires_at_secs"].as_f64().unwrap() > unblock["created_at_secs"].as_f64().unwrap());
+        assert_eq!(body["goals"].as_array().unwrap().iter().filter(|goal| goal["kind"] == "explore_region").count(), 1, "flat error is not curiosity");
+        assert_eq!((body["committed"].as_bool(), body["resources"]["llm_calls"].as_u64()), (Some(false), Some(0)));
+
+        // A preview: no queue, no self-model, no learning changed.
+        assert!(goal_queue(&state).goals().is_empty());
+        let after = (serde_json::to_value(&*state.self_model.lock().await).unwrap(), serde_json::to_value(learning(&state).stats()).unwrap());
+        assert_eq!(before, after);
+
+        // Enabled and committed: the queue takes the observation in.
+        state.brain.goals_enabled.store(true, std::sync::atomic::Ordering::Release);
+        request["commit"] = true.into();
+        let (status, _, body) = send(&app, "POST", "/goals/arbitrate", request.clone()).await;
+        let committed = json(&body);
+        assert_eq!((status, committed["committed"].as_bool()), (StatusCode::OK, Some(true)));
+        let queued = goal_queue(&state).goals().len();
+        assert_eq!(queued, committed["update"]["added"].as_array().unwrap().len());
+        assert!((3..=crate::goals::MAX_ACTIVE_GOALS).contains(&queued));
+        let listed = json(&send(&app, "GET", "/goals/state", serde_json::json!({})).await.2);
+        assert_eq!((listed["enabled"].as_bool(), listed["goals"].as_array().map(Vec::len)), (Some(true), Some(queued)));
+
+        // The projector is repaired: the unblocking goal is verified done, the contradiction stays.
+        request["nodes"][0]["status"] = "resolved".into();
+        let repaired = json(&send(&app, "POST", "/goals/arbitrate", request.clone()).await.2);
+        assert_eq!(repaired["update"]["completed"].as_array().unwrap().len(), 1, "{repaired}");
+        assert_eq!(repaired["signals"]["goal_blocked"], false);
+        assert!(repaired["sub_goals"].as_array().unwrap().is_empty());
+        assert!(goal_queue(&state).goals().iter().all(|goal| !matches!(goal.proposal.kind, crate::goals::GoalKind::Unblock { .. })));
+        assert_eq!(goal_queue(&state).completed_total(), 1);
+
+        // Bounds are enforced before any work.
+        for (field, len) in [("targets", crate::goals::MAX_GOAL_TARGETS + 1), ("actions", crate::reasoning::MAX_PLAN_ACTIONS + 1)] {
+            let mut over = serde_json::json!({});
+            over[field] = if field == "targets" { serde_json::json!(vec![1; len]) } else {
+                (0..len).map(|i| serde_json::json!({"action_id": format!("a{i}")})).collect::<Vec<_>>().into()
+            };
+            assert_eq!(send(&app, "POST", "/goals/arbitrate", over).await.0, StatusCode::BAD_REQUEST, "{field}");
+        }
+        let regions: Vec<_> = (0..=crate::goals::MAX_PROGRESS_REGIONS).map(|i| serde_json::json!({"region": format!("r{i}"), "e_prev": 0.5, "e_recent": 0.1})).collect();
+        assert_eq!(send(&app, "POST", "/goals/arbitrate", serde_json::json!({"learning_progress": regions})).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_taught_habit_is_released_only_for_its_listener_when_approved_and_calm() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let _env = EnvGuard::set(&[("RGW_TTS_ENGINE", None)]);
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let arbitrate = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "listener_scope": "household", "context": "evening", "prediction_error": 0.1,
+                "actions": [
+                    {"action_id": "say-friday", "approved": true, "expression_id": 41},
+                    {"action_id": "say-nine", "approved": true, "expression_id": 87},
+                ],
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            let app = app.clone();
+            async move { json(&send(&app, "POST", "/goals/arbitrate", body).await.2)["arbitration"].clone() }
+        };
+        let reasons = |arbitration: &serde_json::Value| arbitration["reasons"].as_array().unwrap().iter().map(|r| r["reason"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+        // Nothing was ever taught: there is no habit to release.
+        let untaught = arbitrate(serde_json::json!({})).await;
+        assert_eq!((untaught["decision"].as_str(), reasons(&untaught)), (Some("deliberate_plan"), vec!["no_habit".to_owned()]));
+
+        // The household hears the Friday line and accepts it, six evenings running.
+        for round in 0..6 {
+            let rendered = json(&send(&app, "POST", "/expression/render", two_utterances()).await.2);
+            assert_eq!(rendered["utterance"]["id"].as_i64(), Some(41), "round {round}");
+            let report = serde_json::json!({"correlation_id": rendered["correlation_id"], "origin": "external_listener", "feedback": "accept", "reply_text": "Yes, thanks."});
+            assert_eq!(send(&app, "POST", "/learning/feedback", report).await.0, StatusCode::OK);
+            if round == 0 {
+                // One acceptance is a preference, not yet a habit.
+                let early = arbitrate(serde_json::json!({})).await;
+                assert_eq!(reasons(&early), ["low_habit_confidence"]);
+            }
+        }
+        let habit = arbitrate(serde_json::json!({})).await;
+        assert_eq!((habit["decision"].as_str(), habit["habit"]["action_id"].as_str(), habit["habit"]["expression_id"].as_i64()), (Some("habit"), Some("say-friday"), Some(41)));
+        assert_eq!((habit["habit"]["evidence"].as_u64(), habit["habit"]["utility"].as_f64()), (Some(6), Some(1.0)));
+
+        // Another listener's scope, or another situation, has no such habit.
+        for scope in [serde_json::json!({"listener_scope": "office"}), serde_json::json!({"context": "morning"})] {
+            assert_eq!(reasons(&arbitrate(scope).await), ["no_habit"]);
+        }
+        // An action that is not approved is never a habit, however well liked.
+        let unapproved = serde_json::json!({"actions": [{"action_id": "say-friday", "approved": false, "expression_id": 41}]});
+        assert_eq!(reasons(&arbitrate(unapproved).await), ["no_habit"]);
+        // Nor is one whose prerequisite failed.
+        let illegal = serde_json::json!({
+            "nodes": [{"id": 9, "status": "observed_failed"}],
+            "actions": [{"action_id": "say-friday", "approved": true, "expression_id": 41, "requires": [9]}],
+        });
+        assert_eq!(reasons(&arbitrate(illegal).await), ["no_habit"]);
+        // Surprise, a contradiction or a blocked goal each hold the habit back.
+        assert_eq!(reasons(&arbitrate(serde_json::json!({"prediction_error": 0.9})).await), ["surprise"]);
+        let mut troubled = blocker_and_contradiction();
+        troubled["targets"] = serde_json::json!([2]);
+        assert_eq!(reasons(&arbitrate(troubled).await), ["conflict", "goal_blocked"]);
+        // Arbitration rendered nothing and taught nothing.
+        let stats = learning(&state).stats();
+        assert_eq!((stats.rendered_expressions, stats.preference_feedback), (6, 6));
     }
 
     fn two_utterances() -> serde_json::Value {
@@ -4092,6 +4739,7 @@ mod mode_ceiling_tests {
             pool, self_model, ollama_url: String::new(),
             expression_model: String::new(), motor_url: String::new(), provider: None,
             learning: Default::default(),
+            brain: Default::default(),
         })
     }
 
@@ -4652,7 +5300,7 @@ mod failure_status_tests {
             pool, self_model, ollama_url: String::new(), expression_model: String::new(),
             motor_url: String::new(), provider: None,
             motor_gate: Arc::new(crate::motor::MotorGate::new(crate::motor::MotorMode::Off)),
-            learning: Default::default() })
+            learning: Default::default(), brain: Default::default() })
     }
 
     #[tokio::test]
@@ -4755,6 +5403,13 @@ fn app_router_with_persistence(state: Arc<AppState>, persistence: SelfModelPersi
         .route("/learning/teach", post(learning_teach_endpoint))
         .route("/learning/resolve", post(learning_resolve_endpoint))
         .route("/learning/stats", get(learning_engine_stats))
+        // Intrinsic goals (in memory, preview by default) and the sandbox of
+        // staged hypotheses (sidecar tables only; never a memory table)
+        .route("/goals/state", get(goals_state_endpoint))
+        .route("/goals/arbitrate", post(goals_arbitrate_endpoint))
+        .route("/sandbox/state", get(sandbox_state_endpoint))
+        .route("/sandbox/stage", post(sandbox_stage_endpoint))
+        .route("/sandbox/validate", post(sandbox_validate_endpoint))
         // Signal ingest — external events feed into the cognitive loop
         .route("/ingest/signal", post(ingest_signal_endpoint))
         .route("/tom/record", post(tom_record_endpoint))

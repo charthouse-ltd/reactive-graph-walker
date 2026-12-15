@@ -536,6 +536,11 @@ pub async fn create_edge(
     weight: f32,
     emotional_charge: f32,
 ) -> Result<i32, sqlx::Error> {
+    if crate::sandbox::enabled_from_env_value(std::env::var("RGW_SANDBOX_ENABLED").ok().as_deref())
+        && crate::sandbox::speculative_relation(edge_type)
+    {
+        return Err(sqlx::Error::Protocol("speculative edges require sandbox staging".into()));
+    }
     if !(weight.is_finite() && emotional_charge.is_finite()) {
         return Err(sqlx::Error::Protocol("edge scores must be finite".into()));
     }
@@ -1860,6 +1865,232 @@ async fn table_exists(pool: &PgPool, table: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL").bind(table).fetch_one(pool).await
 }
 
+// ── Sandbox sidecar: staged dreams, counterfactuals and hypotheses ──
+// Two more RGW-owned tables, one row per staged entry, isolated by
+// (persona_key, graph_key). They exist so that speculation has somewhere to
+// be written that is not memory: nothing in this section reads or writes
+// `memory_vectors` or `memory_edges`. The tables are created by the first
+// write and by nothing else; a read of a database that never staged anything
+// creates nothing.
+
+const SANDBOX_DDL: &str = "
+CREATE TABLE IF NOT EXISTS rgw_world_sandbox_nodes (
+    persona_key      TEXT NOT NULL,
+    graph_key        TEXT NOT NULL,
+    id               BIGINT NOT NULL,
+    origin           TEXT NOT NULL,
+    epoch            TEXT NOT NULL DEFAULT 'hypothetical',
+    node_id          INT NOT NULL,
+    label            TEXT NOT NULL DEFAULT '',
+    assumed_status   TEXT NOT NULL DEFAULT 'unknown',
+    coherence        REAL NOT NULL,
+    prediction_error REAL,
+    created_at_secs  DOUBLE PRECISION NOT NULL,
+    expires_at_secs  DOUBLE PRECISION NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'staged',
+    PRIMARY KEY (persona_key, graph_key, id)
+);
+CREATE TABLE IF NOT EXISTS rgw_world_sandbox_edges (
+    persona_key      TEXT NOT NULL,
+    graph_key        TEXT NOT NULL,
+    id               BIGINT NOT NULL,
+    origin           TEXT NOT NULL,
+    epoch            TEXT NOT NULL DEFAULT 'hypothetical',
+    source_node      INT NOT NULL,
+    target_node      INT NOT NULL,
+    relation         TEXT NOT NULL,
+    coherence        REAL NOT NULL,
+    prediction_error REAL,
+    created_at_secs  DOUBLE PRECISION NOT NULL,
+    expires_at_secs  DOUBLE PRECISION NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'staged',
+    PRIMARY KEY (persona_key, graph_key, id)
+);
+";
+
+/// Create the two sandbox tables if they are missing. Called by the first
+/// write to a sandbox; safe to call again.
+pub async fn ensure_sandbox_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('rgw_world_schema')::bigint)").execute(&mut *tx).await?;
+    sqlx::Executor::execute(&mut *tx, SANDBOX_DDL).await?;
+    // A bounded, unique slot per scope also protects against concurrent
+    // inserts outside the application. Backfill earlier schemas atomically.
+    for (table, limit) in [
+        ("rgw_world_sandbox_nodes", crate::sandbox::MAX_SANDBOX_NODES),
+        ("rgw_world_sandbox_edges", crate::sandbox::MAX_SANDBOX_EDGES),
+    ] {
+        let installed = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = 'slot' AND NOT attisdropped)",
+        ).bind(table).fetch_one(&mut *tx).await?;
+        if !installed {
+            let migration = format!("
+                ALTER TABLE {table} ADD COLUMN slot integer CHECK (slot BETWEEN 1 AND {limit});
+                WITH numbered AS (
+                    SELECT persona_key, graph_key, id, row_number() OVER (PARTITION BY persona_key, graph_key ORDER BY id)::integer AS slot
+                    FROM {table}
+                )
+                UPDATE {table} AS t SET slot = n.slot FROM numbered AS n
+                WHERE t.persona_key = n.persona_key AND t.graph_key = n.graph_key AND t.id = n.id;
+                ALTER TABLE {table} ALTER COLUMN slot SET NOT NULL, ADD UNIQUE (persona_key, graph_key, slot);
+            ");
+            sqlx::Executor::execute(&mut *tx, migration.as_str()).await?;
+        }
+    }
+    tx.commit().await
+}
+
+fn sandbox_refused(error: crate::sandbox::SandboxError) -> sqlx::Error {
+    sqlx::Error::Decode(Box::new(error))
+}
+
+fn sandbox_unreadable(column: &str, value: &str) -> sqlx::Error {
+    sqlx::Error::Decode(format!("sandbox row has an unreadable {column}: {value:?}").into())
+}
+
+async fn read_sandbox(conn: &mut sqlx::PgConnection, persona_key: &str, graph_key: &str) -> Result<crate::sandbox::SandboxGraph, sqlx::Error> {
+    use crate::reasoning::{NodeStatus, TemporalEpoch};
+    use crate::sandbox::{MAX_SANDBOX_EDGES, MAX_SANDBOX_NODES, SandboxEdge, SandboxGraph, SandboxNode, SandboxOrigin, SandboxStatus};
+    let origin = |text: String| SandboxOrigin::from_stored(&text).ok_or_else(|| sandbox_unreadable("origin", &text));
+    let status = |text: String| SandboxStatus::from_stored(&text).ok_or_else(|| sandbox_unreadable("status", &text));
+    // One row over the cap is fetched, so that an oversized sandbox is
+    // refused by `from_parts` instead of being silently cut.
+    let rows = sqlx::query(
+        "SELECT id, origin, epoch, node_id, label, assumed_status, coherence, prediction_error, created_at_secs, expires_at_secs, status \
+         FROM rgw_world_sandbox_nodes WHERE persona_key = $1 AND graph_key = $2 ORDER BY id LIMIT $3",
+    )
+    .bind(persona_key)
+    .bind(graph_key)
+    .bind(MAX_SANDBOX_NODES as i64 + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut nodes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        nodes.push(SandboxNode {
+            id: row.try_get("id")?,
+            origin: origin(row.try_get("origin")?)?,
+            epoch: TemporalEpoch::from_stored(&row.try_get::<String, _>("epoch")?),
+            node: row.try_get("node_id")?,
+            label: row.try_get("label")?,
+            assumed_status: NodeStatus::from_stored(&row.try_get::<String, _>("assumed_status")?),
+            coherence: row.try_get("coherence")?,
+            prediction_error: row.try_get("prediction_error")?,
+            created_at_secs: row.try_get("created_at_secs")?,
+            expires_at_secs: row.try_get("expires_at_secs")?,
+            status: status(row.try_get("status")?)?,
+        });
+    }
+    let rows = sqlx::query(
+        "SELECT id, origin, epoch, source_node, target_node, relation, coherence, prediction_error, created_at_secs, expires_at_secs, status \
+         FROM rgw_world_sandbox_edges WHERE persona_key = $1 AND graph_key = $2 ORDER BY id LIMIT $3",
+    )
+    .bind(persona_key)
+    .bind(graph_key)
+    .bind(MAX_SANDBOX_EDGES as i64 + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut edges = Vec::with_capacity(rows.len());
+    for row in &rows {
+        edges.push(SandboxEdge {
+            id: row.try_get("id")?,
+            origin: origin(row.try_get("origin")?)?,
+            epoch: TemporalEpoch::from_stored(&row.try_get::<String, _>("epoch")?),
+            source_node: row.try_get("source_node")?,
+            target_node: row.try_get("target_node")?,
+            relation: row.try_get("relation")?,
+            coherence: row.try_get("coherence")?,
+            prediction_error: row.try_get("prediction_error")?,
+            created_at_secs: row.try_get("created_at_secs")?,
+            expires_at_secs: row.try_get("expires_at_secs")?,
+            status: status(row.try_get("status")?)?,
+        });
+    }
+    SandboxGraph::from_parts(nodes, edges).map_err(sandbox_refused)
+}
+
+/// The stored sandbox of this namespace and graph; empty when nothing was
+/// ever staged (including: the tables do not exist). Reads only, creates
+/// nothing. Fails closed: rows that do not decode or break a bound of the
+/// sandbox are an `Err`, never a partly loaded sandbox.
+pub async fn load_sandbox(pool: &PgPool, persona_key: &str, graph_key: &str) -> Result<crate::sandbox::SandboxGraph, sqlx::Error> {
+    let mut tx = predictor_graph_snapshot(pool).await?;
+    let tables = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT to_regclass('rgw_world_sandbox_nodes') IS NOT NULL, to_regclass('rgw_world_sandbox_edges') IS NOT NULL",
+    ).fetch_one(&mut *tx).await?;
+    let graph = match tables {
+        (false, false) => crate::sandbox::SandboxGraph::new(),
+        (true, true) => read_sandbox(&mut tx, persona_key, graph_key).await?,
+        _ => return Err(sqlx::Error::Protocol("incomplete sandbox schema".into())),
+    };
+    tx.commit().await?;
+    Ok(graph)
+}
+
+/// Load the sandbox, apply `change`, and store what it left, as one
+/// transaction under a lock on `(persona_key, graph_key)`: two writers never
+/// interleave, and a reader never sees half a change.
+///
+/// This is the only writer of the sandbox tables. It writes those two tables
+/// and no other: staging, rejecting, promoting and pruning are all changes of
+/// sandbox rows. A promoted row is still only a sandbox row.
+///
+/// Creates the tables on first use. When `change` leaves the sandbox as it
+/// was, nothing is written.
+pub async fn update_sandbox<T>(
+    pool: &PgPool,
+    persona_key: &str,
+    graph_key: &str,
+    change: impl FnOnce(&mut crate::sandbox::SandboxGraph) -> T,
+) -> Result<T, sqlx::Error> {
+    ensure_sandbox_schema(pool).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('rgw_world_sandbox/' || $1 || '/' || $2)::bigint)")
+        .bind(persona_key)
+        .bind(graph_key)
+        .execute(&mut *tx)
+        .await?;
+    let mut sandbox = read_sandbox(&mut tx, persona_key, graph_key).await?;
+    let before = sandbox.clone();
+    let out = change(&mut sandbox);
+    if sandbox != before {
+        let encode = |error: serde_json::Error| sqlx::Error::Encode(Box::new(error));
+        let nodes = serde_json::to_string(sandbox.nodes()).map_err(encode)?;
+        let edges = serde_json::to_string(sandbox.edges()).map_err(encode)?;
+        for table in ["rgw_world_sandbox_nodes", "rgw_world_sandbox_edges"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE persona_key = $1 AND graph_key = $2")).bind(persona_key).bind(graph_key).execute(&mut *tx).await?;
+        }
+        // The rows travel as one JSON document each; the column list is fixed here.
+        sqlx::query(
+            "INSERT INTO rgw_world_sandbox_nodes (persona_key, graph_key, id, origin, epoch, node_id, label, assumed_status, \
+                coherence, prediction_error, created_at_secs, expires_at_secs, status, slot) \
+             SELECT $1, $2, r.id, r.origin, r.epoch, r.node, r.label, r.assumed_status, \
+                r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status, row_number() OVER (ORDER BY r.id)::integer \
+             FROM jsonb_to_recordset($3::text::jsonb) AS r(id BIGINT, origin TEXT, epoch TEXT, node INT, label TEXT, assumed_status TEXT, \
+                coherence REAL, prediction_error REAL, created_at_secs DOUBLE PRECISION, expires_at_secs DOUBLE PRECISION, status TEXT)",
+        )
+        .bind(persona_key)
+        .bind(graph_key)
+        .bind(&nodes)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO rgw_world_sandbox_edges (persona_key, graph_key, id, origin, epoch, source_node, target_node, relation, \
+                coherence, prediction_error, created_at_secs, expires_at_secs, status, slot) \
+             SELECT $1, $2, r.id, r.origin, r.epoch, r.source_node, r.target_node, r.relation, \
+                r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status, row_number() OVER (ORDER BY r.id)::integer \
+             FROM jsonb_to_recordset($3::text::jsonb) AS r(id BIGINT, origin TEXT, epoch TEXT, source_node INT, target_node INT, relation TEXT, \
+                coherence REAL, prediction_error REAL, created_at_secs DOUBLE PRECISION, expires_at_secs DOUBLE PRECISION, status TEXT)",
+        )
+        .bind(persona_key)
+        .bind(graph_key)
+        .bind(&edges)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(out)
+}
+
 /// The stored learning engine of this namespace and graph. `Ok(None)` when
 /// nothing was ever saved (including: the table does not exist yet).
 ///
@@ -2077,7 +2308,7 @@ pub async fn save_node_meta(pool: &PgPool, persona_key: &str, meta: &NodeMeta) -
 pub const MAX_REASONING_HOPS: u32 = 8;
 
 /// A graph loaded from the database, and whether it is all there is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoadedReasoningGraph {
     pub graph: crate::reasoning::ReasoningGraph,
     /// A node or edge within reach was left out because a size limit was
@@ -2093,6 +2324,22 @@ async fn live_graph_snapshot(pool: &PgPool) -> Result<(sqlx::Transaction<'static
     sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
     let has_persona = check_graph_owner(&mut tx, &scope, true).await?;
     Ok((tx, scope.persona, has_persona))
+}
+
+/// Restrict speculative walks to the same owner as the live graph.
+pub async fn dream_nodes(pool: &PgPool, ids: &[i32]) -> Result<std::collections::HashSet<i32>, sqlx::Error> {
+    let (mut tx, owner, has_persona) = live_graph_snapshot(pool).await?;
+    let scope = GraphScope::from_env();
+    let visible = scope.visibility("v", 3, has_persona);
+    let filter = if owner.is_some() { "persona = $2" } else { "$2::text IS NULL" };
+    let nodes = sqlx::query_scalar::<_, i32>(&format!("SELECT v.id FROM memory_vectors v WHERE v.id = ANY($1::integer[]) AND {filter} AND {visible}"))
+        .bind(ids)
+        .bind(owner.as_deref())
+        .bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(nodes.into_iter().collect())
 }
 
 /// The typed neighbourhood of `seed_node_ids`: every node reachable in at
@@ -2235,11 +2482,11 @@ pub async fn load_reasoning_graph_for_nodes(
     let mut nodes = Vec::with_capacity(rows.len());
     for row in &rows {
         let status: Option<String> = row.try_get("status")?;
-        nodes.push(FactNode {
-            id: row.try_get("id")?,
-            label: row.try_get("label")?,
-            status: status.as_deref().map_or(NodeStatus::Unknown, NodeStatus::from_stored),
-        });
+        nodes.push(FactNode::new(
+            row.try_get("id")?,
+            row.try_get::<String, _>("label")?,
+            status.as_deref().map_or(NodeStatus::Unknown, NodeStatus::from_stored),
+        ));
     }
     // A node deleted while the graph was being read takes its edges with it.
     let present: BTreeSet<i32> = nodes.iter().map(|node| node.id).collect();
