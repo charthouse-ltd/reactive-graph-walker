@@ -405,6 +405,31 @@ fn vicreg(batch: &[Cache], d: usize) -> Vec<Vector> {
         .collect()
 }
 
+// Hyperspherical Gram isotropy regularizer for full-space unit outputs:
+// derivative of (lambda / (n * (n - 1))) * sum_{a != b} (y_a · y_b)^2.
+// Minimizing sum (y_a · y_b)^2 = Tr((Y^T Y)^2) directly prevents rank collapse
+// on dominant relations in O(BATCH^2 * d) without materializing a d x d matrix.
+fn gram_isotropy(batch: &[Cache], d: usize, lambda: f32) -> Vec<Vec<f32>> {
+    let n = batch.len();
+    if n < 2 || lambda <= 0. {
+        return vec![vec![0.; d]; n];
+    }
+    let scale = 2. * lambda / (n * (n - 1)) as f32;
+    let mut grads = vec![vec![0.; d]; n];
+    for a in 0..n {
+        let ya = &batch[a].out[..d];
+        for b in (a + 1)..n {
+            let yb = &batch[b].out[..d];
+            let coeff = scale * inner(ya, yb);
+            for k in 0..d {
+                grads[a][k] += coeff * yb[k];
+                grads[b][k] += coeff * ya[k];
+            }
+        }
+    }
+    grads
+}
+
 fn shuffle<T>(xs: &mut [T], rng: &mut SplitMix) {
     for i in (1..xs.len()).rev() {
         xs.swap(i, rng.next_u64() as usize % (i + 1));
@@ -425,14 +450,13 @@ pub(super) fn fit_residual_mlp<T: AsRef<[f32]> + Sync>(
     let mut model = ResidualMlp::init(d, relations, full);
     let tau = if full { 0.07 } else { 0.10 };
     let mut rng = SplitMix(0x5eed);
-    let mut pairs: Vec<_> = queries.iter().map(|&(s, t, _)| pair(s, t)).collect();
-    pairs.sort_unstable();
-    pairs.dedup();
-    shuffle(&mut pairs, &mut rng);
-    let held: HashSet<_> = pairs
+    // Hold out validation queries from the tail of the training set (unseen late pairs)
+    // so early stopping tracks forward generalization rather than memorizing shared hubs.
+    let val_count = if refit.is_some() { 0 } else { queries.len() / 10 };
+    let val_start = queries.len().saturating_sub(val_count);
+    let held: HashSet<_> = queries[val_start..]
         .iter()
-        .take(if refit.is_some() { 0 } else { pairs.len() / 10 })
-        .copied()
+        .map(|&(s, t, _)| pair(s, t))
         .collect();
     let (validation, mut train): (Vec<_>, Vec<_>) = queries
         .iter()
@@ -450,13 +474,46 @@ pub(super) fn fit_residual_mlp<T: AsRef<[f32]> + Sync>(
     pool.sort_unstable();
     pool.dedup();
     let mut best = model.clone();
+    let val_slice = &validation[..validation.len().min(256)];
+    let mut val_negs: Vec<usize> = val_slice.iter().map(|&(_, t, _)| t).collect();
+    val_negs.sort_unstable();
+    val_negs.dedup();
+    if val_negs.len() > 64 {
+        let step = val_negs.len().div_ceil(64);
+        val_negs = val_negs.into_iter().step_by(step).take(64).collect();
+    }
     let validation_loss = |net: &ResidualMlp| {
-        validation
+        if val_slice.is_empty() {
+            return 0.;
+        }
+        val_slice
             .iter()
-            .take(256)
-            .map(|&(s, t, r)| 1. - inner(&net.predict_unit(z[s], r), z[t]))
+            .map(|&(s, t, r)| {
+                let p = net.predict_unit(z[s], r);
+                if full {
+                    // Contrastive validation loss aligned with ranking over persistence (s) + targets.
+                    let pos = inner(&p, z[t]) / tau;
+                    let mut max_logit = pos;
+                    let mut logits = Vec::with_capacity(val_negs.len() + 2);
+                    logits.push(pos);
+                    let self_logit = inner(&p, z[s]) / tau;
+                    max_logit = max_logit.max(self_logit);
+                    logits.push(self_logit);
+                    for &c in &val_negs {
+                        if c != s && c != t && !known.contains(&(s, c, r)) {
+                            let l = inner(&p, z[c]) / tau;
+                            max_logit = max_logit.max(l);
+                            logits.push(l);
+                        }
+                    }
+                    let sum_exp: f32 = logits.iter().map(|&l| (l - max_logit).exp()).sum();
+                    max_logit + sum_exp.ln() - pos
+                } else {
+                    1. - inner(&p, z[t])
+                }
+            })
             .sum::<f32>()
-            / validation.len().clamp(1, 256) as f32
+            / val_slice.len() as f32
     };
     let mut best_loss = if full { validation_loss(&model) } else { f32::INFINITY };
     let mut m = vec![0.; model.weights.len()];
@@ -476,6 +533,7 @@ pub(super) fn fit_residual_mlp<T: AsRef<[f32]> + Sync>(
             .collect();
         let cache: Vec<_> = batch.iter().map(|&(s, _, r)| model.forward(z[s], r)).collect();
         let reg = (!full).then(|| vicreg(&cache, d));
+        let full_reg = full.then(|| gram_isotropy(&cache, d, 0.5));
         let seed = rng.next_u64();
         // Indexed collect followed by a serial fold fixes floating point addition order.
         let chunks: Vec<_> = (0..4)
@@ -506,7 +564,13 @@ pub(super) fn fit_residual_mlp<T: AsRef<[f32]> + Sync>(
                         logits[j] = (inner(p, &z[ids[j]][..d]) / tau).exp();
                         sum += logits[j];
                     }
-                    let mut dy = reg.as_ref().map_or_else(|| vec![0.; d], |reg| reg[i][..d].to_vec());
+                    let mut dy = if let Some(reg) = reg.as_ref() {
+                        reg[i][..d].to_vec()
+                    } else if let Some(reg) = full_reg.as_ref() {
+                        reg[i].clone()
+                    } else {
+                        vec![0.; d]
+                    };
                     for j in 0..len {
                         let a = (logits[j] / sum - f32::from(j == 0)) / (tau * BATCH as f32);
                         for k in 0..d {
@@ -540,11 +604,12 @@ pub(super) fn fit_residual_mlp<T: AsRef<[f32]> + Sync>(
         };
         let b1 = 1. - 0.9f32.powi(step as i32);
         let b2 = 1. - 0.999f32.powi(step as i32);
+        let wd = if full { 0.05 } else { 0.001 };
         for (i, w) in model.weights.iter_mut().enumerate() {
             let g = grad[i] * clip;
             m[i] = 0.9 * m[i] + 0.1 * g;
             v[i] = 0.999 * v[i] + 0.001 * g * g;
-            *w -= lr * (m[i] / b1 / ((v[i] / b2).sqrt() + 1e-8) + 0.001 * *w);
+            *w -= lr * (m[i] / b1 / ((v[i] / b2).sqrt() + 1e-8) + wd * *w);
             if !w.is_finite() {
                 return None;
             }
