@@ -132,8 +132,20 @@ async fn observe_mode_records_decisions_without_changing_the_gate() {
     assert!(predictor::engine().is_none(), "off never creates an engine");
 
     // ── Observe: install the process-wide engine, as `api::serve` does ──
-    let engine = predictor::install(JepaMode::Observe, "wiring").expect("observe installs an engine");
+    let engine = predictor::install(JepaMode::Observe, "wiring").expect("first install").expect("observe installs an engine");
     assert!(Arc::ptr_eq(&engine, &predictor::engine().unwrap()));
+    // The process-wide engine is bound to one mode and one namespace: asking
+    // again for the same is harmless, asking for another is refused instead
+    // of silently handing back the first.
+    let again = predictor::install(JepaMode::Observe, "wiring").expect("same request").expect("same engine");
+    assert!(Arc::ptr_eq(&engine, &again));
+    let Err(other) = predictor::install(JepaMode::Observe, "someone-else") else {
+        panic!("another namespace must be refused");
+    };
+    assert_eq!(other.installed_persona_key.as_deref(), Some("wiring"));
+    assert_eq!(other.installed_mode, JepaMode::Observe);
+    assert!(predictor::install(JepaMode::Off, "wiring").is_err(), "the installed engine cannot be switched off");
+    assert_eq!(predictor::engine().unwrap().persona_key(), "wiring");
     let (nodes, edges) = predictor::synthetic_graph(7, 20, DIM);
     let model = Model::fit(&nodes, &edges, None);
     assert!(model.skill().skilled, "{:?}", model.skill());
@@ -182,6 +194,15 @@ async fn observe_mode_records_decisions_without_changing_the_gate() {
     assert_eq!(diagnostics["mode"], "observe");
     assert_eq!(diagnostics["persona_key"], "wiring");
     assert_eq!(diagnostics["model"]["active"], true);
+    // Structural skill and motor instrumentation are reported apart, and no
+    // action-conditioned ridge skill is claimed.
+    assert_eq!(diagnostics["scope"]["action_conditioned_ridge"], false);
+    assert_eq!(diagnostics["model"]["scope"], "graph_structure");
+    assert_eq!(diagnostics["structural"]["skill"]["skilled"], true);
+    assert!(diagnostics["structural"]["skill"]["baseline_mrr_latent_l2"].is_number());
+    assert_eq!(diagnostics["motor"]["residuals"]["n"], 1);
+    assert_eq!(diagnostics["motor"]["evidence_window"]["executed"], 2);
+    assert_eq!(diagnostics["durability"], "memory");
     assert!(diagnostics["model"]["skill"]["baseline_mrr"].is_number());
     assert!(
         diagnostics["model"]["skill"]["predictor_mrr"].as_f64().unwrap()

@@ -17,11 +17,23 @@
 //! between expectation and observation. Nothing here feeds back into the walk,
 //! the motor policy or affect: `RGW_JEPA_MODE` is `off` (default) or `observe`.
 //!
+//! Scope. There are two separate predictors and they must not be confused:
+//!
+//!   * structural: translation and ridge are fitted on graph edges and predict
+//!     a neighbouring graph embedding. Their MRR says how well the graph's own
+//!     structure is predicted. They are conditioned on edge type, not on a
+//!     motor action, and are never trained on motor consequences.
+//!   * motor: the expectation stored in a decision snapshot is persistence, or
+//!     the shrunk mean change observed after that action. It is instrumentation
+//!     for a later action-conditioned model, not that model.
+//!
+//! This build makes no claim of action-conditioned ridge skill.
+//!
 //! This module has no database code. Durable storage is an optional
 //! [`TransitionStore`]; without one the ledger lives in memory.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use serde::Serialize;
@@ -61,8 +73,8 @@ const RANK_CANDIDATE_CAP: usize = 2048;
 /// Self-gate: below these there is not enough evidence to claim anything.
 pub const GATE_MIN_NODES: usize = 8;
 pub const GATE_MIN_QUERIES: usize = 20;
-/// Self-gate: the predictor's MRR must exceed the cosine baseline by this
-/// factor, and the mean per-query gain must exceed this many standard errors.
+/// Self-gate: the predictor's MRR must exceed every control by this factor,
+/// and the mean per-edge gain over each must exceed this many standard errors.
 pub const GATE_RELATIVE_MARGIN: f32 = 1.10;
 pub const GATE_Z: f32 = 3.0;
 /// Path centroid: most recent distinct nodes, geometric recency weights.
@@ -71,8 +83,13 @@ const CENTROID_DECAY: f32 = 0.8;
 /// Action-conditioned mean residual: pseudo-count and minimum evidence.
 const ACTION_SHRINK: f64 = 20.0;
 pub const ACTION_MIN_TRANSITIONS: u32 = 20;
-/// Bounds of the in-memory ledger and residual window.
+/// Evidence window: the most recent executed decisions (sent, observed or
+/// ready), by decision time. Statistics are computed from exactly this window,
+/// in this order, so a restart reproduces them.
 pub const LEDGER_CAP: usize = 2048;
+/// Decisions that were never executed (proposed or excluded) are kept in a
+/// window of their own, so they cannot push executed samples out.
+pub const PENDING_CAP: usize = 512;
 const RESIDUAL_CAP: usize = 256;
 const CALIBRATION_MIN: usize = 8;
 /// A proposal approved later than this no longer matches its snapshot.
@@ -84,29 +101,50 @@ pub type Latent = [f32; LATENT_DIM];
 
 // ── Small numeric helpers ──────────────────────────────────────────────────
 
+// Reductions accumulate in f64: squares and products of large finite f32
+// values would otherwise overflow to infinity.
+
+fn dot64(a: &[f32], b: &[f32]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| *x as f64 * *y as f64).sum()
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    dot64(a, b) as f32
 }
 
 fn norm(a: &[f32]) -> f32 {
-    dot(a, a).sqrt()
+    dot64(a, a).sqrt() as f32
 }
 
 /// Cosine similarity; 0 when either vector has no length.
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let d = norm(a) * norm(b);
-    if d <= 1e-12 { 0.0 } else { dot(a, b) / d }
+    let d = (dot64(a, a) * dot64(b, b)).sqrt();
+    if d <= 1e-12 || !d.is_finite() { 0.0 } else { (dot64(a, b) / d) as f32 }
 }
 
 fn l2(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| {
+            let d = *x as f64 - *y as f64;
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt() as f32
 }
 
+/// Unix seconds, at the microsecond resolution the sidecar table stores, so a
+/// timestamp read back after a restart is the same number.
 fn now_secs() -> f64 {
-    std::time::SystemTime::now()
+    let micros = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    micros as f64 / 1e6
+}
+
+fn micros(seconds: f64) -> u64 {
+    if seconds.is_finite() && seconds > 0.0 { (seconds * 1e6).round() as u64 } else { 0 }
 }
 
 /// Deterministic generator for the projection's starting basis.
@@ -304,10 +342,51 @@ impl Projection {
         {
             return None;
         }
+        // Every row is a unit vector or all zero, and the declared rank is the
+        // number of unit rows: an all-zero basis cannot claim a positive rank.
+        let mut unit_rows = 0;
+        for j in 0..LATENT_DIM {
+            let row = &basis[j * dim..(j + 1) * dim];
+            let length = dot64(row, row).sqrt();
+            if (length - 1.0).abs() <= 1e-2 {
+                unit_rows += 1;
+            } else if length > 1e-6 {
+                return None;
+            }
+        }
+        if unit_rows != rank {
+            return None;
+        }
         Some(Projection { dim, rank, revision, fitted_nodes, mean, basis })
     }
 
-    /// `None` for an embedding of the wrong width or with non-finite values.
+    /// Identity derived from the encoder's content (width, mean and basis),
+    /// so two different fits never share a revision and the same fit always
+    /// has the same one. Positive.
+    pub fn fingerprint(&self) -> i64 {
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+        let mut eat = |bytes: &[u8]| {
+            for b in bytes {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        };
+        eat(&(self.dim as u64).to_le_bytes());
+        eat(&(self.rank as u64).to_le_bytes());
+        for v in self.mean.iter().chain(self.basis.iter()) {
+            eat(&v.to_bits().to_le_bytes());
+        }
+        ((h >> 1) as i64).max(1)
+    }
+
+    /// The same projection, identified by its content.
+    pub fn with_content_revision(mut self) -> Projection {
+        self.revision = self.fingerprint();
+        self
+    }
+
+    /// `None` for an embedding of the wrong width or with non-finite values,
+    /// and when the latent itself would not be finite.
     pub fn project(&self, embedding: &[f32]) -> Option<Latent> {
         if embedding.len() != self.dim || embedding.iter().any(|v| !v.is_finite()) {
             return None;
@@ -315,11 +394,15 @@ impl Projection {
         let mut z = [0.0f32; LATENT_DIM];
         for (j, out) in z.iter_mut().enumerate() {
             let row = &self.basis[j * self.dim..(j + 1) * self.dim];
-            let mut acc = 0.0f32;
+            let mut acc = 0.0f64;
             for d in 0..self.dim {
-                acc += (embedding[d] - self.mean[d]) * row[d];
+                acc += (embedding[d] as f64 - self.mean[d] as f64) * row[d] as f64;
             }
-            *out = acc;
+            let value = acc as f32;
+            if !value.is_finite() {
+                return None;
+            }
+            *out = value;
         }
         Some(z)
     }
@@ -370,16 +453,24 @@ pub struct Skill {
     pub relations: usize,
     /// Ranking queries evaluated (each held-out edge, in both directions).
     pub queries: usize,
-    /// The control: the better of the two cosine nearest-neighbour baselines.
+    /// Held-out edges actually evaluated (a deterministic sample of `edges`),
+    /// and the candidate nodes each target was ranked among.
+    pub evaluated_edges: usize,
+    pub ranked_candidates: usize,
+    /// The strongest of the three controls below.
     pub baseline_mrr: f32,
     pub baseline_mrr_raw_cosine: f32,
     pub baseline_mrr_latent_cosine: f32,
+    /// Persistence ranked by the predictors' own metric: nearest latent by L2
+    /// with no displacement. A predictor that learned nothing scores exactly this.
+    pub baseline_mrr_latent_l2: f32,
     pub translation_mrr: f32,
     pub ridge_mrr: f32,
     /// MRR of the better of translation and ridge.
     pub predictor_mrr: f32,
     pub candidate: ModelKind,
-    /// Mean per-query reciprocal-rank gain over the baseline, and its standard error.
+    /// Mean reciprocal-rank gain per held-out edge over the control it beats
+    /// by the least, and the standard error of that gain.
     pub mean_rr_gain: f32,
     pub gain_stderr: f32,
     pub skilled: bool,
@@ -393,9 +484,12 @@ impl Skill {
             edges,
             relations,
             queries: 0,
+            evaluated_edges: 0,
+            ranked_candidates: 0,
             baseline_mrr: 0.0,
             baseline_mrr_raw_cosine: 0.0,
             baseline_mrr_latent_cosine: 0.0,
+            baseline_mrr_latent_l2: 0.0,
             translation_mrr: 0.0,
             ridge_mrr: 0.0,
             predictor_mrr: 0.0,
@@ -548,7 +642,7 @@ impl Model {
 
         let projection = match projection {
             Some(p) => Some(p),
-            None => Projection::fit(&refs, now_secs() as i64),
+            None => Projection::fit(&refs, 0).map(Projection::with_content_revision),
         };
         let Some(projection) = projection else {
             let mut model = Model::empty();
@@ -731,8 +825,10 @@ impl Model {
         let candidate_stride = n.div_ceil(RANK_CANDIDATE_CAP).max(1);
         let candidates: Vec<usize> = (0..n).step_by(candidate_stride).collect();
         let edge_stride = triples.len().div_ceil(LOO_EDGE_CAP).max(1);
-        // Reciprocal ranks per query: raw cosine, latent cosine, translation, ridge.
-        let mut rr: Vec<[f32; 4]> = Vec::new();
+        // Reciprocal ranks per query: raw cosine, latent cosine, latent L2
+        // persistence (the matched-metric control), translation, ridge.
+        const COLUMNS: usize = 5;
+        let mut rr: Vec<[f32; COLUMNS]> = Vec::new();
         let mut phi_f = [0.0f64; FEATURES_MAX];
         let mut phi_b = [0.0f64; FEATURES_MAX];
         let mut u_f = vec![0.0f64; p];
@@ -798,24 +894,26 @@ impl Model {
                 [(s, t, rel_f, translation_f, ridge_f), (t, s, rel_b, translation_b, ridge_b)]
             {
                 let others = known.get(&(from, rel));
-                let score = |c: usize| -> [f32; 4] {
+                let score = |c: usize| -> [f32; COLUMNS] {
                     let raw_denominator = raw_norms[from] * raw_norms[c];
                     [
                         if raw_denominator <= 1e-12 { 0.0 } else { dot(raw[from], raw[c]) / raw_denominator },
                         cosine(&self.latents[from], &self.latents[c]),
+                        // Same metric as the predictors, zero displacement.
+                        -l2(&self.latents[from], &self.latents[c]),
                         -l2(&translated, &self.latents[c]),
                         -l2(&regressed, &self.latents[c]),
                     ]
                 };
                 let target = score(to);
-                let mut better = [0.0f32; 4];
-                let mut ties = [0.0f32; 4];
+                let mut better = [0.0f32; COLUMNS];
+                let mut ties = [0.0f32; COLUMNS];
                 for &c in &candidates {
                     if c == from || c == to || others.is_some_and(|o| o.contains(&c)) {
                         continue;
                     }
                     let scored = score(c);
-                    for k in 0..4 {
+                    for k in 0..COLUMNS {
                         if scored[k] > target[k] {
                             better[k] += 1.0;
                         } else if scored[k] == target[k] {
@@ -823,8 +921,8 @@ impl Model {
                         }
                     }
                 }
-                let mut row = [0.0f32; 4];
-                for k in 0..4 {
+                let mut row = [0.0f32; COLUMNS];
+                for k in 0..COLUMNS {
                     row[k] = 1.0 / (1.0 + better[k] + ties[k] / 2.0);
                 }
                 rr.push(row);
@@ -832,40 +930,60 @@ impl Model {
         }
 
         // ── Gate ──
+        // The challenger must beat every control: both cosine rankings and,
+        // above all, persistence under its own metric. Without the last one a
+        // predictor whose displacement is zero could "win" purely because L2
+        // and cosine rank unnormalised latents differently.
         let column = |k: usize| -> Vec<f32> { rr.iter().map(|r| r[k]).collect() };
-        let (raw_rr, latent_rr, translation_rr, ridge_rr) = (column(0), column(1), column(2), column(3));
-        let (raw_mrr, latent_mrr) = (mean(&raw_rr), mean(&latent_rr));
+        let controls = [column(0), column(1), column(2)];
+        let (translation_rr, ridge_rr) = (column(3), column(4));
+        let control_mrr = [mean(&controls[0]), mean(&controls[1]), mean(&controls[2])];
         let (translation_mrr, ridge_mrr) = (mean(&translation_rr), mean(&ridge_rr));
-        let baseline = if raw_mrr >= latent_mrr { &raw_rr } else { &latent_rr };
         let (candidate, predicted) = if ridge_ok && ridge_mrr > translation_mrr {
             (ModelKind::Ridge, &ridge_rr)
         } else {
             (ModelKind::Translation, &translation_rr)
         };
-        let gains: Vec<f32> = predicted.iter().zip(baseline.iter()).map(|(m, c)| m - c).collect();
-        let queries = gains.len();
-        let gain = mean(&gains);
-        let stderr = if queries > 1 {
-            let variance = gains.iter().map(|g| (g - gain) * (g - gain)).sum::<f32>() / (queries - 1) as f32;
-            (variance / queries as f32).sqrt()
-        } else {
-            0.0
-        };
-        let baseline_mrr = raw_mrr.max(latent_mrr);
+        let queries = rr.len();
+        let evaluated_edges = queries / 2;
+        let baseline_mrr = control_mrr.iter().copied().fold(0.0f32, f32::max);
         let predictor_mrr = translation_mrr.max(if ridge_ok { ridge_mrr } else { 0.0 });
         let enough = n >= GATE_MIN_NODES && queries >= GATE_MIN_QUERIES;
-        let skilled = enough
-            && gain > 0.0
-            && predictor_mrr >= baseline_mrr * GATE_RELATIVE_MARGIN
-            && gain >= GATE_Z * stderr;
+        // Both directions of one held-out edge are correlated, so the gain is
+        // averaged per edge before its standard error is taken.
+        let mut skilled = enough;
+        let (mut gain, mut stderr, mut weakest) = (0.0f32, 0.0f32, f32::INFINITY);
+        for (control, mrr) in controls.iter().zip(control_mrr.iter()) {
+            let gains: Vec<f32> = (0..evaluated_edges)
+                .map(|e| ((predicted[2 * e] - control[2 * e]) + (predicted[2 * e + 1] - control[2 * e + 1])) / 2.0)
+                .collect();
+            let g = mean(&gains);
+            let se = if gains.len() > 1 {
+                let variance = gains.iter().map(|x| (x - g) * (x - g)).sum::<f32>() / (gains.len() - 1) as f32;
+                (variance / gains.len() as f32).sqrt()
+            } else {
+                0.0
+            };
+            skilled &= g > 0.0 && predictor_mrr >= mrr * GATE_RELATIVE_MARGIN && g >= GATE_Z * se;
+            // Report the control that leaves the least room.
+            let room = g - GATE_Z * se;
+            if room < weakest {
+                weakest = room;
+                gain = g;
+                stderr = se;
+            }
+        }
         self.skill = Skill {
             nodes: n,
             edges: triples.len(),
             relations,
             queries,
+            evaluated_edges,
+            ranked_candidates: candidates.len(),
             baseline_mrr,
-            baseline_mrr_raw_cosine: raw_mrr,
-            baseline_mrr_latent_cosine: latent_mrr,
+            baseline_mrr_raw_cosine: control_mrr[0],
+            baseline_mrr_latent_cosine: control_mrr[1],
+            baseline_mrr_latent_l2: control_mrr[2],
             translation_mrr,
             ridge_mrr: if ridge_ok { ridge_mrr } else { 0.0 },
             predictor_mrr,
@@ -876,9 +994,9 @@ impl Model {
             reason: if !enough {
                 "insufficient_data"
             } else if skilled {
-                "beats_cosine_baseline"
+                "beats_all_baselines"
             } else {
-                "no_skill_over_cosine_baseline"
+                "no_skill_over_baselines"
             },
         };
         if !skilled {
@@ -931,6 +1049,10 @@ impl Model {
                     out[d] += acc;
                 }
             }
+        }
+        // An overflowing prediction is not a prediction: fall back to persistence.
+        if out.iter().any(|v| !v.is_finite()) {
+            return *z;
         }
         out
     }
@@ -1117,6 +1239,10 @@ impl Model {
             "active": self.kind != ModelKind::Copy,
             "edge_types": self.edge_types,
             "fit_micros": self.fit_micros,
+            // What `skill` measures: prediction of graph structure along edges,
+            // conditioned on edge type. It says nothing about motor actions.
+            "scope": "graph_structure",
+            "trained_on": "graph_edges",
             "skill": self.skill,
         })
     }
@@ -1232,8 +1358,14 @@ pub struct Transition {
     pub walk_control: Option<f32>,
     pub success: Option<bool>,
     pub status: TransitionStatus,
-    /// Number of outcome callbacks applied; a correction replaces, never adds.
+    /// Revision of the outcome callback this row reflects. Revisions are
+    /// issued per snapshot in authoritative callback order (1 for the first);
+    /// a correction replaces, never adds, and an older callback never
+    /// overwrites a newer one.
     pub outcome_revision: i64,
+    /// Bumped on every change of this snapshot (entered, sent, excluded,
+    /// resolved). The durable row only ever moves to a higher one.
+    pub lifecycle_revision: i64,
     /// Shadow rollout summary, when the model is active and a goal is known.
     pub shadow: Option<serde_json::Value>,
 }
@@ -1245,20 +1377,79 @@ impl Transition {
         &self.state_history[start..]
     }
 
-    /// Row shape the sidecar table enforces.
+    /// Row shape the sidecar table enforces, every number finite, and the
+    /// lifecycle fields consistent with the status.
     pub fn well_formed(&self) -> bool {
         let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
+        let optional = |v: &Option<Vec<f32>>, len: usize| v.as_ref().is_none_or(|x| x.len() == len && finite(x));
+        let residual = |v: Option<f32>| v.is_none_or(|x| x.is_finite() && x >= 0.0);
+        let scalar = |v: Option<f32>| v.is_none_or(|x| x.is_finite());
+        let time = |v: Option<f64>| v.is_none_or(|x| x.is_finite() && x >= 0.0);
+        let resolved = matches!(self.status, TransitionStatus::Observed | TransitionStatus::Ready);
+        let observed = self.observed_next.is_some() && self.prediction_error.is_some() && self.baseline_error.is_some();
         self.state_history.len() == HISTORY * LATENT_DIM
             && self.predicted_next.len() == LATENT_DIM
-            && self.observed_next.as_ref().is_none_or(|o| o.len() == LATENT_DIM && finite(o))
             && finite(&self.state_history)
             && finite(&self.predicted_next)
+            && optional(&self.observed_next, LATENT_DIM)
+            && optional(&self.goal_vector, LATENT_DIM)
+            && optional(&self.affect, 3)
+            && residual(self.prediction_error)
+            && residual(self.baseline_error)
+            && self.surprise.is_none_or(|s| (0.0..=1.0).contains(&s))
+            && scalar(self.walk_surprise)
+            && scalar(self.walk_control)
+            && self.decision_at.is_finite()
+            && self.decision_at >= 0.0
+            && time(self.sent_at)
+            && time(self.observed_at)
+            && (1..=HISTORY as i16).contains(&self.history_len)
+            && self.outcome_revision >= 0
+            && self.lifecycle_revision >= 0
+            // An observation and its residuals exist exactly when the row is ready.
+            && observed == (self.status == TransitionStatus::Ready)
+            && (self.status == TransitionStatus::Ready || self.observed_next.is_none())
+            // Only a resolved row carries an outcome.
+            && (resolved || (self.outcome_revision == 0 && self.success.is_none() && self.observed_at.is_none()))
+            && (!resolved || self.outcome_revision >= 1)
     }
 }
 
 /// Durable sink for transitions. Implementations must not block.
 pub trait TransitionStore: Send + Sync {
     fn save(&self, transition: &Transition);
+
+    /// Ask for everything accepted so far to be written. The receiver fires
+    /// once it has been. `None` when there is nothing to wait for.
+    fn flush(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        None
+    }
+}
+
+/// Which memories a predictor is trained on.
+///
+/// The memory graph may be deployment-local (one persona per schema) or shared
+/// between personas. With `persona` set, only that persona's memories and the
+/// edges between them are loaded. Without it the graph must hold a single
+/// persona: the loader refuses a shared table rather than train across it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GraphScope {
+    pub persona: Option<String>,
+}
+
+impl GraphScope {
+    /// `RGW_JEPA_GRAPH_PERSONA`. Unset or blank means deployment-local.
+    pub fn from_env_value(v: Option<&str>) -> GraphScope {
+        GraphScope { persona: v.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string) }
+    }
+
+    /// Stable label of this scope inside a graph identity.
+    pub fn label(&self) -> String {
+        match &self.persona {
+            Some(p) => format!("persona:{p}"),
+            None => "all".to_string(),
+        }
+    }
 }
 
 /// Text → raw embedding, for encoding a reported outcome.
@@ -1289,7 +1480,7 @@ impl From<&crate::motor::DispatchOutcome> for Delivery {
 
 /// A snapshot taken before dispatch, waiting to learn how dispatch went.
 #[derive(Debug, Clone)]
-pub struct PendingDecision(Transition);
+pub struct PendingDecision(pub(crate) Transition);
 
 impl PendingDecision {
     pub fn transition(&self) -> &Transition { &self.0 }
@@ -1304,6 +1495,9 @@ pub enum Resolution {
     Unmatched,
     /// The snapshot's command was never executed.
     NotSent,
+    /// A newer callback for the same snapshot arrived first: this one is stale
+    /// and changed nothing.
+    Superseded,
     Resolved {
         /// 1 for the first callback, higher for duplicates and corrections.
         revision: i64,
@@ -1317,6 +1511,9 @@ pub struct Counters {
     pub walks_observed: u64,
     pub decisions_captured: u64,
     pub decisions_unencodable: u64,
+    /// Decisions made before the model was fitted and its ledger restored:
+    /// not captured, but never lost without a trace.
+    pub decisions_before_ready: u64,
     pub sent: u64,
     pub proposed: u64,
     pub excluded: u64,
@@ -1325,9 +1522,15 @@ pub struct Counters {
     pub outcomes_repeated: u64,
     pub outcomes_unmatched: u64,
     pub outcomes_not_sent: u64,
+    /// Stale callbacks dropped because a newer one for the same snapshot won.
+    pub outcomes_superseded: u64,
     pub observations_missing: u64,
     pub restored: u64,
+    /// Snapshots that left a bounded window (their evidence left with them).
+    pub evicted: u64,
     pub storage_failures: u64,
+    /// Writes given up on after every retry failed.
+    pub storage_abandoned: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1356,12 +1559,45 @@ struct Residual {
     observed_at: f64,
 }
 
+/// Position of a snapshot in its window: decision time, then id. The same
+/// order the sidecar table is read back in.
+type OrderKey = (u64, uuid::Uuid);
+
+fn order_key(t: &Transition) -> OrderKey {
+    (micros(t.decision_at), t.correlation_id)
+}
+
+/// Statuses of a command that was actually delivered.
+fn is_executed(status: TransitionStatus) -> bool {
+    matches!(status, TransitionStatus::Sent | TransitionStatus::Observed | TransitionStatus::Ready)
+}
+
+fn has_evidence(status: TransitionStatus) -> bool {
+    matches!(status, TransitionStatus::Observed | TransitionStatus::Ready)
+}
+
+/// The ledger: two bounded windows over one map of snapshots.
+///
+/// Evidence policy. The statistics (`actions`, `residuals`) are a pure
+/// function of the executed window, recomputed in window order whenever its
+/// evidence changes. A snapshot that leaves the window takes its evidence with
+/// it, a correction replaces evidence in place, and a restart that reloads the
+/// same window computes the same numbers.
 struct State {
-    ledger: VecDeque<Transition>,
-    /// Decision states before the next one, oldest first (at most `HISTORY − 1`).
-    history: VecDeque<Latent>,
+    entries: HashMap<uuid::Uuid, Transition>,
+    /// Executed snapshots, oldest first; at most [`LEDGER_CAP`].
+    executed: BTreeSet<OrderKey>,
+    /// Proposed and excluded snapshots, oldest first; at most [`PENDING_CAP`].
+    pending: BTreeSet<OrderKey>,
+    /// Latest outcome revision issued per snapshot, in callback order. An
+    /// entry exists only while that revision has not been applied yet.
+    issued: HashMap<uuid::Uuid, i64>,
+    /// Latest decision time handed out, in microseconds: decision times are
+    /// strictly increasing, so window order is decision order.
+    clock: u64,
     actions: HashMap<String, ActionStats>,
-    residuals: VecDeque<Residual>,
+    /// Residuals of the window, by observation time; at most [`RESIDUAL_CAP`].
+    residuals: Vec<Residual>,
     counters: Counters,
     walk_control_sum: f64,
     walk_predicted_sum: f64,
@@ -1372,10 +1608,13 @@ struct State {
 impl State {
     fn new() -> State {
         State {
-            ledger: VecDeque::new(),
-            history: VecDeque::new(),
+            entries: HashMap::new(),
+            executed: BTreeSet::new(),
+            pending: BTreeSet::new(),
+            issued: HashMap::new(),
+            clock: 0,
             actions: HashMap::new(),
-            residuals: VecDeque::new(),
+            residuals: Vec::new(),
             counters: Counters::default(),
             walk_control_sum: 0.0,
             walk_predicted_sum: 0.0,
@@ -1401,10 +1640,12 @@ impl State {
         }
     }
 
-    /// Surprise of `error` against earlier residuals: robust z-score mapped
-    /// to 0..1. `None` until there are enough of them.
-    fn calibrate(&self, error: f32) -> Option<f32> {
-        if self.residuals.len() < CALIBRATION_MIN {
+    /// Surprise of `error` against the other snapshots' residuals: robust
+    /// z-score mapped to 0..1. `None` until there are enough of them.
+    fn calibrate(&self, error: f32, own: uuid::Uuid) -> Option<f32> {
+        let mut errors: Vec<f32> =
+            self.residuals.iter().filter(|r| r.correlation_id != own).map(|r| r.prediction_error).collect();
+        if errors.len() < CALIBRATION_MIN {
             return None;
         }
         let median = |v: &mut Vec<f32>| -> f32 {
@@ -1412,7 +1653,6 @@ impl State {
             let m = v.len() / 2;
             if v.len() % 2 == 0 { (v[m - 1] + v[m]) / 2.0 } else { v[m] }
         };
-        let mut errors: Vec<f32> = self.residuals.iter().map(|r| r.prediction_error).collect();
         let centre = median(&mut errors);
         let mut deviations: Vec<f32> = errors.iter().map(|e| (e - centre).abs()).collect();
         let mad = median(&mut deviations);
@@ -1420,75 +1660,116 @@ impl State {
         Some(((robust - 1.0) / 3.0).clamp(0.0, 1.0))
     }
 
-    /// Remove what `t` contributed as evidence (before a correction replaces it).
-    fn retract(&mut self, t: &Transition) {
-        let Some(stats) = self.actions.get_mut(&t.action) else { return };
-        if let Some(observed) = &t.observed_next {
-            let state = t.state();
-            stats.n = stats.n.saturating_sub(1);
-            for d in 0..LATENT_DIM {
-                stats.sum[d] -= (observed[d] - state[d]) as f64;
+    /// Recompute every statistic from the executed window, in window order.
+    /// `success: None` stays unscored. Bounded by [`LEDGER_CAP`].
+    fn rebuild_evidence(&mut self) {
+        let State { entries, executed, actions, residuals, .. } = self;
+        actions.clear();
+        residuals.clear();
+        for (_, id) in executed.iter() {
+            let Some(t) = entries.get(id) else { continue };
+            if !has_evidence(t.status) {
+                continue;
             }
-            self.residuals.retain(|r| r.correlation_id != t.correlation_id);
-        }
-        if let Some(success) = t.success {
-            stats.scored = stats.scored.saturating_sub(1);
-            if success {
-                stats.successes = stats.successes.saturating_sub(1);
+            if !actions.contains_key(&t.action) {
+                actions.insert(t.action.clone(), ActionStats::new());
             }
-        }
-    }
-
-    /// Add `t` as evidence. `success: None` stays unscored.
-    fn apply(&mut self, t: &Transition) {
-        let stats = self.actions.entry(t.action.clone()).or_insert_with(ActionStats::new);
-        if let Some(observed) = &t.observed_next {
-            let state = t.state();
-            stats.n += 1;
-            for d in 0..LATENT_DIM {
-                stats.sum[d] += (observed[d] - state[d]) as f64;
+            let Some(stats) = actions.get_mut(&t.action) else { continue };
+            if let Some(observed) = &t.observed_next {
+                let state = t.state();
+                stats.n += 1;
+                for d in 0..LATENT_DIM {
+                    stats.sum[d] += observed[d] as f64 - state[d] as f64;
+                }
+                if let (Some(prediction_error), Some(baseline_error)) = (t.prediction_error, t.baseline_error) {
+                    residuals.push(Residual {
+                        correlation_id: t.correlation_id,
+                        action: t.action.clone(),
+                        prediction_error,
+                        baseline_error,
+                        surprise: t.surprise,
+                        observed_at: t.observed_at.unwrap_or(0.0),
+                    });
+                }
             }
-            if let (Some(prediction_error), Some(baseline_error)) = (t.prediction_error, t.baseline_error) {
-                self.residuals.push_back(Residual {
-                    correlation_id: t.correlation_id,
-                    action: t.action.clone(),
-                    prediction_error,
-                    baseline_error,
-                    surprise: t.surprise,
-                    observed_at: t.observed_at.unwrap_or(0.0),
-                });
-                while self.residuals.len() > RESIDUAL_CAP {
-                    self.residuals.pop_front();
+            if let Some(success) = t.success {
+                stats.scored += 1;
+                if success {
+                    stats.successes += 1;
                 }
             }
         }
-        if let Some(success) = t.success {
-            stats.scored += 1;
-            if success {
-                stats.successes += 1;
+        residuals.sort_by(|a, b| {
+            micros(a.observed_at).cmp(&micros(b.observed_at)).then(a.correlation_id.cmp(&b.correlation_id))
+        });
+        let surplus = residuals.len().saturating_sub(RESIDUAL_CAP);
+        residuals.drain(..surplus);
+    }
+
+    /// States of the latest decisions before the next one, oldest first (at
+    /// most `HISTORY − 1`), read from the windows so a restart sees the same.
+    fn recent_states(&self) -> Vec<Latent> {
+        let need = HISTORY - 1;
+        let mut keys: Vec<&OrderKey> =
+            self.executed.iter().rev().take(need).chain(self.pending.iter().rev().take(need)).collect();
+        keys.sort();
+        let start = keys.len().saturating_sub(need);
+        keys[start..]
+            .iter()
+            .filter_map(|key| self.entries.get(&key.1))
+            .filter(|t| t.state().len() == LATENT_DIM)
+            .map(|t| {
+                let mut z = [0.0f32; LATENT_DIM];
+                z.copy_from_slice(t.state());
+                z
+            })
+            .collect()
+    }
+
+    /// A strictly increasing decision time, in Unix seconds.
+    fn next_decision_at(&mut self) -> f64 {
+        self.clock = micros(now_secs()).max(self.clock + 1);
+        self.clock as f64 / 1e6
+    }
+
+    /// Remove a snapshot from the ledger, to change and re-enter it.
+    fn take(&mut self, id: uuid::Uuid) -> Option<Transition> {
+        let t = self.entries.remove(&id)?;
+        let key = order_key(&t);
+        self.executed.remove(&key);
+        self.pending.remove(&key);
+        Some(t)
+    }
+
+    /// Enter or replace a snapshot and enforce both windows. True when
+    /// evidence left the ledger, so the statistics must be rebuilt.
+    fn insert(&mut self, t: Transition) -> bool {
+        let id = t.correlation_id;
+        let mut evidence_left = self.take(id).is_some_and(|old| has_evidence(old.status));
+        let key = order_key(&t);
+        self.clock = self.clock.max(key.0);
+        if is_executed(t.status) {
+            self.executed.insert(key);
+        } else {
+            self.pending.insert(key);
+        }
+        self.entries.insert(id, t);
+        while self.executed.len() > LEDGER_CAP {
+            let Some((_, old)) = self.executed.pop_first() else { break };
+            self.issued.remove(&old);
+            if let Some(gone) = self.entries.remove(&old) {
+                evidence_left |= has_evidence(gone.status);
+                self.counters.evicted += 1;
             }
         }
-    }
-
-    fn remember_state(&mut self, state: &[f32]) {
-        let mut z = [0.0f32; LATENT_DIM];
-        z.copy_from_slice(&state[..LATENT_DIM]);
-        self.history.push_back(z);
-        while self.history.len() > HISTORY - 1 {
-            self.history.pop_front();
+        while self.pending.len() > PENDING_CAP {
+            let Some((_, old)) = self.pending.pop_first() else { break };
+            self.issued.remove(&old);
+            if self.entries.remove(&old).is_some() {
+                self.counters.evicted += 1;
+            }
         }
-    }
-
-    fn insert(&mut self, t: Transition) {
-        self.ledger.retain(|x| x.correlation_id != t.correlation_id);
-        self.ledger.push_back(t);
-        while self.ledger.len() > LEDGER_CAP {
-            self.ledger.pop_front();
-        }
-    }
-
-    fn position(&self, id: uuid::Uuid) -> Option<usize> {
-        self.ledger.iter().rposition(|t| t.correlation_id == id)
+        evidence_left
     }
 }
 
@@ -1504,13 +1785,21 @@ pub struct Engine {
     store: OnceLock<Arc<dyn TransitionStore>>,
     embedder: RwLock<Embedder>,
     in_flight: AtomicUsize,
-    /// Outcomes are resolved one at a time, in arrival order.
-    resolution_lock: tokio::sync::Mutex<()>,
+    /// At most one outcome embedding runs at a time, so the predictor never
+    /// holds more than one inference worth of the shared embedder. Order of
+    /// completion does not matter: revisions decide which outcome applies.
+    embedding: tokio::sync::Mutex<()>,
+    /// Set when something the durable history depends on could not be stored.
+    degraded: AtomicBool,
+    /// Identity of the graph the model was fitted on (diagnostics).
+    graph_key: OnceLock<String>,
 }
 
 impl Engine {
     pub fn new(mode: JepaMode, persona_key: &str) -> Engine {
-        let embedder: Embedder = Arc::new(|text: &str| crate::embed::embed_text(text).ok());
+        // Background variant: never queues on the embedder in front of a
+        // foreground caller.
+        let embedder: Embedder = Arc::new(crate::embed::embed_text_background);
         Engine {
             mode,
             persona_key: persona_key.to_string(),
@@ -1519,12 +1808,50 @@ impl Engine {
             store: OnceLock::new(),
             embedder: RwLock::new(embedder),
             in_flight: AtomicUsize::new(0),
-            resolution_lock: tokio::sync::Mutex::new(()),
+            embedding: tokio::sync::Mutex::new(()),
+            degraded: AtomicBool::new(false),
+            graph_key: OnceLock::new(),
         }
     }
 
     pub fn mode(&self) -> JepaMode { self.mode }
     pub fn persona_key(&self) -> &str { &self.persona_key }
+
+    /// Record the identity of the graph this engine's model belongs to (once).
+    pub fn set_graph_key(&self, key: &str) {
+        let _ = self.graph_key.set(key.to_string());
+    }
+
+    pub fn graph_key(&self) -> Option<&str> {
+        self.graph_key.get().map(String::as_str)
+    }
+
+    /// The durable history is incomplete (for example the encoder checkpoint
+    /// its rows refer to could not be stored).
+    pub fn mark_degraded(&self) {
+        self.degraded.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.degraded.load(Ordering::SeqCst)
+    }
+
+    /// Bring a fitted model into service: rehydrate the ledger, attach
+    /// storage, and only then publish. No decision can be captured against
+    /// the model before its history and its store are in place, so nothing is
+    /// recorded without being persisted and restored rows never land behind
+    /// newer ones. Returns how many rows were restored.
+    pub fn boot(&self, model: Model, rows: Vec<Transition>, store: Option<Arc<dyn TransitionStore>>) -> usize {
+        if self.mode == JepaMode::Off {
+            return 0;
+        }
+        let restored = self.restore_as(model.revision(), rows);
+        if let Some(store) = store {
+            self.attach_store(store);
+        }
+        self.publish(model);
+        restored
+    }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -1555,6 +1882,18 @@ impl Engine {
 
     pub fn note_storage_failure(&self) {
         self.lock().counters.storage_failures += 1;
+    }
+
+    /// A write was given up on after its retries.
+    pub fn note_storage_abandoned(&self) {
+        self.lock().counters.storage_abandoned += 1;
+    }
+
+    /// Wait (up to `budget`) until the store has written what it accepted.
+    /// For graceful shutdown. True when it did, or there is no store.
+    pub async fn drain(&self, budget: std::time::Duration) -> bool {
+        let Some(done) = self.store.get().and_then(|s| s.flush()) else { return true };
+        matches!(tokio::time::timeout(budget, done).await, Ok(Ok(())))
     }
 
     pub fn counters(&self) -> Counters {
@@ -1604,6 +1943,7 @@ impl Engine {
         }
         let model = self.model();
         if !model.is_fitted() {
+            self.lock().counters.decisions_before_ready += 1;
             return None;
         }
         let Some(state) = model.encode_path(path) else {
@@ -1630,7 +1970,7 @@ impl Engine {
         let mut st = self.lock();
         let (predicted, predictor) = st.predict_action(action, &state);
         // Older states first; missing ones repeat the oldest available.
-        let prior: Vec<Latent> = st.history.iter().copied().collect();
+        let prior = st.recent_states();
         let need = HISTORY - 1;
         let have = prior.len().min(need);
         let mut state_history = Vec::with_capacity(HISTORY * LATENT_DIM);
@@ -1646,12 +1986,13 @@ impl Engine {
         }
         state_history.extend_from_slice(&state);
         st.counters.decisions_captured += 1;
+        let decision_at = st.next_decision_at();
         drop(st);
 
         Some(PendingDecision(Transition {
             persona_key: self.persona_key.clone(),
             correlation_id,
-            decision_at: now_secs(),
+            decision_at,
             sent_at: None,
             observed_at: None,
             action: action.to_string(),
@@ -1673,6 +2014,7 @@ impl Engine {
             success: None,
             status: TransitionStatus::Decided,
             outcome_revision: 0,
+            lifecycle_revision: 0,
             shadow,
         }))
     }
@@ -1696,8 +2038,11 @@ impl Engine {
                 st.counters.excluded += 1;
             }
         }
-        st.remember_state(t.state());
-        st.insert(t.clone());
+        t.lifecycle_revision =
+            st.entries.get(&t.correlation_id).map(|old| old.lifecycle_revision).unwrap_or(0) + 1;
+        if st.insert(t.clone()) {
+            st.rebuild_evidence();
+        }
         drop(st);
         self.persist(&t);
         t
@@ -1711,20 +2056,23 @@ impl Engine {
             return None;
         }
         let mut st = self.lock();
-        let pos = st.position(correlation_id)?;
-        if st.ledger[pos].status != TransitionStatus::Decided {
+        if st.entries.get(&correlation_id)?.status != TransitionStatus::Decided {
             return None;
         }
+        let mut t = st.take(correlation_id)?;
         let now = now_secs();
-        if now - st.ledger[pos].decision_at > STALE_SECS {
-            st.ledger[pos].status = TransitionStatus::Excluded;
+        if now - t.decision_at > STALE_SECS {
+            t.status = TransitionStatus::Excluded;
             st.counters.stale_excluded += 1;
         } else {
-            st.ledger[pos].status = TransitionStatus::Sent;
-            st.ledger[pos].sent_at = Some(now);
+            t.status = TransitionStatus::Sent;
+            t.sent_at = Some(now);
             st.counters.sent += 1;
         }
-        let t = st.ledger[pos].clone();
+        t.lifecycle_revision += 1;
+        if st.insert(t.clone()) {
+            st.rebuild_evidence();
+        }
         drop(st);
         self.persist(&t);
         Some(t)
@@ -1736,13 +2084,16 @@ impl Engine {
             return None;
         }
         let mut st = self.lock();
-        let pos = st.position(correlation_id)?;
-        if st.ledger[pos].status != TransitionStatus::Decided {
+        if st.entries.get(&correlation_id)?.status != TransitionStatus::Decided {
             return None;
         }
-        st.ledger[pos].status = TransitionStatus::Excluded;
+        let mut t = st.take(correlation_id)?;
+        t.status = TransitionStatus::Excluded;
+        t.lifecycle_revision += 1;
         st.counters.excluded += 1;
-        let t = st.ledger[pos].clone();
+        if st.insert(t.clone()) {
+            st.rebuild_evidence();
+        }
         drop(st);
         self.persist(&t);
         Some(t)
@@ -1750,13 +2101,33 @@ impl Engine {
 
     /// True when an outcome for this id could resolve a snapshot.
     pub fn awaiting(&self, correlation_id: uuid::Uuid) -> bool {
-        let st = self.lock();
-        st.position(correlation_id).is_some_and(|pos| {
-            matches!(
-                st.ledger[pos].status,
-                TransitionStatus::Sent | TransitionStatus::Observed | TransitionStatus::Ready
-            )
-        })
+        self.lock().entries.get(&correlation_id).is_some_and(|t| is_executed(t.status))
+    }
+
+    /// Take the next outcome revision of a snapshot. Called synchronously, in
+    /// authoritative callback order, before any embedding is scheduled: this
+    /// is what fixes the order of callbacks, however long each takes to embed.
+    fn issue(&self, correlation_id: uuid::Uuid) -> Result<i64, Resolution> {
+        if self.mode == JepaMode::Off {
+            return Err(Resolution::Disabled);
+        }
+        let mut st = self.lock();
+        let Some((status, applied)) = st.entries.get(&correlation_id).map(|t| (t.status, t.outcome_revision)) else {
+            st.counters.outcomes_unmatched += 1;
+            return Err(Resolution::Unmatched);
+        };
+        if !is_executed(status) {
+            st.counters.outcomes_not_sent += 1;
+            return Err(Resolution::NotSent);
+        }
+        let revision = st.issued.get(&correlation_id).copied().unwrap_or(0).max(applied) + 1;
+        st.issued.insert(correlation_id, revision);
+        Ok(revision)
+    }
+
+    /// True while `revision` is still the latest one issued for this snapshot.
+    fn is_current(&self, correlation_id: uuid::Uuid, revision: i64) -> bool {
+        self.lock().issued.get(&correlation_id).copied() == Some(revision)
     }
 
     /// Compare a snapshot's prediction with what was observed.
@@ -1771,35 +2142,48 @@ impl Engine {
         observed_embedding: Option<&[f32]>,
         success: Option<bool>,
     ) -> Resolution {
-        if self.mode == JepaMode::Off {
-            return Resolution::Disabled;
+        match self.issue(correlation_id) {
+            Ok(revision) => self.apply(correlation_id, revision, observed_embedding, success),
+            Err(unresolved) => unresolved,
         }
+    }
+
+    /// Apply the outcome that was issued `revision`, unless a newer callback
+    /// for the same snapshot has been issued since: then this one is stale
+    /// and is dropped, whichever finished embedding first.
+    fn apply(
+        &self,
+        correlation_id: uuid::Uuid,
+        revision: i64,
+        observed_embedding: Option<&[f32]>,
+        success: Option<bool>,
+    ) -> Resolution {
         let model = self.model();
         let mut st = self.lock();
-        let Some(pos) = st.position(correlation_id) else {
+        if st.issued.get(&correlation_id).copied() != Some(revision) {
+            st.counters.outcomes_superseded += 1;
+            return Resolution::Superseded;
+        }
+        st.issued.remove(&correlation_id);
+        let Some(mut t) = st.take(correlation_id) else {
             st.counters.outcomes_unmatched += 1;
             return Resolution::Unmatched;
         };
-        if !matches!(
-            st.ledger[pos].status,
-            TransitionStatus::Sent | TransitionStatus::Observed | TransitionStatus::Ready
-        ) {
-            st.counters.outcomes_not_sent += 1;
-            return Resolution::NotSent;
-        }
-        let previous = st.ledger[pos].clone();
-        st.retract(&previous);
-
-        let mut t = previous;
-        // Latents of another encoder revision are not comparable.
+        let first = t.outcome_revision == 0;
+        // Latents of another encoder revision are not comparable, and a
+        // residual that is not finite is not a residual.
         let observed = observed_embedding
             .filter(|_| t.model_revision == model.revision())
-            .and_then(|e| model.project(e));
-        match observed {
-            Some(z) => {
+            .and_then(|e| model.project(e))
+            .and_then(|z| {
                 let prediction_error = l2(&t.predicted_next, &z);
-                t.baseline_error = Some(l2(t.state(), &z));
-                t.surprise = st.calibrate(prediction_error);
+                let baseline_error = l2(t.state(), &z);
+                (prediction_error.is_finite() && baseline_error.is_finite()).then_some((z, prediction_error, baseline_error))
+            });
+        match observed {
+            Some((z, prediction_error, baseline_error)) => {
+                t.baseline_error = Some(baseline_error);
+                t.surprise = st.calibrate(prediction_error, correlation_id);
                 t.prediction_error = Some(prediction_error);
                 t.observed_next = Some(z.to_vec());
                 t.status = TransitionStatus::Ready;
@@ -1815,14 +2199,15 @@ impl Engine {
         }
         t.success = success;
         t.observed_at = Some(now_secs());
-        t.outcome_revision += 1;
-        if t.outcome_revision == 1 {
+        t.outcome_revision = revision;
+        t.lifecycle_revision += 1;
+        if first {
             st.counters.outcomes_resolved += 1;
         } else {
             st.counters.outcomes_repeated += 1;
         }
-        st.apply(&t);
-        st.ledger[pos] = t.clone();
+        st.insert(t.clone());
+        st.rebuild_evidence();
         drop(st);
         self.persist(&t);
         Resolution::Resolved {
@@ -1832,41 +2217,72 @@ impl Engine {
         }
     }
 
-    /// Resolve from outcome text. Embedding inference runs on a blocking
-    /// thread, off the caller's path; without a runtime, or past the
-    /// in-flight bound, the outcome is recorded without an observation.
-    pub fn resolve_text(self: &Arc<Self>, correlation_id: uuid::Uuid, text: String, success: Option<bool>) {
-        if self.mode == JepaMode::Off {
-            return;
+    /// Embed outcome text on a blocking thread, one at a time. Skipped when
+    /// the revision it is for has already been superseded.
+    async fn embed(&self, correlation_id: uuid::Uuid, revision: i64, text: String) -> Option<Vec<f32>> {
+        let _one = self.embedding.lock().await;
+        if !self.is_current(correlation_id, revision) {
+            return None;
         }
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        let Some(runtime) = runtime.filter(|_| self.awaiting(correlation_id) && !text.trim().is_empty()) else {
-            self.resolve(correlation_id, None, success);
+        let embedder = self.embedder.read().unwrap_or_else(|e| e.into_inner()).clone();
+        tokio::task::spawn_blocking(move || embedder(&text)).await.ok().flatten()
+    }
+
+    /// Resolve from outcome text. Returns at once.
+    ///
+    /// The revision is issued here, synchronously, so callbacks keep the order
+    /// they were stored in. Embedding inference then runs on a blocking
+    /// thread, off the caller's path. Without a runtime, or past the in-flight
+    /// bound, the outcome is recorded without an observation, under the same
+    /// revision rule: it supersedes every older callback still being embedded.
+    pub fn resolve_text(self: &Arc<Self>, correlation_id: uuid::Uuid, text: String, success: Option<bool>) {
+        let Ok(revision) = self.issue(correlation_id) else { return };
+        let runtime = tokio::runtime::Handle::try_current().ok().filter(|_| !text.trim().is_empty());
+        let Some(runtime) = runtime else {
+            self.apply(correlation_id, revision, None, success);
             return;
         };
         if self.in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            self.resolve(correlation_id, None, success);
+            self.apply(correlation_id, revision, None, success);
             return;
         }
         let engine = self.clone();
         runtime.spawn(async move {
-            let _serial = engine.resolution_lock.lock().await;
-            let embedder = engine.embedder.read().unwrap_or_else(|e| e.into_inner()).clone();
-            let embedding = tokio::task::spawn_blocking(move || embedder(&text)).await.ok().flatten();
-            engine.resolve(correlation_id, embedding.as_deref(), success);
+            let embedding = engine.embed(correlation_id, revision, text).await;
+            engine.apply(correlation_id, revision, embedding.as_deref(), success);
             engine.in_flight.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
-    /// Rehydrate the ledger and its statistics from stored rows (oldest
-    /// first). Rows of another namespace or encoder are ignored. Nothing is
-    /// replayed into affect: there is nothing here that could be.
+    /// [`Engine::resolve_text`], awaited: for reconciliation, where outcomes
+    /// are replayed one after another and none may be dropped for load.
+    pub async fn resolve_text_ordered(
+        &self,
+        correlation_id: uuid::Uuid,
+        text: String,
+        success: Option<bool>,
+    ) -> Resolution {
+        let revision = match self.issue(correlation_id) {
+            Ok(revision) => revision,
+            Err(unresolved) => return unresolved,
+        };
+        let embedding = if text.trim().is_empty() { None } else { self.embed(correlation_id, revision, text).await };
+        self.apply(correlation_id, revision, embedding.as_deref(), success)
+    }
+
+    /// Rehydrate the ledger and its statistics from stored rows. Rows of
+    /// another namespace or encoder are ignored, both windows are enforced,
+    /// and the statistics are computed from what remains. Nothing is replayed
+    /// into affect: there is nothing here that could be.
     pub fn restore(&self, rows: Vec<Transition>) -> usize {
         if self.mode == JepaMode::Off {
             return 0;
         }
-        let revision = self.model().revision();
+        self.restore_as(self.model().revision(), rows)
+    }
+
+    fn restore_as(&self, revision: i64, rows: Vec<Transition>) -> usize {
         let mut st = self.lock();
         let mut restored = 0;
         for t in rows {
@@ -1874,29 +2290,36 @@ impl Engine {
                 || t.encoder_version != ENCODER_VERSION
                 || t.model_revision != revision
                 || !t.well_formed()
-                || st.position(t.correlation_id).is_some()
+                || st.entries.contains_key(&t.correlation_id)
             {
                 continue;
             }
-            if matches!(t.status, TransitionStatus::Ready | TransitionStatus::Observed) {
-                st.apply(&t);
-            }
-            st.remember_state(t.state());
             st.insert(t);
             restored += 1;
         }
+        st.rebuild_evidence();
         st.counters.restored += restored as u64;
         restored
     }
 
+    /// Executed snapshots as `(id, status, observed_at, success)`, for
+    /// reconciling them against the authoritative outcome record.
+    pub fn executed_snapshots(&self) -> Vec<(uuid::Uuid, TransitionStatus, Option<f64>, Option<bool>)> {
+        let st = self.lock();
+        st.executed
+            .iter()
+            .filter_map(|(_, id)| st.entries.get(id))
+            .map(|t| (t.correlation_id, t.status, t.observed_at, t.success))
+            .collect()
+    }
+
     /// A copy of the snapshot for `correlation_id`, if the ledger holds one.
     pub fn transition(&self, correlation_id: uuid::Uuid) -> Option<Transition> {
-        let st = self.lock();
-        st.position(correlation_id).map(|pos| st.ledger[pos].clone())
+        self.lock().entries.get(&correlation_id).cloned()
     }
 
     pub fn ledger_len(&self) -> usize {
-        self.lock().ledger.len()
+        self.lock().entries.len()
     }
 
     /// Predictor skill, baseline versus predictor MRR, and prediction-error
@@ -1905,9 +2328,16 @@ impl Engine {
         let model = self.model();
         let st = self.lock();
         let mut by_status: HashMap<&'static str, usize> = HashMap::new();
-        for t in &st.ledger {
+        for t in st.entries.values() {
             *by_status.entry(t.status.as_str()).or_insert(0) += 1;
         }
+        let durability = if self.store.get().is_none() {
+            "memory"
+        } else if self.is_degraded() {
+            "degraded"
+        } else {
+            "durable"
+        };
         let n = st.residuals.len();
         let (mut model_sq, mut baseline_sq, mut model_sum, mut baseline_sum) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for r in &st.residuals {
@@ -1934,10 +2364,45 @@ impl Engine {
             })
             .collect();
         let walks = st.counters.walks_observed;
+        let residuals = serde_json::json!({
+            "n": n,
+            "mean_prediction_error": average(model_sum),
+            "mean_baseline_error": average(baseline_sum),
+            // 1 − MSE(model) / MSE(persistence); positive means the prediction helped.
+            "skill_vs_persistence": if n == 0 || baseline_sq <= 0.0 { None } else { Some(1.0 - model_sq / baseline_sq) },
+            "recent": st.residuals.iter().rev().take(10).collect::<Vec<_>>(),
+        });
         serde_json::json!({
             "mode": self.mode,
             "persona_key": self.persona_key,
-            "durable": self.store.get().is_some(),
+            "graph_key": self.graph_key(),
+            "durable": durability == "durable",
+            "durability": durability,
+            // Two separate things are measured here. Neither is an
+            // action-conditioned ridge model: this build does not have one.
+            "scope": {
+                "structural": "graph_edge_prediction",
+                "motor": "persistence_or_action_mean",
+                "action_conditioned_ridge": false,
+            },
+            // Structural prediction: translation/ridge on graph edges (`model.skill`).
+            "structural": {
+                "kind": model.kind(),
+                "active": model.kind() != ModelKind::Copy,
+                "skill": model.skill(),
+            },
+            // Motor instrumentation: what followed delivered commands.
+            "motor": {
+                "predictors": ["persistence", "action_mean"],
+                "action_mean_after": ACTION_MIN_TRANSITIONS,
+                "evidence_window": {
+                    "executed": st.executed.len(),
+                    "executed_cap": LEDGER_CAP,
+                    "pending": st.pending.len(),
+                    "pending_cap": PENDING_CAP,
+                },
+                "residuals": residuals,
+            },
             "model": model.diagnostics(),
             "walks": {
                 "observed": walks,
@@ -1947,18 +2412,11 @@ impl Engine {
                 "last": st.last_walk,
             },
             "transitions": {
-                "ledger": st.ledger.len(),
+                "ledger": st.entries.len(),
                 "by_status": by_status,
                 "counters": st.counters,
             },
-            "residuals": {
-                "n": n,
-                "mean_prediction_error": average(model_sum),
-                "mean_baseline_error": average(baseline_sum),
-                // 1 − MSE(model) / MSE(persistence); positive means the prediction helped.
-                "skill_vs_persistence": if n == 0 || baseline_sq <= 0.0 { None } else { Some(1.0 - model_sq / baseline_sq) },
-                "recent": st.residuals.iter().rev().take(10).collect::<Vec<_>>(),
-            },
+            "residuals": residuals,
             "actions": actions,
         })
     }
@@ -1970,11 +2428,46 @@ impl Engine {
 
 static ENGINE: OnceLock<Option<Arc<Engine>>> = OnceLock::new();
 
-/// Install the process-wide engine (once, from `api::serve`). `None` when off.
-pub fn install(mode: JepaMode, persona_key: &str) -> Option<Arc<Engine>> {
-    ENGINE
+/// A second `install` asked for something other than what is installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallConflict {
+    pub installed_mode: JepaMode,
+    pub installed_persona_key: Option<String>,
+}
+
+impl std::fmt::Display for InstallConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a latent predictor is already installed for this process (mode {}, namespace {:?})",
+            self.installed_mode.as_str(),
+            self.installed_persona_key
+        )
+    }
+}
+
+impl std::error::Error for InstallConflict {}
+
+/// Install the process-wide engine (once, from `api::serve`). `Ok(None)` when
+/// off. The engine is bound to one mode and one namespace for the life of the
+/// process: asking again for the same is harmless, asking for another is an
+/// error rather than a silent reuse of the first.
+pub fn install(mode: JepaMode, persona_key: &str) -> Result<Option<Arc<Engine>>, InstallConflict> {
+    let installed = ENGINE
         .get_or_init(|| (mode != JepaMode::Off).then(|| Arc::new(Engine::new(mode, persona_key))))
-        .clone()
+        .clone();
+    let compatible = match &installed {
+        Some(engine) => engine.mode() == mode && engine.persona_key() == persona_key,
+        None => mode == JepaMode::Off,
+    };
+    if compatible {
+        Ok(installed)
+    } else {
+        Err(InstallConflict {
+            installed_mode: installed.as_ref().map(|e| e.mode()).unwrap_or(JepaMode::Off),
+            installed_persona_key: installed.as_ref().map(|e| e.persona_key().to_string()),
+        })
+    }
 }
 
 pub fn engine() -> Option<Arc<Engine>> {
@@ -2028,13 +2521,22 @@ pub fn on_rejected(correlation_id: uuid::Uuid) {
 }
 
 /// Motor gate: a verified outcome was durably stored. Returns immediately.
+///
+/// The caller holds the motor gate's outcome writer, so calls arrive in the
+/// order the callbacks were durably stored; the revision is taken before this
+/// returns.
 pub fn on_outcome(callback: &crate::motor::MotorOutcome) {
     if let Some(e) = engine() {
-        let text = match callback.lesson.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
-            Some(lesson) => format!("{}\n{}", callback.outcome, lesson),
-            None => callback.outcome.clone(),
-        };
+        let text = outcome_text(&callback.outcome, callback.lesson.as_deref());
         e.resolve_text(callback.correlation_id, text, callback.success);
+    }
+}
+
+/// The text of an outcome that gets embedded as the observation.
+pub fn outcome_text(outcome: &str, lesson: Option<&str>) -> String {
+    match lesson.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(lesson) => format!("{outcome}\n{lesson}"),
+        None => outcome.to_string(),
     }
 }
 

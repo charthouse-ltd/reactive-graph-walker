@@ -199,11 +199,20 @@ fn structured_graph_shows_skill_over_the_cosine_baseline() {
     let (model, _) = structured();
     let skill = model.skill();
     assert!(skill.skilled, "expected skill, got {skill:?}");
-    assert_eq!(skill.reason, "beats_cosine_baseline");
+    assert_eq!(skill.reason, "beats_all_baselines");
     assert_eq!(skill.nodes, CHAINS * 3);
     assert_eq!(skill.edges, CHAINS * 3);
     assert_eq!(skill.queries, CHAINS * 3 * 2);
+    // Coverage is reported: every edge was held out, against every node.
+    assert_eq!(skill.evaluated_edges, CHAINS * 3);
+    assert_eq!(skill.ranked_candidates, CHAINS * 3);
     assert!(skill.predictor_mrr >= skill.baseline_mrr * GATE_RELATIVE_MARGIN);
+    // The strongest control is the one reported, and the matched-metric
+    // control (L2 persistence) is among those beaten.
+    assert!(skill.baseline_mrr >= skill.baseline_mrr_latent_l2);
+    assert!(skill.baseline_mrr >= skill.baseline_mrr_raw_cosine);
+    assert!(skill.baseline_mrr >= skill.baseline_mrr_latent_cosine);
+    assert!(skill.predictor_mrr >= skill.baseline_mrr_latent_l2 * GATE_RELATIVE_MARGIN);
     assert!(skill.predictor_mrr > 0.8, "predictor MRR {}", skill.predictor_mrr);
     assert!(skill.baseline_mrr < 0.7, "baseline MRR {}", skill.baseline_mrr);
     assert!(skill.mean_rr_gain >= GATE_Z * skill.gain_stderr);
@@ -250,7 +259,7 @@ fn cosine_baseline_wins_on_a_similarity_graph_and_the_model_becomes_a_no_op() {
     assert!(skill.queries >= GATE_MIN_QUERIES);
     assert!(skill.baseline_mrr > 0.95, "cosine should rank the twin first: {skill:?}");
     assert!(!skill.skilled);
-    assert_eq!(skill.reason, "no_skill_over_cosine_baseline");
+    assert_eq!(skill.reason, "no_skill_over_baselines");
     assert_eq!(model.kind(), ModelKind::Copy);
 
     // Gated means inert: the prediction is the input, nothing is rolled out,
@@ -284,6 +293,53 @@ fn noisy_graphs_do_not_pass_the_gate() {
         }
     }
     assert!(passed <= 1, "{passed} of 10 noise graphs passed the gate");
+}
+
+/// The review's counterexample. Twenty one-dimensional embeddings in ten
+/// pairs `(10, 11), (20, 21), … (100, 101)`, each pair joined by one edge of
+/// its own type. Holding an edge out removes every observation of its
+/// relation, so translation predicts a displacement of exactly zero. Ranked
+/// by L2 it still finds the partner first (MRR 1.0) while both cosine
+/// rankings sit near chance: against cosine controls alone, a predictor that
+/// learned nothing would pass. Against persistence under its own metric it
+/// gains nothing, and the gate stays closed.
+#[test]
+fn zero_displacement_predictor_cannot_pass_the_gate() {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for pair in 0..10 {
+        let id = (pair * 2) as i32 + 1;
+        let value = (pair as f32 + 1.0) * 10.0;
+        nodes.push(NodeInput { id, domain: "line".into(), embedding: vec![value] });
+        nodes.push(NodeInput { id: id + 1, domain: "line".into(), embedding: vec![value + 1.0] });
+        edges.push(EdgeInput { source: id, target: id + 1, edge_type: format!("pair_{pair}") });
+    }
+    let model = Model::fit(&nodes, &edges, None);
+    let skill = model.skill();
+    assert!(model.is_fitted());
+    assert_eq!((skill.nodes, skill.edges, skill.relations), (20, 10, 20));
+    assert_eq!(skill.queries, 20, "{skill:?}");
+    assert!(skill.nodes >= GATE_MIN_NODES && skill.queries >= GATE_MIN_QUERIES, "enough evidence to be judged");
+
+    // The numbers of the counterexample.
+    assert!((skill.baseline_mrr_raw_cosine - 0.10).abs() < 1e-6, "{skill:?}");
+    assert!((skill.baseline_mrr_latent_cosine - 0.20).abs() < 0.02, "{skill:?}");
+    assert_eq!(skill.translation_mrr, 1.0, "{skill:?}");
+    // The old gate saw only the cosine controls, and would have opened:
+    // a large margin with no variance at all.
+    let cosine_only = skill.baseline_mrr_raw_cosine.max(skill.baseline_mrr_latent_cosine);
+    assert!(skill.translation_mrr >= cosine_only * GATE_RELATIVE_MARGIN * 4.0);
+
+    // The matched-metric control scores exactly what the zero-displacement
+    // predictor scores, so there is no gain to claim.
+    assert_eq!(skill.baseline_mrr_latent_l2, 1.0, "{skill:?}");
+    assert_eq!(skill.baseline_mrr, 1.0);
+    assert!(skill.mean_rr_gain <= 0.0, "{skill:?}");
+    assert!(!skill.skilled, "a predictor that learned nothing must not be declared skilled: {skill:?}");
+    assert_eq!(skill.reason, "no_skill_over_baselines");
+    assert_eq!(model.kind(), ModelKind::Copy);
+    let z = model.latent(1).unwrap();
+    assert_eq!(model.predict(&z, 0), z, "gated: the prediction is the input");
 }
 
 #[test]
@@ -824,6 +880,531 @@ async fn outcome_text_is_embedded_off_the_callers_path() {
     engine.resolve_text(failed, "unreadable".into(), Some(false));
     until(|| engine.transition(failed).unwrap().status == TransitionStatus::Observed).await;
     assert_eq!(engine.transition(failed).unwrap().success, Some(false));
+}
+
+// ── Callback ordering ──
+
+/// An embedder whose calls block until the test opens the gate (by sending,
+/// or by dropping the sender). Reports how many calls have entered.
+fn gated_embedder(
+    answers: Vec<(&'static str, Vec<f32>)>,
+) -> (Embedder, std::sync::mpsc::Sender<()>, Arc<AtomicUsize>) {
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = StdMutex::new(gate);
+    let entered = Arc::new(AtomicUsize::new(0));
+    let counter = entered.clone();
+    let embedder: Embedder = Arc::new(move |text: &str| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        if text.starts_with("original") {
+            // Blocks until the gate opens; a dropped sender opens it for good.
+            let _ = gate.lock().unwrap().recv();
+        }
+        answers.iter().find(|(prefix, _)| text.starts_with(prefix)).map(|(_, e)| e.clone())
+    });
+    (embedder, open, entered)
+}
+
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..2000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("not reached in time: {what}");
+}
+
+#[tokio::test]
+async fn slow_original_embedding_cannot_overwrite_a_later_correction() {
+    let (model, nodes) = structured();
+    let engine = Arc::new(observing("alpha", &model));
+    let (embedder, open, entered) =
+        gated_embedder(vec![("original", nodes[1].embedding.clone()), ("corrected", nodes[2].embedding.clone())]);
+    engine.set_embedder(embedder);
+    let id = decide(&engine, 0, "search", Delivery::Sent);
+
+    // The original callback reports success; its embedding is slow.
+    engine.resolve_text(id, "original: it worked".into(), Some(true));
+    eventually("the original embedding is running", || entered.load(Ordering::SeqCst) == 1).await;
+    // A correction arrives while it is still running.
+    engine.resolve_text(id, "corrected: it did not".into(), Some(false));
+    assert_eq!(engine.transition(id).unwrap().status, TransitionStatus::Sent, "nothing is applied yet");
+
+    // The slow one finishes first; it is stale and must change nothing.
+    open.send(()).unwrap();
+    eventually("the correction is applied", || engine.transition(id).unwrap().outcome_revision == 2).await;
+    eventually("the stale callback is dropped", || engine.counters().outcomes_superseded == 1).await;
+
+    let t = engine.transition(id).unwrap();
+    assert_eq!(t.success, Some(false), "the latest authoritative callback wins");
+    assert_eq!(t.status, TransitionStatus::Ready);
+    assert_eq!(t.observed_next, Some(model.latent(c(0)).unwrap().to_vec()));
+    assert_eq!(t.outcome_revision, 2);
+    let diagnostics = engine.diagnostics();
+    assert_eq!(diagnostics["actions"]["search"]["successes"], 0, "JEPA must not learn the reversed outcome");
+    assert_eq!(diagnostics["actions"]["search"]["scored"], 1);
+    assert_eq!(diagnostics["residuals"]["n"], 1);
+    let counters = engine.counters();
+    assert_eq!((counters.outcomes_resolved, counters.outcomes_repeated), (1, 0));
+}
+
+#[tokio::test]
+async fn correction_at_saturation_is_not_overwritten_by_older_embeddings() {
+    let (model, nodes) = structured();
+    let engine = Arc::new(observing("alpha", &model));
+    let (embedder, open, entered) = gated_embedder(vec![("original", nodes[1].embedding.clone())]);
+    engine.set_embedder(embedder);
+    // Fill every in-flight slot: the original callback of one snapshot is
+    // being embedded (slowly), the callbacks of seven others wait behind it.
+    let ids: Vec<Uuid> = (0..MAX_IN_FLIGHT).map(|k| decide(&engine, k, "search", Delivery::Sent)).collect();
+    let id = ids[0];
+    for (i, other) in ids.iter().enumerate() {
+        engine.resolve_text(*other, format!("original {i}"), Some(true));
+    }
+    eventually("the original embedding is running", || entered.load(Ordering::SeqCst) == 1).await;
+    assert!(ids.iter().all(|i| engine.transition(*i).unwrap().status == TransitionStatus::Sent));
+
+    // Saturated: the correction is recorded at once, without an observation,
+    // under the next revision. It does not bypass the ordering.
+    engine.resolve_text(id, "corrected: it failed".into(), Some(false));
+    let corrected = engine.transition(id).unwrap();
+    assert_eq!(corrected.status, TransitionStatus::Observed);
+    assert_eq!(corrected.success, Some(false));
+    assert_eq!(corrected.outcome_revision, 2);
+    assert_eq!(entered.load(Ordering::SeqCst), 1, "the correction was not embedded");
+
+    // The original embedding now completes, after the correction.
+    drop(open);
+    eventually("the stale original is dropped", || engine.counters().outcomes_superseded == 1).await;
+    eventually("the other snapshots resolve", || {
+        ids[1..].iter().all(|i| engine.transition(*i).unwrap().status == TransitionStatus::Ready)
+    })
+    .await;
+    let t = engine.transition(id).unwrap();
+    assert_eq!(t.success, Some(false), "an older embedding overwrote the correction");
+    assert_eq!(t.status, TransitionStatus::Observed);
+    assert_eq!(t.outcome_revision, 2, "a stale callback must not take a higher revision");
+    assert_eq!(t.lifecycle_revision, corrected.lifecycle_revision, "the stale callback changed nothing");
+    let diagnostics = engine.diagnostics();
+    assert_eq!(diagnostics["actions"]["search"]["successes"], MAX_IN_FLIGHT as u64 - 1);
+    assert_eq!(diagnostics["actions"]["search"]["scored"], MAX_IN_FLIGHT as u64);
+    assert_eq!(diagnostics["residuals"]["n"], MAX_IN_FLIGHT as u64 - 1);
+
+    // The slots are free again and a later callback resolves normally.
+    engine.set_embedder(Arc::new({
+        let observation = nodes[2].embedding.clone();
+        move |_text: &str| Some(observation.clone())
+    }));
+    engine.resolve_text(id, "final".into(), Some(true));
+    eventually("a later callback still resolves", || engine.transition(id).unwrap().status == TransitionStatus::Ready).await;
+    assert_eq!(engine.transition(id).unwrap().outcome_revision, 3);
+}
+
+#[test]
+fn lifecycle_revisions_only_grow_and_stale_tickets_are_refused() {
+    let (model, nodes) = structured();
+    let engine = observing("alpha", &model);
+    let store = Arc::new(Recording(StdMutex::new(Vec::new())));
+    engine.attach_store(store.clone());
+
+    let direct = decide(&engine, 0, "search", Delivery::Sent);
+    engine.resolve(direct, Some(nodes[1].embedding.as_slice()), Some(true));
+    engine.resolve(direct, Some(nodes[2].embedding.as_slice()), Some(false));
+    let proposed = decide(&engine, 1, "journal", Delivery::Queued);
+    engine.mark_sent(proposed);
+    let rejected = decide(&engine, 2, "explore", Delivery::Queued);
+    engine.mark_excluded(rejected);
+
+    // Every change of a snapshot is one step forward, including decided → sent.
+    let saved = store.0.lock().unwrap().clone();
+    let steps = |id: Uuid| -> Vec<(TransitionStatus, i64)> {
+        saved.iter().filter(|t| t.correlation_id == id).map(|t| (t.status, t.lifecycle_revision)).collect()
+    };
+    assert_eq!(
+        steps(direct),
+        vec![(TransitionStatus::Sent, 1), (TransitionStatus::Ready, 2), (TransitionStatus::Ready, 3)]
+    );
+    assert_eq!(steps(proposed), vec![(TransitionStatus::Decided, 1), (TransitionStatus::Sent, 2)]);
+    assert_eq!(steps(rejected), vec![(TransitionStatus::Decided, 1), (TransitionStatus::Excluded, 2)]);
+    assert!(saved.iter().all(|t| t.well_formed()));
+
+    // Two callbacks issued in order; the older one is applied last and refused.
+    let older = engine.issue(direct).unwrap();
+    let newer = engine.issue(direct).unwrap();
+    assert_eq!((older, newer), (3, 4));
+    assert!(matches!(
+        engine.apply(direct, newer, Some(nodes[1].embedding.as_slice()), Some(true)),
+        Resolution::Resolved { revision: 4, .. }
+    ));
+    assert_eq!(engine.apply(direct, older, Some(nodes[2].embedding.as_slice()), Some(false)), Resolution::Superseded);
+    let t = engine.transition(direct).unwrap();
+    assert_eq!((t.outcome_revision, t.success), (4, Some(true)));
+    assert_eq!(t.observed_next, Some(model.latent(b(0)).unwrap().to_vec()));
+    assert_eq!(store.0.lock().unwrap().len(), saved.len() + 1, "a refused callback writes nothing");
+}
+
+// ── Boot, restore and the evidence window ──
+
+#[test]
+fn decisions_during_boot_are_neither_lost_silently_nor_reordered() {
+    let (model, nodes) = structured();
+
+    // An earlier process left three snapshots behind.
+    let earlier = observing("alpha", &model);
+    let earlier_store = Arc::new(Recording(StdMutex::new(Vec::new())));
+    earlier.attach_store(earlier_store.clone());
+    let old: Vec<Uuid> = (0..3).map(|k| decide(&earlier, k, "search", Delivery::Sent)).collect();
+    earlier.resolve(old[0], Some(nodes[1].embedding.as_slice()), Some(true));
+    let rows: Vec<Transition> = old.iter().map(|id| earlier.transition(*id).unwrap()).collect();
+
+    // This process is still fitting and restoring: the model is not published.
+    let engine = Engine::new(JepaMode::Observe, "alpha");
+    let store = Arc::new(Recording(StdMutex::new(Vec::new())));
+    assert!(engine.capture(Uuid::new_v4(), "search", "alpha", &[a(5)], None, None).is_none());
+    assert!(engine.observe_walk(&[a(0), b(0)]).is_none());
+    assert_eq!(engine.counters().decisions_before_ready, 1, "a decision that cannot be recorded is counted");
+    assert_eq!(engine.counters().decisions_captured, 0);
+    assert_eq!(engine.ledger_len(), 0);
+    assert_eq!(engine.diagnostics()["durability"], "memory");
+
+    // Boot: history first, then storage, then the model.
+    assert_eq!(engine.boot(model.clone(), rows.clone(), Some(store.clone())), 3);
+    assert!(engine.model().is_fitted());
+    assert_eq!(engine.diagnostics()["durability"], "durable");
+    assert!(store.0.lock().unwrap().is_empty(), "restoring writes nothing");
+
+    // The first decision after boot is persisted, and sees the restored
+    // snapshots as its past, in their own order.
+    let live = decide(&engine, 5, "search", Delivery::Sent);
+    let live = engine.transition(live).unwrap();
+    assert_eq!(store.0.lock().unwrap().len(), 1, "no decision is captured without being persisted");
+    assert_eq!(live.history_len, 3);
+    assert_eq!(&live.state_history[..LATENT_DIM], rows[1].state());
+    assert_eq!(&live.state_history[LATENT_DIM..2 * LATENT_DIM], rows[2].state());
+    assert!(rows.iter().all(|r| r.decision_at < live.decision_at));
+
+    // Rows restored late (older than what is already there) take their place
+    // in decision order; they never become "the most recent decision".
+    let late = Engine::new(JepaMode::Observe, "alpha");
+    late.publish(model.clone());
+    let first = decide(&late, 6, "search", Delivery::Sent);
+    let second = decide(&late, 7, "search", Delivery::Sent);
+    // The stored rows are much older than anything this process decided.
+    let mut aged = rows.clone();
+    for row in aged.iter_mut() {
+        row.decision_at -= 3600.0;
+    }
+    assert_eq!(late.restore(aged), 3);
+    let next = decide(&late, 8, "search", Delivery::Sent);
+    let next = late.transition(next).unwrap();
+    assert_eq!(&next.state_history[..LATENT_DIM], late.transition(first).unwrap().state());
+    assert_eq!(&next.state_history[LATENT_DIM..2 * LATENT_DIM], late.transition(second).unwrap().state());
+    assert_eq!(late.diagnostics()["residuals"]["n"], 1, "restored evidence still counts");
+}
+
+/// What a predictor would say next, and the statistics behind it.
+fn fingerprint(engine: &Engine) -> (serde_json::Value, Vec<(String, Vec<f32>)>) {
+    let diagnostics = engine.diagnostics();
+    let statistics = serde_json::json!({
+        "actions": diagnostics["actions"],
+        "residuals": diagnostics["residuals"],
+        "window": diagnostics["motor"]["evidence_window"],
+        "by_status": diagnostics["transitions"]["by_status"],
+    });
+    let mut predictions = Vec::new();
+    for action in ["search", "explore", "journal"] {
+        let pending = engine.capture(Uuid::new_v4(), action, "alpha", &[a(3), b(3)], None, None).unwrap();
+        let t = pending.transition();
+        predictions.push((t.predictor.clone(), t.predicted_next.clone()));
+        predictions.push(("history".into(), t.state_history.clone()));
+    }
+    (statistics, predictions)
+}
+
+#[test]
+fn evidence_window_is_bounded_and_reproduced_exactly_after_restart() {
+    let (model, nodes) = structured();
+    let engine = observing("alpha", &model);
+    let store = Arc::new(Recording(StdMutex::new(Vec::new())));
+    engine.attach_store(store.clone());
+
+    // More executed decisions than the window holds, with enough exclusions
+    // in between to overflow their own window too, and corrections throughout.
+    let executed = LEDGER_CAP + 260;
+    let mut ids = Vec::with_capacity(executed);
+    let mut excluded = 0;
+    for i in 0..executed {
+        let k = i % CHAINS;
+        let action = if i % 3 == 0 { "explore" } else { "search" };
+        let id = decide(&engine, k, action, Delivery::Sent);
+        ids.push(id);
+        let target = if action == "explore" { k * 3 + 1 } else { k * 3 + 2 };
+        let success = match i % 5 {
+            0 => None,
+            1 | 2 => Some(false),
+            _ => Some(true),
+        };
+        if i % 11 != 0 {
+            engine.resolve(id, Some(nodes[target].embedding.as_slice()), success);
+        }
+        if i % 3 != 1 {
+            decide(&engine, k, "journal", if i % 2 == 0 { Delivery::NotExecuted } else { Delivery::Queued });
+            excluded += 1;
+        }
+        // A correction of a recent outcome: another target, the flag reversed.
+        if i % 17 == 0 && i >= 4 {
+            let earlier = ids[i - 4];
+            engine.resolve(earlier, Some(nodes[k * 3].embedding.as_slice()), Some(i % 2 == 0));
+        }
+    }
+    assert!(excluded > PENDING_CAP, "the exclusions overflow their window: {excluded}");
+
+    // Both windows are bounded, and exclusions cost no executed sample.
+    let diagnostics = engine.diagnostics();
+    assert_eq!(diagnostics["motor"]["evidence_window"]["executed"], LEDGER_CAP);
+    assert_eq!(diagnostics["motor"]["evidence_window"]["pending"], PENDING_CAP);
+    assert_eq!(engine.ledger_len(), LEDGER_CAP + PENDING_CAP);
+    assert_eq!(engine.counters().evicted as usize, (executed - LEDGER_CAP) + (excluded - PENDING_CAP));
+    // The statistics cover the window and nothing older.
+    let scored_or_encoded: u64 = diagnostics["actions"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|a| a["encoded_outcomes"].as_u64().unwrap())
+        .sum();
+    let in_window = ids[executed - LEDGER_CAP..]
+        .iter()
+        .filter(|id| engine.transition(**id).unwrap().status == TransitionStatus::Ready)
+        .count() as u64;
+    assert_eq!(scored_or_encoded, in_window, "evicted evidence must leave the statistics");
+    // An evicted snapshot is gone: a late correction for it changes nothing.
+    assert!(engine.transition(ids[0]).is_none());
+    let before = engine.diagnostics()["actions"].clone();
+    assert_eq!(engine.resolve(ids[0], Some(nodes[5].embedding.as_slice()), Some(true)), Resolution::Unmatched);
+    assert_eq!(engine.diagnostics()["actions"], before);
+
+    // Restart from the durable history: the latest row of every snapshot ever
+    // written, in no particular order.
+    let mut latest: HashMap<Uuid, Transition> = HashMap::new();
+    for t in store.0.lock().unwrap().iter() {
+        let newer = latest.get(&t.correlation_id).is_none_or(|old| old.lifecycle_revision < t.lifecycle_revision);
+        if newer {
+            latest.insert(t.correlation_id, t.clone());
+        }
+    }
+    assert_eq!(latest.len(), executed + excluded);
+    let mut rows: Vec<Transition> = latest.into_values().collect();
+    rows.sort_by_key(|t| t.correlation_id);
+    let restarted = Engine::new(JepaMode::Observe, "alpha");
+    assert_eq!(restarted.boot(model.clone(), rows, None), executed + excluded);
+
+    let (live_statistics, live_predictions) = fingerprint(&engine);
+    let (restarted_statistics, restarted_predictions) = fingerprint(&restarted);
+    assert_eq!(restarted_statistics, live_statistics, "a restart must reproduce the action statistics");
+    assert_eq!(restarted_predictions, live_predictions, "a restart must reproduce the predictions");
+    assert!(live_predictions.iter().any(|(rule, _)| rule == "action_mean"));
+    assert_eq!(restarted.ledger_len(), engine.ledger_len());
+}
+
+// ── Isolation of the reactor ──
+
+#[tokio::test]
+async fn slow_embedder_never_stalls_the_reactor_or_the_callers() {
+    const SLOW: std::time::Duration = std::time::Duration::from_millis(300);
+    let (model, nodes) = structured();
+    let engine = Arc::new(observing("alpha", &model));
+    let observation = nodes[1].embedding.clone();
+    engine.set_embedder(Arc::new(move |_text: &str| {
+        std::thread::sleep(SLOW);
+        Some(observation.clone())
+    }));
+
+    // A foreground task on the same (single-threaded) reactor: its longest
+    // pause is how long anything kept the reactor busy.
+    let longest = Arc::new(AtomicUsize::new(0));
+    let beat = longest.clone();
+    let heartbeat = tokio::spawn(async move {
+        let mut last = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let now = std::time::Instant::now();
+            beat.fetch_max((now - last).as_millis() as usize, Ordering::SeqCst);
+            last = now;
+        }
+    });
+
+    // More outcomes than may be in flight at once.
+    let ids: Vec<Uuid> = (0..MAX_IN_FLIGHT + 4).map(|k| decide(&engine, k, "search", Delivery::Sent)).collect();
+    let mut slowest_call = std::time::Duration::ZERO;
+    for id in &ids {
+        let started = std::time::Instant::now();
+        engine.resolve_text(*id, "a long outcome".into(), Some(true));
+        slowest_call = slowest_call.max(started.elapsed());
+    }
+    assert!(slowest_call < SLOW / 3, "the callback path waited on the embedder: {slowest_call:?}");
+    // Past the bound the outcome is recorded at once, without an observation.
+    let immediate = ids.iter().filter(|id| engine.transition(**id).unwrap().status == TransitionStatus::Observed).count();
+    assert_eq!(immediate, 4);
+
+    eventually("every embedded outcome resolves", || {
+        ids.iter().filter(|id| engine.transition(**id).unwrap().status == TransitionStatus::Ready).count() == MAX_IN_FLIGHT
+    })
+    .await;
+    heartbeat.abort();
+    let pause = longest.load(Ordering::SeqCst);
+    assert!(pause < SLOW.as_millis() as usize * 2 / 3, "the reactor was held for {pause} ms by a {SLOW:?} embedding");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_dispatch_hooks_stay_bounded_and_lose_nothing() {
+    const TASKS: usize = 32;
+    const DECISIONS: usize = 16;
+    let (model, _) = structured();
+    let engine = Arc::new(observing("alpha", &model));
+    let store = Arc::new(Recording(StdMutex::new(Vec::new())));
+    engine.attach_store(store.clone());
+
+    let mut tasks = Vec::new();
+    for task in 0..TASKS {
+        let engine = engine.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut slowest = std::time::Duration::ZERO;
+            for i in 0..DECISIONS {
+                let started = std::time::Instant::now();
+                let k = (task + i) % CHAINS;
+                let id = Uuid::new_v4();
+                engine.observe_walk(&[a(k), b(k), c(k)]);
+                let pending = engine.capture(id, "search", "alpha", &[a(k), b(k)], Some([0.0, 0.5, 1.0]), Some("gamma"));
+                engine.finish(pending.expect("captured"), Delivery::Sent);
+                slowest = slowest.max(started.elapsed());
+                tokio::task::yield_now().await;
+            }
+            slowest
+        }));
+    }
+    let mut slowest = std::time::Duration::ZERO;
+    for task in tasks {
+        slowest = slowest.max(task.await.unwrap());
+    }
+    // The hook is a bounded computation plus a non-blocking hand-off: far
+    // below anything that could make a walk miss its admission slot.
+    assert!(slowest < std::time::Duration::from_millis(250), "slowest dispatch hook took {slowest:?}");
+    assert_eq!(engine.ledger_len(), TASKS * DECISIONS);
+    assert_eq!(engine.counters().decisions_captured as usize, TASKS * DECISIONS);
+    let saved = store.0.lock().unwrap();
+    assert_eq!(saved.len(), TASKS * DECISIONS, "every snapshot was handed to the store exactly once");
+    // Decision times are unique, so the window order is total.
+    let times: HashSet<u64> = saved.iter().map(|t| micros(t.decision_at)).collect();
+    assert_eq!(times.len(), TASKS * DECISIONS);
+}
+
+// ── Ownership ──
+
+#[test]
+fn graph_scope_names_what_a_model_was_trained_on() {
+    assert_eq!(GraphScope::from_env_value(None), GraphScope::default());
+    assert_eq!(GraphScope::from_env_value(Some("  ")), GraphScope { persona: None });
+    assert_eq!(GraphScope::from_env_value(Some(" first ")).persona.as_deref(), Some("first"));
+    assert_eq!(GraphScope::default().label(), "all");
+    assert_ne!(
+        GraphScope::from_env_value(Some("first")).label(),
+        GraphScope::from_env_value(Some("second")).label()
+    );
+
+    // A model is identified by the content of its encoder, not by when it was fitted.
+    let (first_nodes, first_edges) = synthetic_graph(7, CHAINS, DIM);
+    let (second_nodes, second_edges) = synthetic_graph(8, CHAINS, DIM);
+    let first = Model::fit(&first_nodes, &first_edges, None);
+    let again = Model::fit(&first_nodes, &first_edges, None);
+    let second = Model::fit(&second_nodes, &second_edges, None);
+    assert!(first.revision() > 0);
+    assert_eq!(first.revision(), again.revision(), "the same graph gives the same encoder identity");
+    assert_ne!(first.revision(), second.revision(), "two fits made in the same second must not collide");
+    assert_eq!(first.revision(), first.projection().unwrap().fingerprint());
+}
+
+// ── Numerical safety ──
+
+#[test]
+fn extreme_finite_vectors_and_zero_basis_checkpoints_fall_back_safely() {
+    let (model, nodes) = structured();
+    let p = model.projection().unwrap();
+
+    // A checkpoint whose basis is all zero cannot claim a rank, and one
+    // whose rows are not unit vectors is not a projection.
+    let zero = vec![0.0f32; LATENT_DIM * DIM];
+    assert!(Projection::from_parts(DIM, 3, 1, 60, p.mean().to_vec(), zero).is_none());
+    let scaled: Vec<f32> = p.basis().iter().map(|v| v * 3.0).collect();
+    assert!(Projection::from_parts(DIM, p.rank(), 1, 60, p.mean().to_vec(), scaled).is_none());
+    assert!(Projection::from_parts(DIM, p.rank() - 1, 1, 60, p.mean().to_vec(), p.basis().to_vec()).is_none());
+    assert!(Projection::from_parts(DIM, p.rank(), 1, 60, p.mean().to_vec(), p.basis().to_vec()).is_some());
+
+    // The helpers do not overflow on large finite input.
+    let huge = vec![f32::MAX / 2.0; DIM];
+    let opposite = vec![-f32::MAX / 2.0; DIM];
+    assert!(cosine(&huge, &huge).is_finite());
+    assert!((cosine(&huge, &huge) - 1.0).abs() < 1e-4);
+    assert!((cosine(&huge, &opposite) + 1.0).abs() < 1e-4);
+
+    // An extreme observation either projects to something finite or not at all.
+    for extreme in [&huge, &opposite] {
+        if let Some(z) = model.project(extreme) {
+            assert!(z.iter().all(|v| v.is_finite()));
+        }
+    }
+    // Whatever it projects to, the outcome never carries a non-finite residual.
+    let engine = observing("alpha", &model);
+    let id = decide(&engine, 0, "search", Delivery::Sent);
+    for extreme in [&huge, &opposite] {
+        match engine.resolve(id, Some(extreme.as_slice()), Some(true)) {
+            Resolution::Resolved { prediction_error, baseline_error, .. } => {
+                assert!(prediction_error.is_none_or(|e| e.is_finite()));
+                assert!(baseline_error.is_none_or(|e| e.is_finite()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let t = engine.transition(id).unwrap();
+        assert!(t.well_formed(), "{t:?}");
+        assert!(engine.diagnostics()["residuals"]["mean_prediction_error"].as_f64().is_none_or(|e| e.is_finite()));
+    }
+
+    // A graph of extreme embeddings never produces a model with non-finite latents.
+    let wild: Vec<NodeInput> = (0..12)
+        .map(|i| NodeInput {
+            id: i + 1,
+            domain: "wild".into(),
+            embedding: (0..DIM).map(|d| if (d + i as usize) % 2 == 0 { f32::MAX / 2.0 } else { -f32::MAX / 2.0 }).collect(),
+        })
+        .collect();
+    let edges: Vec<EdgeInput> =
+        (1..12).map(|i| EdgeInput { source: i, target: i + 1, edge_type: "next".into() }).collect();
+    let fitted = Model::fit(&wild, &edges, None);
+    for node in &wild {
+        if let Some(z) = fitted.latent(node.id) {
+            assert!(z.iter().all(|v| v.is_finite()));
+            assert!(fitted.predict(&z, 0).iter().all(|v| v.is_finite()));
+        }
+    }
+    assert!(fitted.skill().baseline_mrr.is_finite() && fitted.skill().predictor_mrr.is_finite());
+
+    // Rows that are not consistent with their status are not restored.
+    let sent = decide(&engine, 1, "search", Delivery::Sent);
+    let mut row = engine.transition(sent).unwrap();
+    assert!(row.well_formed());
+    row.prediction_error = Some(f32::NAN);
+    assert!(!row.well_formed());
+    row.prediction_error = None;
+    row.surprise = Some(7.0);
+    assert!(!row.well_formed());
+    row.surprise = None;
+    row.affect = Some(vec![0.0; 5]);
+    assert!(!row.well_formed());
+    row.affect = None;
+    row.status = TransitionStatus::Ready;
+    assert!(!row.well_formed(), "ready without an observation");
+    let fresh = Engine::new(JepaMode::Observe, "alpha");
+    assert_eq!(fresh.boot(model.clone(), vec![row], None), 0);
+    let _ = nodes;
 }
 
 // ── Microbenchmark ──

@@ -79,6 +79,43 @@ pub fn embed_text_traced(text: &str, use_cache: bool) -> anyhow::Result<(Vec<f32
     Ok((embedding, false))
 }
 
+/// How often, and how far apart, a background caller looks for an idle model.
+const BACKGROUND_ATTEMPTS: usize = 40;
+const BACKGROUND_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// [`embed_text`] for optional background work. It never queues on the model:
+/// while a foreground caller holds it, this backs off and looks again, and
+/// gives up (`None`) after about a second. So background work adds no waiting
+/// line in front of request handlers; the most it can cost one is the single
+/// inference it has already started. Blocking: call it from a blocking thread.
+pub fn embed_text_background(text: &str) -> Option<Vec<f32>> {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(cached) = EMBED_CACHE.get(&key) {
+        return Some(cached.clone());
+    }
+    for _ in 0..BACKGROUND_ATTEMPTS {
+        let mut lock = match EMBEDDER.try_lock() {
+            Ok(lock) => lock,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(BACKGROUND_BACKOFF);
+                continue;
+            }
+        };
+        let model = lock.as_mut()?;
+        let embedding = model.embed(vec![text], None).ok()?.into_iter().next()?;
+        drop(lock);
+        if EMBED_CACHE.len() > 1024 {
+            EMBED_CACHE.clear();
+        }
+        EMBED_CACHE.insert(key, embedding.clone());
+        return Some(embedding);
+    }
+    None
+}
+
 /// Embed multiple texts at once (batch processing)
 pub fn embed_batch(texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
     let mut lock = EMBEDDER.lock().unwrap_or_else(|e| e.into_inner());

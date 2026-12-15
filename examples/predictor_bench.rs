@@ -2,6 +2,13 @@
 //! 3-step beam rollout, on synthetic graphs of three sizes. Pure Rust, no
 //! database, no embedding model.
 //!
+//! What is timed is the structural predictor (translation and ridge over
+//! graph edges). It is not an action-conditioned model, and this benchmark
+//! says nothing about reactor or database isolation: those are covered by
+//! tests (`slow_embedder_never_stalls_the_reactor_or_the_callers`,
+//! `concurrent_dispatch_hooks_stay_bounded_and_lose_nothing`, and the
+//! saturated-pool test in `tests/predictor_sidecar.rs`).
+//!
 //! Run:
 //!   cargo run --release --example predictor_bench
 //!
@@ -45,8 +52,11 @@ fn main() {
         let fit_ms = started.elapsed().as_secs_f64() * 1000.0;
         let skill = model.skill();
         println!(
-            "\n{} nodes, {} edges: fit {:.1} ms | baseline MRR {:.3} (cosine), predictor MRR {:.3} ({:?}), skilled: {} ({})",
-            skill.nodes, skill.edges, fit_ms, skill.baseline_mrr, skill.predictor_mrr, skill.candidate, skill.skilled, skill.reason,
+            "\n{} nodes, {} edges: fit {:.1} ms | controls: raw cosine {:.3}, latent cosine {:.3}, latent L2 persistence {:.3} | \
+             structural predictor MRR {:.3} ({:?}) on {} held-out edges x {} candidates, skilled: {} ({})",
+            skill.nodes, skill.edges, fit_ms, skill.baseline_mrr_raw_cosine, skill.baseline_mrr_latent_cosine,
+            skill.baseline_mrr_latent_l2, skill.predictor_mrr, skill.candidate, skill.evaluated_edges,
+            skill.ranked_candidates, skill.skilled, skill.reason,
         );
 
         let starts: Vec<Latent> = (0..chains).filter_map(|k| model.latent((k * 3) as i32 + 1)).collect();

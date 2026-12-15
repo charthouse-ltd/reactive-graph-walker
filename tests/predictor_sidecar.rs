@@ -12,8 +12,8 @@ use rgw::{
     api::{AppState, app_router},
     core::SelfModel,
     db,
-    motor::{DispatchOutcome, MotorCommand, MotorGate, MotorMode, ProposalStatus},
-    predictor::{self, Delivery, Engine, JepaMode, Model, Resolution, TransitionStatus},
+    motor::{DispatchOutcome, MotorCommand, MotorGate, MotorMode, MotorOutcome, ProposalStatus},
+    predictor::{self, Delivery, Engine, GraphScope, JepaMode, Model, Resolution, Transition, TransitionStatus},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -71,8 +71,15 @@ async fn sidecar_is_additive_idempotent_isolated_and_survives_restart() -> anyho
     db::schema_ready(&pool).await?;
 
     // One batched load brings every node with its embedding, and every edge.
-    let (nodes, edges) = db::predictor_graph(&pool, db::PREDICTOR_MAX_NODES, db::PREDICTOR_MAX_EDGES).await?;
+    let everything = GraphScope::default();
+    let (nodes, edges) =
+        db::predictor_graph(&pool, &everything, db::PREDICTOR_MAX_NODES, db::PREDICTOR_MAX_EDGES).await?;
     assert_eq!((nodes.len(), edges.len()), (9, 11));
+    // Paging does not change what is loaded, and the caps are respected.
+    let (few_nodes, few_edges) = db::predictor_graph(&pool, &everything, 4, 5).await?;
+    assert_eq!((few_nodes.len(), few_edges.len()), (4, 5));
+    let graph = db::predictor_graph_key(&pool, &everything).await?;
+    assert!(graph.ends_with("/jepa_sidecar/all"), "{graph}");
     assert!(nodes.iter().all(|n| n.embedding.len() == common::fixture::DIM));
     let model = Model::fit(&nodes, &edges, None);
     assert!(model.is_fitted());
@@ -80,22 +87,33 @@ async fn sidecar_is_additive_idempotent_isolated_and_survives_restart() -> anyho
 
     // The projection checkpoint round-trips; a corrupt newer one is refused.
     let projection = model.projection().unwrap();
-    db::save_projection(&pool, "one", projection).await?;
-    db::save_projection(&pool, "one", projection).await?;
-    let loaded = db::load_projection(&pool, "one").await?.expect("stored projection");
+    db::save_projection(&pool, "one", &graph, projection).await?;
+    db::save_projection(&pool, "one", &graph, projection).await?;
+    let loaded = db::load_projection(&pool, "one", &graph).await?.expect("stored projection");
     assert_eq!(loaded.revision(), projection.revision());
+    assert_eq!(loaded.revision(), loaded.fingerprint(), "the revision is the encoder's content");
     assert_eq!(loaded.basis(), projection.basis());
     assert_eq!(loaded.mean(), projection.mean());
-    assert!(db::load_projection(&pool, "two").await?.is_none(), "checkpoints are per namespace");
+    assert!(db::load_projection(&pool, "two", &graph).await?.is_none(), "checkpoints are per namespace");
+    // A checkpoint belongs to the graph it was fitted on: another graph
+    // identity neither loads it nor may claim its revision.
+    let elsewhere = format!("{graph}-replaced");
+    assert!(db::load_projection(&pool, "one", &elsewhere).await?.is_none(), "checkpoints are per graph");
+    assert!(
+        db::save_projection(&pool, "one", &elsewhere, projection).await.is_err(),
+        "a conflicting row under the same revision is not taken for success"
+    );
     sqlx::query(
         "INSERT INTO rgw_world_models (persona_key, revision, encoder_version, embedding_dim, latent_rank, \
-            fitted_nodes, mean, basis) VALUES ('one', $1, $2, 768, 8, 9, ARRAY[0]::real[], ARRAY[0]::real[])",
+            fitted_nodes, mean, basis, graph_key, created_at) \
+         VALUES ('one', $1, $2, 768, 8, 9, ARRAY[0]::real[], ARRAY[0]::real[], $3, now() + interval '1 second')",
     )
-    .bind(projection.revision() + 1)
+    .bind(projection.revision().wrapping_add(1).max(1))
     .bind(predictor::ENCODER_VERSION)
+    .bind(&graph)
     .execute(&pool)
     .await?;
-    assert!(db::load_projection(&pool, "one").await?.is_none(), "a malformed checkpoint is not used");
+    assert!(db::load_projection(&pool, "one", &graph).await?.is_none(), "a malformed checkpoint is not used");
 
     // Two namespaces record the same correlation id independently.
     let one = observing("one", &model, &pool);
@@ -217,8 +235,9 @@ async fn observed_decision_is_resolved_by_a_verified_callback() -> anyhow::Resul
     let pool = common::fixture::fixture_pool("jepa_router").await?;
 
     // Boot as `api::serve` does in observe mode.
-    let engine = predictor::install(JepaMode::Observe, "router").expect("observe installs an engine");
-    db::start_predictor(pool.clone(), engine.clone()).await?;
+    let engine = predictor::install(JepaMode::Observe, "router")?.expect("observe installs an engine");
+    db::start_predictor(pool.clone(), engine.clone(), GraphScope::default()).await?;
+    assert!(engine.graph_key().is_some_and(|key| key.ends_with("/jepa_router/all")));
     assert!(engine.model().is_fitted());
     assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_models WHERE persona_key = 'router'").await?, 1);
     engine.set_embedder(Arc::new(|_text: &str| -> Option<Vec<f32>> { Some(common::fixture::axis(3)) }));
@@ -307,14 +326,543 @@ async fn observed_decision_is_resolved_by_a_verified_callback() -> anyhow::Resul
 
     // A second boot reuses the stored projection and rehydrates the ledger.
     let rebooted = Arc::new(Engine::new(JepaMode::Observe, "router"));
-    db::start_predictor(pool.clone(), rebooted.clone()).await?;
+    db::start_predictor(pool.clone(), rebooted.clone(), GraphScope::default()).await?;
     assert_eq!(rebooted.model().revision(), engine.model().revision());
+    assert_eq!(rebooted.diagnostics()["durability"], "durable");
+    // Graceful shutdown waits for the writer to finish what it accepted.
+    assert!(engine.drain(std::time::Duration::from_secs(5)).await);
+    assert!(rebooted.drain(std::time::Duration::from_secs(5)).await);
     assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_models WHERE persona_key = 'router'").await?, 1);
     assert_eq!(rebooted.ledger_len(), 1);
     assert_eq!(rebooted.diagnostics()["residuals"]["n"], 1);
     assert_eq!(rebooted.counters().restored, 1);
     assert_eq!(rebooted.counters().outcomes_resolved, 0, "a restart replays nothing");
 
+    server.abort();
+    Ok(())
+}
+
+// ── Regression tests for ordering, recovery, ownership and isolation ──
+
+const MAX_NODES: i64 = db::PREDICTOR_MAX_NODES;
+const MAX_EDGES: i64 = db::PREDICTOR_MAX_EDGES;
+
+/// The fixture graph's model, and its nodes.
+async fn fixture_model(pool: &sqlx::PgPool) -> anyhow::Result<(Model, Vec<predictor::NodeInput>)> {
+    db::ensure_predictor_schema(pool).await?;
+    let (nodes, edges) = db::predictor_graph(pool, &GraphScope::default(), MAX_NODES, MAX_EDGES).await?;
+    let model = Model::fit(&nodes, &edges, None);
+    anyhow::ensure!(model.is_fitted(), "the fixture graph fits");
+    Ok((model, nodes))
+}
+
+fn fixed_embedder(embedding: Vec<f32>) -> predictor::Embedder {
+    Arc::new(move |_text: &str| -> Option<Vec<f32>> { Some(embedding.clone()) })
+}
+
+/// Capture a decision on the fixture walk and enter it as delivered.
+fn decide_sent(engine: &Engine, action: &str) -> (Uuid, Transition) {
+    let id = Uuid::new_v4();
+    let pending = engine.capture(id, action, "alpha", &WALK, Some([0.1, 0.5, 0.9]), None).expect("captured");
+    (id, engine.finish(pending, Delivery::Sent))
+}
+
+#[tokio::test]
+async fn delayed_sent_upsert_cannot_downgrade_a_ready_row() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_monotonic").await?;
+    let (model, nodes) = fixture_model(&pool).await?;
+    let observation = nodes.iter().find(|n| n.id == A3).unwrap().embedding.clone();
+    // No store: this test delivers the writes itself, out of order.
+    let engine = Engine::new(JepaMode::Observe, "mono");
+    engine.publish(model.clone());
+
+    let (id, sent) = decide_sent(&engine, "search");
+    engine.resolve(id, Some(observation.as_slice()), Some(true));
+    let ready = engine.transition(id).unwrap();
+    assert_eq!((sent.status, sent.lifecycle_revision), (TransitionStatus::Sent, 1));
+    assert_eq!((ready.status, ready.lifecycle_revision), (TransitionStatus::Ready, 2));
+
+    // `Ready` reaches the table first; the `Sent` write arrives late.
+    assert!(db::save_world_transition(&pool, &ready).await?, "the first write inserts");
+    assert!(!db::save_world_transition(&pool, &sent).await?, "a delayed earlier state changes nothing");
+    assert_eq!(stored(&pool, "mono", id).await?, Some(("ready".to_string(), 1)));
+    let kept: (bool, Option<f32>, Option<bool>, i64) = sqlx::query_as(
+        "SELECT observed_next IS NOT NULL, prediction_error, success, lifecycle_revision \
+         FROM rgw_world_transitions WHERE persona_key = 'mono' AND correlation_id = $1::uuid",
+    )
+    .bind(id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(kept, (true, ready.prediction_error, Some(true), 2), "the observation and its residual survive");
+    // A replay of the same state is a no-op too.
+    assert!(!db::save_world_transition(&pool, &ready).await?);
+
+    // A correction is newer and moves the row forward.
+    engine.resolve(id, Some(observation.as_slice()), Some(false));
+    let corrected = engine.transition(id).unwrap();
+    assert!(db::save_world_transition(&pool, &corrected).await?);
+    assert_eq!(stored(&pool, "mono", id).await?, Some(("ready".to_string(), 2)));
+    // An older outcome cannot come back, whatever lifecycle it claims
+    // (another process, working from a stale copy)...
+    let mut stale = ready.clone();
+    stale.lifecycle_revision = 99;
+    assert!(!db::save_world_transition(&pool, &stale).await?);
+    // ...and neither can a row written for another encoder.
+    let mut foreign = corrected.clone();
+    foreign.model_revision = foreign.model_revision.wrapping_add(1);
+    foreign.lifecycle_revision = 100;
+    assert!(!db::save_world_transition(&pool, &foreign).await?);
+    let after: (String, i64, Option<bool>, i64, i64) = sqlx::query_as(
+        "SELECT status, outcome_revision, success, lifecycle_revision, model_revision \
+         FROM rgw_world_transitions WHERE persona_key = 'mono' AND correlation_id = $1::uuid",
+    )
+    .bind(id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(after, ("ready".to_string(), 2, Some(false), corrected.lifecycle_revision, model.revision()));
+
+    // The same holds for a proposal: `decided → sent` is a step forward, and
+    // the late `decided` write cannot take it back.
+    let proposal = Uuid::new_v4();
+    let pending = engine.capture(proposal, "journal", "alpha", &WALK, None, None).expect("captured");
+    let decided = engine.finish(pending, Delivery::Queued);
+    let approved = engine.mark_sent(proposal).expect("approved in time");
+    assert!(db::save_world_transition(&pool, &approved).await?);
+    assert!(!db::save_world_transition(&pool, &decided).await?);
+    assert_eq!(stored(&pool, "mono", proposal).await?, Some(("sent".to_string(), 0)));
+
+    // Through the background writer, in the wrong order, the result is the same.
+    let (late, late_sent) = decide_sent(&engine, "explore");
+    engine.resolve(late, Some(observation.as_slice()), Some(true));
+    let late_ready = engine.transition(late).unwrap();
+    let writer = db::PgTransitionStore::new(pool.clone(), &Arc::new(Engine::new(JepaMode::Observe, "mono")));
+    predictor::TransitionStore::save(&writer, &late_ready);
+    predictor::TransitionStore::save(&writer, &late_sent);
+    wait_stored(&pool, "mono", late, "ready", 1).await?;
+    let flushed = predictor::TransitionStore::flush(&writer).expect("the writer takes a flush marker");
+    flushed.await?;
+    assert_eq!(stored(&pool, "mono", late).await?, Some(("ready".to_string(), 1)));
+    assert_eq!(writer.retry_backlog(), 0);
+    Ok(())
+}
+
+async fn record_authoritative_outcome(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    outcome: &str,
+    success: bool,
+    origin: Value,
+    received_at: u64,
+) -> anyhow::Result<()> {
+    // The row the motor gate's outcome writer stores, and nothing else.
+    let detail = json!({
+        "correlation_id": id, "outcome": outcome, "success": success, "lesson": null,
+        "origin": origin, "received_at": received_at, "reflected": true,
+    });
+    sqlx::query(
+        "INSERT INTO rgw_episodes (occurred_at, kind, headline, detail, source_type, source_ref) \
+         VALUES (NOW() AT TIME ZONE 'UTC', 'motor_outcome', $1, $2, 'motor_outcome', $3) \
+         ON CONFLICT (source_type, source_ref) DO UPDATE SET \
+            occurred_at = EXCLUDED.occurred_at, headline = EXCLUDED.headline, detail = EXCLUDED.detail",
+    )
+    .bind(outcome)
+    .bind(detail.to_string())
+    .bind(id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A process start: a fresh engine, booted from the database.
+async fn boot(pool: &sqlx::PgPool, key: &str) -> anyhow::Result<Arc<Engine>> {
+    let engine = Arc::new(Engine::new(JepaMode::Observe, key));
+    engine.set_embedder(fixed_embedder(common::fixture::axis(3)));
+    db::start_predictor(pool.clone(), engine.clone(), GraphScope::default()).await?;
+    anyhow::ensure!(engine.model().is_fitted(), "the predictor boots");
+    Ok(engine)
+}
+
+#[tokio::test]
+async fn callback_committed_before_restart_is_reconciled_from_the_authoritative_outcome() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_reconcile").await?;
+    let origin = json!({ "action": "search", "domain": "alpha", "target": "diverger" });
+
+    let first = boot(&pool, "recon").await?;
+    let (id, _) = decide_sent(&first, "search");
+    let (unacknowledged, _) = decide_sent(&first, "search");
+    let (untouched, _) = decide_sent(&first, "search");
+    for snapshot in [id, unacknowledged, untouched] {
+        wait_stored(&pool, "recon", snapshot, "sent", 0).await?;
+    }
+    // The authoritative callback commits, and the process dies before the
+    // sidecar hears of it: the snapshot is still `sent`.
+    record_authoritative_outcome(&pool, id, "found it", true, origin.clone(), unix_now()).await?;
+    // A legacy row without an origin was never an acknowledged callback.
+    record_authoritative_outcome(&pool, unacknowledged, "who sent this", true, Value::Null, unix_now()).await?;
+    assert!(first.drain(std::time::Duration::from_secs(5)).await);
+    drop(first);
+    assert_eq!(stored(&pool, "recon", id).await?, Some(("sent".to_string(), 0)));
+
+    // Restart: the snapshot is resolved from `rgw_episodes`.
+    let second = boot(&pool, "recon").await?;
+    let resolved = second.transition(id).expect("restored");
+    assert_eq!(resolved.status, TransitionStatus::Ready);
+    assert_eq!((resolved.success, resolved.outcome_revision), (Some(true), 1));
+    assert!(resolved.prediction_error.is_some() && resolved.observed_next.is_some());
+    wait_stored(&pool, "recon", id, "ready", 1).await?;
+    assert_eq!(second.counters().outcomes_resolved, 1);
+    assert_eq!(second.transition(unacknowledged).unwrap().status, TransitionStatus::Sent);
+    assert_eq!(second.transition(untouched).unwrap().status, TransitionStatus::Sent, "no outcome, nothing to do");
+    assert!(second.drain(std::time::Duration::from_secs(5)).await);
+    drop(second);
+
+    // A restart with nothing behind reconciles nothing and replays nothing.
+    let third = boot(&pool, "recon").await?;
+    let counters = third.counters();
+    assert_eq!((counters.outcomes_resolved, counters.outcomes_repeated), (0, 0));
+    assert_eq!(counters.restored, 3);
+    assert_eq!(third.transition(id).unwrap().outcome_revision, 1);
+    assert_eq!(third.diagnostics()["residuals"]["n"], 1);
+    drop(third);
+
+    // A correction commits just before the next crash: the sidecar holds a
+    // stale callback revision, and catches up on restart.
+    record_authoritative_outcome(&pool, id, "it did not work after all", false, origin, unix_now() + 10).await?;
+    let fourth = boot(&pool, "recon").await?;
+    let corrected = fourth.transition(id).unwrap();
+    assert_eq!((corrected.success, corrected.outcome_revision), (Some(false), 2));
+    assert_eq!(corrected.status, TransitionStatus::Ready);
+    wait_stored(&pool, "recon", id, "ready", 2).await?;
+    assert_eq!(fourth.diagnostics()["actions"]["search"]["successes"], 0);
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_transitions WHERE persona_key = 'recon'").await?, 3);
+    Ok(())
+}
+
+fn vector_literal(v: &[f32]) -> String {
+    format!("[{}]", v.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(","))
+}
+
+async fn insert_memory(pool: &sqlx::PgPool, id: i32, persona: &str, domain: &str, embedding: &[f32]) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO memory_vectors (id, document, domain, embedding, importance, access_count, doc_id, post_id, title, \
+            mood, persona, location, source_type, published_at, month, word_count, stored_at, last_accessed, valence, \
+            arousal, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4::vector, 3.0, 0, $1::text, 0, '', '', $5, '', 'fixture', '', '', 0, 0, 0, 0, 0.5, NOW(), NOW())",
+    )
+    .bind(id)
+    .bind(format!("memory {id} of {persona}"))
+    .bind(domain)
+    .bind(vector_literal(embedding))
+    .bind(persona)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn insert_edge(pool: &sqlx::PgPool, source: i32, target: i32, edge_type: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO memory_edges (source_id, target_id, edge_type, weight, emotional_charge, traversal_count, \
+            last_traversed, created_at) VALUES ($1, $2, $3, 0.5, 0, 0, NOW(), NOW())",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(edge_type)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_personas_in_one_graph_schema_do_not_share_training() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_personas").await?;
+    db::ensure_predictor_schema(&pool).await?;
+    // One table, two owners. The first owns the fixture graph; the second has
+    // a deliberately different embedding distribution in the same domains.
+    sqlx::query("UPDATE memory_vectors SET persona = 'one'").execute(&pool).await?;
+    for i in 0..12i32 {
+        let embedding = common::fixture::mix(&[(100 + i as usize, 1.0), (100 + ((i + 1) % 12) as usize, 0.4)]);
+        insert_memory(&pool, 200 + i, "two", if i % 2 == 0 { "alpha" } else { "beta" }, &embedding).await?;
+    }
+    for i in 0..12i32 {
+        insert_edge(&pool, 200 + i, 200 + (i + 1) % 12, if i % 3 == 0 { "reinforces" } else { "related" }).await?;
+    }
+    // Edges that cross the boundary belong to neither persona's training set.
+    insert_edge(&pool, HUB, 200, "related").await?;
+    insert_edge(&pool, 205, A1, "related").await?;
+
+    // Without a declared owner a shared table is refused, not trained across.
+    let everything = GraphScope::default();
+    let refused = db::predictor_graph(&pool, &everything, MAX_NODES, MAX_EDGES).await;
+    assert!(matches!(refused, Err(sqlx::Error::Protocol(_))), "a shared graph needs an owner");
+    let unowned = Arc::new(Engine::new(JepaMode::Observe, "nobody"));
+    db::start_predictor(pool.clone(), unowned.clone(), everything.clone()).await?;
+    assert!(!unowned.model().is_fitted(), "no model is fitted across personas");
+    assert!(unowned.capture(Uuid::new_v4(), "search", "alpha", &WALK, None, None).is_none());
+
+    // Each scope sees its own memories and only the edges inside them.
+    let (one, two) = (GraphScope::from_env_value(Some("one")), GraphScope::from_env_value(Some("two")));
+    let (nodes_one, edges_one) = db::predictor_graph(&pool, &one, MAX_NODES, MAX_EDGES).await?;
+    let (nodes_two, edges_two) = db::predictor_graph(&pool, &two, MAX_NODES, MAX_EDGES).await?;
+    assert_eq!((nodes_one.len(), edges_one.len()), (9, 11));
+    assert_eq!((nodes_two.len(), edges_two.len()), (12, 12));
+    assert!(nodes_one.iter().all(|n| n.id < 100) && nodes_two.iter().all(|n| n.id >= 200));
+    assert!(edges_one.iter().all(|e| e.source < 100 && e.target < 100));
+    assert!(edges_two.iter().all(|e| e.source >= 200 && e.target >= 200));
+    let model_one = Model::fit(&nodes_one, &edges_one, None);
+    let model_two = Model::fit(&nodes_two, &edges_two, None);
+    assert_ne!(model_one.revision(), model_two.revision(), "each persona has its own encoder");
+    assert!(model_one.latent(200).is_none() && model_two.latent(HUB).is_none());
+    assert!(model_one.domain_centroid("alpha").is_some() && model_two.domain_centroid("alpha").is_some());
+
+    // Change the second persona's graph: new memories, moved embeddings, new edges.
+    for i in 12..20i32 {
+        let embedding = common::fixture::mix(&[(300 + i as usize, 1.0), (0, 0.9)]);
+        insert_memory(&pool, 200 + i, "two", "alpha", &embedding).await?;
+        insert_edge(&pool, 200 + i, 200, "related").await?;
+    }
+    sqlx::query("UPDATE memory_vectors SET embedding = $1::vector WHERE persona = 'two' AND id < 204")
+        .bind(vector_literal(&common::fixture::axis(0)))
+        .execute(&pool)
+        .await?;
+
+    // The first persona's projection, centroids, skill and predictions are untouched.
+    let (nodes_again, edges_again) = db::predictor_graph(&pool, &one, MAX_NODES, MAX_EDGES).await?;
+    let again = Model::fit(&nodes_again, &edges_again, None);
+    assert_eq!(again.revision(), model_one.revision(), "the encoder did not move");
+    assert_eq!(again.projection().unwrap().basis(), model_one.projection().unwrap().basis());
+    assert_eq!(again.projection().unwrap().mean(), model_one.projection().unwrap().mean());
+    for node in &nodes_one {
+        let (before, after) = (model_one.latent(node.id).unwrap(), again.latent(node.id).unwrap());
+        assert_eq!(before, after, "latent of node {}", node.id);
+        for relation in 0..model_one.relations() {
+            assert_eq!(model_one.predict(&before, relation), again.predict(&after, relation));
+        }
+    }
+    for domain in ["hub", "alpha", "beta", "gamma"] {
+        assert_eq!(again.domain_centroid(domain), model_one.domain_centroid(domain), "centroid of {domain}");
+    }
+    assert_eq!(again.skill().baseline_mrr, model_one.skill().baseline_mrr);
+    assert_eq!(again.skill().predictor_mrr, model_one.skill().predictor_mrr);
+    assert_eq!(again.kind(), model_one.kind());
+    // The second persona's model did change.
+    let (nodes_moved, edges_moved) = db::predictor_graph(&pool, &two, MAX_NODES, MAX_EDGES).await?;
+    assert_eq!(nodes_moved.len(), 20);
+    assert_ne!(Model::fit(&nodes_moved, &edges_moved, None).revision(), model_two.revision());
+
+    // Booted engines are bound to their graph: the checkpoint of one scope is
+    // never loaded for the other, even inside one sidecar namespace.
+    let (key_one, key_two) =
+        (db::predictor_graph_key(&pool, &one).await?, db::predictor_graph_key(&pool, &two).await?);
+    assert_ne!(key_one, key_two);
+    let engine_one = Arc::new(Engine::new(JepaMode::Observe, "shared"));
+    db::start_predictor(pool.clone(), engine_one.clone(), one.clone()).await?;
+    assert_eq!(engine_one.model().revision(), model_one.revision());
+    assert_eq!(engine_one.graph_key(), Some(key_one.as_str()));
+    assert!(db::load_projection(&pool, "shared", &key_one).await?.is_some());
+    assert!(db::load_projection(&pool, "shared", &key_two).await?.is_none());
+    let engine_two = Arc::new(Engine::new(JepaMode::Observe, "shared"));
+    db::start_predictor(pool.clone(), engine_two.clone(), two.clone()).await?;
+    assert_ne!(engine_two.model().revision(), engine_one.model().revision());
+    assert_eq!(engine_two.model().node_count(), 20);
+    // A snapshot of one graph is not restored into a model of the other.
+    let (id, _) = decide_sent(&engine_one, "search");
+    wait_stored(&pool, "shared", id, "sent", 0).await?;
+    let rows = db::recent_world_transitions(&pool, "shared", engine_one.model().revision(), 100).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(engine_two.restore(rows), 0);
+    assert!(db::recent_world_transitions(&pool, "shared", engine_two.model().revision(), 100).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn more_than_the_ledger_cap_restores_identical_statistics_and_predictions() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_window").await?;
+    let (model, nodes) = fixture_model(&pool).await?;
+    let live = Engine::new(JepaMode::Observe, "window");
+    live.publish(model.clone());
+
+    let executed = predictor::LEDGER_CAP + 120;
+    let mut ids = Vec::with_capacity(executed);
+    let mut unexecuted = 0;
+    for i in 0..executed {
+        let action = if i % 3 == 0 { "explore" } else { "search" };
+        let (id, _) = decide_sent(&live, action);
+        ids.push(id);
+        if i % 7 != 0 {
+            let observed = &nodes[i % nodes.len()].embedding;
+            live.resolve(id, Some(observed.as_slice()), [Some(true), Some(false), None][i % 3]);
+        }
+        db::save_world_transition(&pool, &live.transition(id).unwrap()).await?;
+        // Shadowed decisions in between: recorded, never evidence.
+        if i % 5 == 0 {
+            let shadowed = Uuid::new_v4();
+            let pending = live.capture(shadowed, "journal", "alpha", &WALK, None, None).expect("captured");
+            db::save_world_transition(&pool, &live.finish(pending, Delivery::NotExecuted)).await?;
+            unexecuted += 1;
+        }
+        // A correction of a recent outcome.
+        if i % 13 == 0 && i >= 3 {
+            let earlier = ids[i - 3];
+            live.resolve(earlier, Some(nodes[(i + 4) % nodes.len()].embedding.as_slice()), Some(i % 2 == 0));
+            assert!(db::save_world_transition(&pool, &live.transition(earlier).unwrap()).await?);
+        }
+    }
+    // The durable history keeps everything; the window is what gets loaded.
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM rgw_world_transitions WHERE persona_key = 'window'").await?,
+        (executed + unexecuted) as i64
+    );
+    let rows = db::recent_world_transitions(&pool, "window", model.revision(), predictor::LEDGER_CAP as i64).await?;
+    let is_executed =
+        |t: &Transition| matches!(t.status, TransitionStatus::Sent | TransitionStatus::Observed | TransitionStatus::Ready);
+    assert_eq!(rows.iter().filter(|t| is_executed(t)).count(), predictor::LEDGER_CAP, "exclusions cost no executed sample");
+    assert_eq!(rows.iter().filter(|t| !is_executed(t)).count(), unexecuted.min(predictor::PENDING_CAP));
+    assert!(rows.iter().all(|t| t.well_formed()));
+
+    let restarted = Engine::new(JepaMode::Observe, "window");
+    assert_eq!(restarted.boot(model.clone(), rows, None), predictor::LEDGER_CAP + unexecuted.min(predictor::PENDING_CAP));
+    let (now, then) = (live.diagnostics(), restarted.diagnostics());
+    assert_eq!(then["actions"], now["actions"], "action statistics after a restart");
+    assert_eq!(then["residuals"]["n"], now["residuals"]["n"]);
+    assert_eq!(then["motor"]["evidence_window"], now["motor"]["evidence_window"]);
+    assert_eq!(then["transitions"]["by_status"], now["transitions"]["by_status"]);
+    for action in ["search", "explore", "journal"] {
+        let expect = |engine: &Engine| {
+            let pending = engine.capture(Uuid::new_v4(), action, "alpha", &WALK, None, None).expect("captured");
+            let t = pending.transition();
+            (t.predictor.clone(), t.predicted_next.clone(), t.state_history.clone())
+        };
+        assert_eq!(expect(&restarted), expect(&live), "prediction for {action} after a restart");
+    }
+    assert!(live.diagnostics()["actions"]["search"]["encoded_outcomes"].as_u64().is_some_and(|n| n > 0));
+    Ok(())
+}
+
+/// Another pool on a fixture schema, with its own (small) connection limit.
+async fn scoped_pool(schema: &str, connections: u32, acquire: std::time::Duration) -> anyhow::Result<sqlx::PgPool> {
+    let url = std::env::var("DATABASE_URL")?;
+    let schema = schema.to_string();
+    Ok(sqlx::postgres::PgPoolOptions::new()
+        .max_connections(connections)
+        .acquire_timeout(acquire)
+        .after_connect(move |conn, _meta| {
+            let schema = schema.clone();
+            Box::pin(async move {
+                sqlx::query(&format!("SET search_path TO {schema}, public")).execute(&mut *conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?)
+}
+
+#[tokio::test]
+async fn slow_embedder_and_saturated_predictor_pool_leave_the_reactor_and_motor_persistence_responsive()
+-> anyhow::Result<()> {
+    const SLOW: std::time::Duration = std::time::Duration::from_millis(400);
+    // The main pool: the motor gate's. The predictor has one connection of
+    // its own, and something else is sitting on it.
+    let pool = common::fixture::fixture_pool("jepa_isolation").await?;
+    let (model, _) = fixture_model(&pool).await?;
+    let sidecar = scoped_pool("jepa_isolation", 1, std::time::Duration::from_millis(200)).await?;
+    let hog = sidecar.acquire().await?;
+
+    let engine = Arc::new(Engine::new(JepaMode::Observe, "isolated"));
+    let store: Arc<dyn predictor::TransitionStore> = Arc::new(db::PgTransitionStore::new(sidecar.clone(), &engine));
+    assert_eq!(engine.boot(model, Vec::new(), Some(store)), 0);
+    let observation = common::fixture::axis(3);
+    engine.set_embedder(Arc::new(move |_text: &str| -> Option<Vec<f32>> {
+        std::thread::sleep(SLOW);
+        Some(observation.clone())
+    }));
+
+    // Foreground work on the same reactor.
+    let longest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let beat = longest.clone();
+    let heartbeat = tokio::spawn(async move {
+        let mut last = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let now = std::time::Instant::now();
+            beat.fetch_max((now - last).as_millis() as usize, std::sync::atomic::Ordering::SeqCst);
+            last = now;
+        }
+    });
+
+    let gate = MotorGate::new(MotorMode::Live);
+    let (url, server) = backend().await;
+    let self_model = tokio::sync::Mutex::new(SelfModel::new());
+    let mut ids = Vec::new();
+    let (mut slowest_callback, mut slowest_hook) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for i in 0..6 {
+        let cmd = MotorCommand {
+            correlation_id: Uuid::new_v4(),
+            action: "search".into(),
+            domain: "alpha".into(),
+            walker_context: String::new(),
+            expression_seeds: vec![],
+            confidence: 0.8,
+            novelty: 0.5,
+            search_query: None,
+            params: None,
+            audience_id: None,
+        };
+        let id = cmd.correlation_id;
+        let started = std::time::Instant::now();
+        let pending = engine.capture(id, &cmd.action, &cmd.domain, &WALK, None, None).expect("captured");
+        slowest_hook = slowest_hook.max(started.elapsed());
+        let dispatched = gate.dispatch("diverger", &url, cmd).await;
+        assert!(matches!(dispatched, DispatchOutcome::Sent(..)), "live mode sends");
+        let started = std::time::Instant::now();
+        engine.finish(pending, Delivery::from(&dispatched));
+        slowest_hook = slowest_hook.max(started.elapsed());
+
+        // The authoritative callback, through the main pool, inside its budget.
+        let callback =
+            MotorOutcome { correlation_id: id, outcome: format!("done {i}"), success: Some(true), lesson: None };
+        let started = std::time::Instant::now();
+        gate.record_outcome(&pool, &self_model, callback).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        slowest_callback = slowest_callback.max(started.elapsed());
+        // The predictor's own hook returns at once.
+        let started = std::time::Instant::now();
+        engine.resolve_text(id, format!("done {i}"), Some(true));
+        slowest_hook = slowest_hook.max(started.elapsed());
+        ids.push(id);
+    }
+    assert!(slowest_callback < std::time::Duration::from_millis(500), "motor persistence took {slowest_callback:?}");
+    assert!(slowest_hook < std::time::Duration::from_millis(100), "a predictor hook took {slowest_hook:?}");
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_episodes WHERE source_type = 'motor_outcome'").await?, 6);
+
+    // The sidecar cannot write: that is counted, and costs nothing else.
+    for _ in 0..500 {
+        if engine.counters().storage_failures >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(engine.counters().storage_failures >= 1);
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_transitions WHERE persona_key = 'isolated'").await?, 0);
+
+    // The pool frees up: the bounded retry brings every snapshot to its latest state.
+    drop(hog);
+    for id in &ids {
+        for _ in 0..1500 {
+            if stored(&pool, "isolated", *id).await? == Some(("ready".to_string(), 1)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(stored(&pool, "isolated", *id).await?, Some(("ready".to_string(), 1)), "snapshot {id}");
+    }
+    assert_eq!(engine.counters().storage_abandoned, 0);
+    assert!(engine.drain(std::time::Duration::from_secs(5)).await);
+    heartbeat.abort();
+    let pause = longest.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(pause < 250, "the reactor was held for {pause} ms");
     server.abort();
     Ok(())
 }

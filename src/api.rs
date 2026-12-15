@@ -109,8 +109,11 @@ pub async fn serve(
     let jepa_mode = crate::predictor::JepaMode::from_env_value(std::env::var("RGW_JEPA_MODE").ok().as_deref());
     let jepa_key = std::env::var("RGW_JEPA_PERSONA_KEY").ok().filter(|k| !k.trim().is_empty())
         .unwrap_or_else(|| "default".to_string());
-    if let Some(jepa) = crate::predictor::install(jepa_mode, &jepa_key) {
-        db::start_predictor(pool.clone(), jepa);
+    // The predictor gets a small pool of its own, so neither its boot nor its
+    // writes can take a connection the motor gate or a request needs.
+    if let Some(jepa) = crate::predictor::install(jepa_mode, &jepa_key)? {
+        let scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
+        db::start_predictor(db::predictor_pool(&pool), jepa, scope);
     }
     tracing::info!(motor_mode = motor_gate.mode().as_str(), tension_mode = ?crate::tension::mode(),
         seed_mode = ?crate::seeding::seed_mode(), jepa_mode = jepa_mode.as_str(), "Effective graph and motor modes");
@@ -200,6 +203,12 @@ pub async fn serve(
     match db::save_self_model(&state.pool, &sm).await {
         Ok(_) => tracing::info!("[rgw] shutdown: self-model saved ({} signals)", sm.total_signals_processed),
         Err(e) => tracing::error!("[rgw] shutdown: self-model save FAILED: {}", e),
+    }
+    // Let the latent predictor's writer finish what it accepted (no-op when off).
+    if let Some(jepa) = crate::predictor::engine()
+        && !jepa.drain(std::time::Duration::from_secs(2)).await
+    {
+        tracing::warn!("[jepa] shutdown: sidecar writer did not drain in time");
     }
     Ok(())
 }
