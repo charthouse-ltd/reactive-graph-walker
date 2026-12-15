@@ -1863,6 +1863,26 @@ impl State {
     }
 }
 
+/// Earlier decision states reported as known latent regions.
+const TRAJECTORY_REGIONS: usize = 32;
+
+/// What the expression layer may read from the predictor: latent states of
+/// one projection revision, and what was predicted and resolved around them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrajectoryObservation {
+    /// Projection revision every latent here belongs to.
+    pub revision: i64,
+    /// Consecutive decision states, oldest first; the last is the current one.
+    pub states: Vec<Latent>,
+    /// State expected to follow the current one. `None` without evidence.
+    pub predicted_next: Option<Latent>,
+    /// Calibrated 0..1 error of the latest earlier prediction that has been
+    /// resolved against an observation. `None` when none has.
+    pub resolved_surprise: Option<f32>,
+    /// Earlier decision states, newest first.
+    pub known_regions: Vec<Latent>,
+}
+
 // ── Engine ─────────────────────────────────────────────────────────────────
 
 /// One predictor for one persona namespace. Histories and models of
@@ -2570,6 +2590,63 @@ impl Engine {
     /// A copy of the snapshot for `correlation_id`, if the ledger holds one.
     pub fn transition(&self, correlation_id: uuid::Uuid) -> Option<Transition> {
         self.lock().entries.get(&correlation_id).cloned()
+    }
+
+    /// Read-only view of the recent latent trajectory for the expression
+    /// layer. Nothing is counted, stored or changed by asking.
+    ///
+    /// `None` when off, unfitted, with no decision captured yet, or when the
+    /// latest decision was encoded by another projection revision: latents of
+    /// different revisions are not comparable, so a refit invalidates the
+    /// trajectory until new decisions arrive.
+    pub fn trajectory_observation(&self) -> Option<TrajectoryObservation> {
+        if self.mode == JepaMode::Off {
+            return None;
+        }
+        let revision = self.model().revision();
+        let st = self.lock();
+        let mut keys: Vec<&OrderKey> = st
+            .executed
+            .iter()
+            .rev()
+            .take(TRAJECTORY_REGIONS + 1)
+            .chain(st.pending.iter().rev().take(TRAJECTORY_REGIONS + 1))
+            .collect();
+        keys.sort();
+        let recent: Vec<&Transition> = keys
+            .iter()
+            .rev()
+            .take(TRAJECTORY_REGIONS + 1)
+            .filter_map(|key| st.entries.get(&key.1))
+            .collect();
+        let latest = *recent.first()?;
+        if revision == 0 || latest.model_revision != revision || latest.state_history.len() != HISTORY * LATENT_DIM {
+            return None;
+        }
+        let latent = |v: &[f32]| {
+            let mut z = [0.0f32; LATENT_DIM];
+            z.copy_from_slice(v);
+            z
+        };
+        let real = latest.history_len.clamp(1, HISTORY as i16) as usize;
+        let states = latest.state_history.chunks_exact(LATENT_DIM).skip(HISTORY - real).map(latent).collect();
+        // Persistence is the fallback for missing evidence, not a prediction
+        // of no movement: only a learned expectation is reported.
+        let predicted_next = (latest.predictor == "action_mean" && latest.predicted_next.len() == LATENT_DIM)
+            .then(|| latent(&latest.predicted_next));
+        // The error of an earlier prediction against what was then observed.
+        let resolved_surprise = st
+            .entries
+            .values()
+            .filter(|t| t.model_revision == revision && t.surprise.is_some())
+            .max_by(|a, b| a.observed_at.unwrap_or(0.0).total_cmp(&b.observed_at.unwrap_or(0.0)))
+            .and_then(|t| t.surprise);
+        let known_regions = recent[1..]
+            .iter()
+            .filter(|t| t.model_revision == revision && t.state().len() == LATENT_DIM)
+            .map(|t| latent(t.state()))
+            .collect();
+        Some(TrajectoryObservation { revision, states, predicted_next, resolved_surprise, known_regions })
     }
 
     pub fn ledger_len(&self) -> usize {

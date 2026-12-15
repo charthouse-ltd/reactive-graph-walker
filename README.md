@@ -40,7 +40,7 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | GET | `/selection/stats` | read | Selection/trial state |
 | GET | `/metacog/config` | read | Metacognitive configuration |
 | GET | `/tools` | read | Tool catalogue |
-| GET | `/music`, `/music/midi`, `/music/prompt` | read | Mood-derived music parameters, MIDI or prompt |
+| GET | `/music`, `/music/midi`, `/music/prompt` | read | Mood-derived music parameters, MIDI or prompt; `/music/midi?seed=N` replays the same file |
 | GET | `/v1/models` | read | OpenAI-compatible model listing |
 | GET | `/motor/proposals` | read | Pending/decided proposals, shadow records and recent outcomes |
 | POST | `/ingest/signal` | ingest | External cognitive signal |
@@ -58,8 +58,11 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | POST | `/selection/stage`, `/selection/rollback` | admin | Selection controls |
 | POST | `/tools/execute` | admin | Execute a tool; node creation is disabled |
 | POST | `/dream` | admin | Explicit dream cycle; compliant mode suppresses activity |
-| POST | `/music/generate` | admin | Requires separately installed Python/MusicGen |
-| POST | `/speak` | admin | Currently returns 503 |
+| POST | `/music/generate` | admin | Retired: always 410. MusicGen weights are CC-BY-NC-4.0 and are never downloaded or run |
+| POST | `/music/render` | admin | Local pure-Rust composition and PCM synthesis; returns `audio/wav` |
+| POST | `/expression/preview` | admin | Expression frame, grounded fact packet, selected utterance, prosody and music parameters; no side effects |
+| POST | `/expression/render` | admin | Renders an approved expression under a correlation ID; 403 for unapproved or out-of-scope content |
+| POST | `/speak` | admin | Local TTS through `RGW_TTS_ENGINE`; 503 while disabled (the default) |
 
 Only the existing OpenAI routes have a `/v1` prefix; general `/v1` aliases are not implemented.
 
@@ -140,7 +143,7 @@ The learning receipt is committed before reflection, while self-state retains it
 | `DEEPSEEK_MODEL` / `DEEPSEEK_REASONER_MODEL` | `deepseek-chat` / `deepseek-reasoner` | Cloud models |
 | `RGW_MAX_CONCURRENT_WALKS` | `2` | Shared HTTP cap: walk, chat (including bypass), benchmark and dream |
 | `RGW_MAX_CONCURRENT_WORK` | `2` | Shared HTTP cap: signal embedding, tools and motor approval |
-| `RGW_MAX_CONCURRENT_MAINTENANCE` | `1` | Shared HTTP cap: prune, music generation and speech |
+| `RGW_MAX_CONCURRENT_MAINTENANCE` | `1` | Shared HTTP cap: prune, music and expression rendering, and speech |
 | `RGW_MAX_CONCURRENT_BENCHMARKS` | `1` | Additional benchmark cap; also occupies a walk slot |
 | `RGW_RATE_LIMIT_RPS` | `10` | Tokens refilled per second per key |
 | `RGW_RATE_LIMIT_BURST` | `30` | Token capacity; one token per authenticated POST attempt |
@@ -150,7 +153,7 @@ The learning receipt is committed before reflection, while self-state retains it
 | `RGW_MAX_BODY_BYTES` | `1048576` | Maximum request body size, including streamed bodies |
 | `RGW_MAX_RECALL_LIMIT` | `200` | Recall result ceiling; existing DB ceiling of 200 still applies |
 | `RGW_MAX_ENERGY_NODES` | `10000` | Maximum retained diverger node energies |
-| `RGW_MAX_MUSIC_SECONDS` | `30` | Maximum requested MusicGen duration |
+| `RGW_MAX_MUSIC_SECONDS` | `30` | Maximum length of locally rendered music |
 | `RGW_MAX_COMPLETION_TOKENS` | `4096` | Maximum chat output tokens; absent request value uses 1024 |
 | `RGW_MAX_METACOG_PHASES` | `8` | Maximum phase-order entries in a metacognitive config patch |
 | `RGW_MAX_CALLS_PER_MIN` | `60` | Process-local successful-call budget |
@@ -158,7 +161,10 @@ The learning receipt is committed before reflection, while self-state retains it
 | `DEEPSEEK_MAX_PROMPT_TOKENS` | `2000` | Approximate prompt budget |
 | `RGW_DEDUP_TTL_SECS` | `60` | Completion cache TTL |
 | `RGW_REASONER_COMPLEXITY` | `0.85` | Reasoner routing threshold |
-| `MUSICGEN_PYTHON` | user MusicGen virtualenv | Music generation Python executable |
+| `RGW_TTS_ENGINE` | `disabled` | `apple` (macOS `say`), `wav_tone` (deterministic tone contour for offline tests) or `disabled` |
+| `RGW_TTS_VOICE` | system default | Voice name for the `apple` engine |
+| `RGW_STT_ENGINE` | `disabled` | Reserved; no speech-to-text backend is implemented |
+| `RGW_SPEECH_SAMPLE_RATE` | `24000` | Speech WAV sample rate, clamped to 8000..48000 |
 | `RUST_LOG` | `info` | Logging filter |
 
 Dream/critic booleans accept `true`/`false` or `1`/`0`; invalid values stop startup. Spend limits are estimates within one process, not distributed hard quotas.
@@ -234,9 +240,25 @@ cargo test --locked --tests
 
 The PR-only CI job uses pgvector/PostgreSQL 16 and the same schema. Synthetic graph tests run offline. Four tests are explicitly ignored because they need downloaded embedding weights: `test_digest_philosophy`, `targets_resolve_from_domain_and_embedding`, `observe_mode_logs_would_fire_and_emits_nothing`, and `a_fresh_embedding_bypasses_the_cache`. Run those individually with `--ignored` when the model is available and a disposable database is explicitly configured.
 
-## Speech: not implemented (TTS macOS-only stub, no STT)
+## Expression: music and grounded speech without a language model
 
-The speech module has a macOS `say` adapter, but the API uses disabled configuration and returns 503. Other speech engines are unimplemented. There is no speech-to-text route.
+Expression is deterministic and local. No LLM, no generative audio model and no network access are involved.
+
+**Frame.** An expression frame combines affect (valence, arousal, energy) with a summary of the latent trajectory read from the observe-only predictor: speed, turn, predicted motion, resolved surprise and familiarity. Only distances and angles between latent states are used, never a coordinate, so a refitted projection does not change the result. With `RGW_JEPA_MODE=off` (the default), or without predictor evidence, the frame is affect only; missing prediction evidence is reported as `null`, not as zero. A projection refit invalidates the earlier trajectory.
+
+**Music.** `POST /music/render` composes from a frame and a small composer state (motif, harmonic degree, tension, phrase position, seed) and synthesizes 16-bit mono PCM with additive oscillators. The same state and frame give the same bytes. The body is optional JSON: `frame`, `composer`, `seed` (default 0), `bars` and `sample_rate`. The state to continue from is returned in the `X-RGW-Composer-State` header. Length is capped by `RGW_MAX_MUSIC_SECONDS`.
+
+**Speech.** `POST /expression/preview` and `/expression/render` take `listener_scope`, `candidates` (utterances with `id`, `source_nodes`, `text`, `intent`, `approved`, `listener_scope` and optional ranking features) and `relations` (`supersedes`, `conflicts`). The approved inventory is supplied by the caller: there is no stored utterance table yet. Candidates that are unapproved, for another scope, ungrounded or oversized are dropped before ranking, and their text is not returned. One bounded utterance is composed from what remains, with approved text embedded verbatim: a superseded fact is reported with its replacement, an unranked conflict becomes a question, a predicted neighbour is framed as an expectation, and nothing admissible means silence. Asking for a specific `utterance_id` that was not admitted returns 403.
+
+Rendering returns a `correlation_id` and, on request, base64 MIDI or WAV (`"audio": "midi"|"wav"`) and spoken audio (`"speak": true`). Neither endpoint writes to the database, learns, or changes affect. Both report `resources` (`compute_us`, `midi_bytes`, `wav_bytes`, `llm_calls`, the last always 0).
+
+**TTS.** `POST /speak` accepts `text` (up to 2000 characters) and optional `prosody` (`rate_wpm`, `pitch_shift`, `pause_ms`, `intensity`) and returns `audio/wav`. The `apple` engine applies rate and voice only; `say` and its voices are Apple system components under Apple's terms. The `wav_tone` engine is a tone contour for tests, not intelligible speech. There is no speech-to-text.
+
+```bash
+cargo run --locked --example expression_demo
+```
+
+The demo runs a five-step trajectory offline and writes `/tmp/rgw_expression_demo.mid` and `/tmp/rgw_expression_demo.wav`.
 
 ## License
 

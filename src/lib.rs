@@ -26,3 +26,4 @@ pub mod tension;
 pub mod seeding;
 pub mod evalkit;
 pub mod predictor;
+pub mod expression;

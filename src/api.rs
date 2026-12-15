@@ -825,18 +825,29 @@ async fn execute_tool_endpoint(
     (status, Json(result))
 }
 
-/// POST /speak — text-to-speech
+/// POST /speak — text-to-speech through the configured local backend
+/// (`RGW_TTS_ENGINE`; disabled unless set).
 #[derive(Deserialize)]
 struct SpeakRequest {
     text: String,
+    /// Delivery; neutral when absent. Clamped to the supported ranges.
+    #[serde(default)]
+    prosody: Option<crate::expression::ProsodyControls>,
 }
 
-async fn speak_endpoint(
-    Json(req): Json<SpeakRequest>,
-) -> Result<axum::body::Bytes, StatusCode> {
-    let config = crate::speech::SpeechConfig::default();
-    match crate::speech::speak(&req.text, &config).await {
-        Ok(audio) => Ok(axum::body::Bytes::from(audio)),
+fn wav_response(audio: Vec<u8>) -> Response {
+    use axum::response::IntoResponse;
+    ([(axum::http::header::CONTENT_TYPE, "audio/wav")], axum::body::Bytes::from(audio)).into_response()
+}
+
+async fn speak_endpoint(Json(req): Json<SpeakRequest>) -> Result<Response, StatusCode> {
+    let length = req.text.trim().chars().count();
+    if length == 0 || length > crate::speech::MAX_SPEECH_CHARS {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let config = crate::speech::SpeechConfig::from_env();
+    match crate::speech::speak(&req.text, &config, req.prosody.as_ref()).await {
+        Ok(audio) => Ok(wav_response(audio)),
         Err(e) => {
             tracing::warn!("[speech] TTS failed: {}", e);
             Err(StatusCode::SERVICE_UNAVAILABLE)
@@ -852,13 +863,23 @@ async fn music_endpoint(
     Json(crate::music::emotion_to_music(&sm))
 }
 
+#[derive(Deserialize)]
+struct MidiParams {
+    /// Replay: the same mood and seed give the same file.
+    seed: Option<u64>,
+}
+
 /// GET /music/midi — generate MIDI from current emotional state
 async fn music_midi_endpoint(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<MidiParams>,
 ) -> (axum::http::StatusCode, [(axum::http::header::HeaderName, &'static str); 2], axum::body::Bytes) {
     let sm = state.self_model.lock().await;
     let params = crate::music::emotion_to_music(&sm);
-    let midi = crate::music::generate_midi(&params);
+    let midi = match query.seed {
+        Some(seed) => crate::music::generate_midi_seeded(&params, seed),
+        None => crate::music::generate_midi(&params),
+    };
 
     (
         axum::http::StatusCode::OK,
@@ -870,7 +891,7 @@ async fn music_midi_endpoint(
     )
 }
 
-/// GET /music/prompt — see what MusicGen prompt the agent's mood would produce
+/// GET /music/prompt — the agent's mood as a music production brief
 async fn music_prompt_endpoint(
     State(state): State<Arc<AppState>>,
 ) -> Json<serde_json::Value> {
@@ -883,58 +904,222 @@ async fn music_prompt_endpoint(
     }))
 }
 
-/// POST /music/generate — generate music via MusicGen from current emotional state
-#[derive(Deserialize)]
-struct MusicGenRequest {
-    #[serde(default = "default_duration")]
-    duration_secs: u32,
-    /// Override prompt (if empty, auto-generated from emotional state)
-    #[serde(default)]
-    prompt: String,
+/// POST /music/generate — retired. MusicGen's pretrained weights are
+/// CC-BY-NC-4.0, so nothing is downloaded or run; the caller is pointed at
+/// the local renderer. A refusal is not an experience: affect is untouched.
+async fn music_generate_endpoint() -> (StatusCode, Json<serde_json::Value>) {
+    let error = crate::music::generate_musicgen("", 0).await.err().unwrap_or_default();
+    (StatusCode::GONE, Json(serde_json::json!({ "error": error, "alternative": "POST /music/render" })))
 }
-fn default_duration() -> u32 { 15 }
 
-async fn music_generate_endpoint(
+/// What to compose from. Everything is optional: without a frame the current
+/// affect (and, in observe mode, latent trajectory) is used; without composer
+/// state a fresh one is seeded with `seed` (0 by default), so an identical
+/// request replays identical bytes.
+#[derive(Deserialize, Default)]
+struct ComposeRequest {
+    #[serde(default)]
+    frame: Option<crate::expression::ExpressionFrame>,
+    /// State returned by an earlier call, to continue the same piece.
+    #[serde(default)]
+    composer: Option<crate::music::ComposerState>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    bars: Option<u16>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+}
+
+const DEFAULT_RENDER_BARS: u16 = 8;
+const DEFAULT_RENDER_SAMPLE_RATE: u32 = 44_100;
+
+async fn request_frame(state: &AppState, frame: Option<crate::expression::ExpressionFrame>) -> crate::expression::ExpressionFrame {
+    match frame {
+        Some(frame) => frame.sanitized(),
+        // Read under the lock, never written.
+        None => crate::expression::current_frame(&*state.self_model.lock().await),
+    }
+}
+
+/// Compose within the admission limit on music length (`RGW_MAX_MUSIC_SECONDS`).
+fn compose(
+    limits: &crate::admission::Limits,
+    frame: &crate::expression::ExpressionFrame,
+    req: ComposeRequest,
+) -> (crate::music::Composition, crate::music::ComposerState) {
+    let tempo = crate::music::affect_to_music(frame.valence, frame.arousal, frame.energy).tempo_bpm as usize;
+    let most = (limits.music_seconds * tempo / 240).clamp(1, crate::music::MAX_BARS as usize) as u16;
+    let mut composer = req.composer.unwrap_or_else(|| crate::music::ComposerState::new(req.seed.unwrap_or(0)));
+    let composition = crate::music::compose_from_frame(&mut composer, frame, req.bars.unwrap_or(DEFAULT_RENDER_BARS).clamp(1, most));
+    (composition, composer)
+}
+
+/// Synthesis is CPU work: keep it off the reactor.
+async fn synthesize(composition: crate::music::Composition, sample_rate: Option<u32>) -> Result<Vec<u8>, StatusCode> {
+    let rate = sample_rate.unwrap_or(DEFAULT_RENDER_SAMPLE_RATE);
+    tokio::task::spawn_blocking(move || crate::music::render_wav(&composition, rate))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// POST /music/render — local PCM synthesis, pure Rust, no model. Returns
+/// `audio/wav`; the composer state to continue from is in `X-RGW-Composer-State`.
+async fn music_render_endpoint(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<MusicGenRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let prompt = if req.prompt.is_empty() {
-        let sm = state.self_model.lock().await;
-        crate::music::emotion_to_prompt(&sm)
-    } else {
-        req.prompt
+    Json(req): Json<ComposeRequest>,
+) -> Result<Response, StatusCode> {
+    let frame = request_frame(&state, req.frame).await;
+    let sample_rate = req.sample_rate;
+    let (composition, composer) = compose(&state.admission.limits, &frame, req);
+    let mut response = wav_response(synthesize(composition, sample_rate).await?);
+    if let Ok(value) = serde_json::to_string(&composer).unwrap_or_default().parse() {
+        response.headers_mut().insert("x-rgw-composer-state", value);
+    }
+    Ok(response)
+}
+
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AudioFormat {
+    #[default]
+    None,
+    Midi,
+    Wav,
+}
+
+#[derive(Deserialize)]
+struct ExpressionRequest {
+    /// Who would hear it. Only utterances approved for exactly this scope are considered.
+    #[serde(default)]
+    listener_scope: String,
+    #[serde(default)]
+    candidates: Vec<crate::expression::Candidate>,
+    #[serde(default)]
+    relations: Vec<crate::expression::Relation>,
+    /// Ask for one utterance in particular; refused if it is not admissible.
+    #[serde(default)]
+    utterance_id: Option<i64>,
+    /// Render only: music to attach.
+    #[serde(default)]
+    audio: AudioFormat,
+    /// Render only: also speak the utterance through the configured TTS.
+    #[serde(default)]
+    speak: bool,
+    #[serde(flatten)]
+    compose: ComposeRequest,
+}
+
+#[derive(Serialize)]
+struct ExpressionResponse {
+    #[serde(flatten)]
+    plan: crate::expression::ExpressionPlan,
+    jepa_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    correlation_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    midi_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wav_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speech_wav_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speech_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    composer_state: Option<crate::music::ComposerState>,
+    resources: crate::expression::ResourceMetrics,
+}
+
+const MAX_LISTENER_SCOPE_CHARS: usize = 128;
+
+async fn expression_plan(state: &AppState, req: &ExpressionRequest) -> Result<crate::expression::ExpressionPlan, StatusCode> {
+    if req.listener_scope.chars().count() > MAX_LISTENER_SCOPE_CHARS {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let frame = request_frame(state, req.compose.frame).await;
+    Ok(crate::expression::plan(frame, &req.candidates, &req.relations, &req.listener_scope, req.utterance_id))
+}
+
+fn jepa_mode() -> &'static str {
+    crate::predictor::engine().map_or("off", |engine| engine.mode().as_str())
+}
+
+/// POST /expression/preview — what would be expressed, and how. Renders
+/// nothing and has no side effects: no database, no learning, no affect.
+async fn expression_preview_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExpressionRequest>,
+) -> Result<Json<ExpressionResponse>, StatusCode> {
+    let started = Instant::now();
+    let plan = expression_plan(&state, &req).await?;
+    Ok(Json(ExpressionResponse {
+        plan,
+        jepa_mode: jepa_mode(),
+        correlation_id: None,
+        midi_base64: None,
+        wav_base64: None,
+        speech_wav_base64: None,
+        speech_error: None,
+        composer_state: None,
+        resources: crate::expression::ResourceMetrics::since(started, 0, 0),
+    }))
+}
+
+/// POST /expression/render — render an expression under a correlation id.
+/// Speech is produced only for an utterance that passed approval and scope;
+/// a refused request gets 403 and no audio at all. Music carries no facts and
+/// accompanies silence as well. Rendering proves nothing about a listener,
+/// so nothing is learned or stored here.
+async fn expression_render_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExpressionRequest>,
+) -> Result<(StatusCode, Json<ExpressionResponse>), StatusCode> {
+    use crate::expression::{ExpressionStatus, ResourceMetrics, base64, speakable};
+    let started = Instant::now();
+    let plan = expression_plan(&state, &req).await?;
+    let mut response = ExpressionResponse {
+        jepa_mode: jepa_mode(),
+        correlation_id: Some(uuid::Uuid::new_v4()),
+        midi_base64: None,
+        wav_base64: None,
+        speech_wav_base64: None,
+        speech_error: None,
+        composer_state: None,
+        resources: ResourceMetrics::since(started, 0, 0),
+        plan,
     };
-
-    tracing::info!("[music] Generating via MusicGen: '{}'", crate::core::safe_truncate(&prompt, 80));
-
-    let duration_secs = req.duration_secs.clamp(1, state.admission.limits.music_seconds as u32);
-    match crate::music::generate_musicgen(&prompt, duration_secs).await {
-        Ok(path) => {
-            // Notify self-model: the agent created music
-            {
-                let mut sm = state.self_model.lock().await;
-                let signal = crate::core::Signal::new("music_created", &format!(
-                    "Composed: {}", crate::core::safe_truncate(&prompt, 60)
-                )).with_intensity(0.5);
-                crate::core::process(signal, &mut sm);
-            }
-
-            Ok(Json(serde_json::json!({
-                "status": "ok",
-                "path": path,
-                "prompt": prompt,
-                "duration_secs": duration_secs,
-            })))
-        }
-        Err(e) => {
-            // Friction: music generation failed
-            {
-                let mut sm = state.self_model.lock().await;
-                crate::friction::motor_friction("music_generate", &e, &mut sm);
-            }
-            Err(StatusCode::BAD_GATEWAY)
+    if response.plan.status == ExpressionStatus::Refused {
+        return Ok((StatusCode::FORBIDDEN, Json(response)));
+    }
+    let (mut midi_bytes, mut wav_bytes) = (0, 0);
+    if req.audio != AudioFormat::None {
+        let sample_rate = req.compose.sample_rate;
+        let (composition, composer) = compose(&state.admission.limits, &response.plan.frame, req.compose);
+        response.composer_state = Some(composer);
+        if req.audio == AudioFormat::Midi {
+            let midi = composition.to_midi();
+            midi_bytes = midi.len();
+            response.midi_base64 = Some(base64(&midi));
+        } else {
+            let wav = synthesize(composition, sample_rate).await?;
+            wav_bytes = wav.len();
+            response.wav_base64 = Some(base64(&wav));
         }
     }
+    // The gate is checked again here, at the last step before a voice.
+    if req.speak && response.plan.status == ExpressionStatus::Approved
+        && speakable(&response.plan.utterance, &req.listener_scope) {
+        let config = crate::speech::SpeechConfig::from_env();
+        match crate::speech::speak(&response.plan.utterance.text, &config, Some(&response.plan.prosody)).await {
+            Ok(audio) => {
+                wav_bytes += audio.len();
+                response.speech_wav_base64 = Some(base64(&audio));
+            }
+            Err(error) => response.speech_error = Some(error),
+        }
+    }
+    response.resources = ResourceMetrics::since(started, midi_bytes, wav_bytes);
+    Ok((StatusCode::OK, Json(response)))
 }
 
 /// POST /dream — enter REM sleep, run Monte Carlo graph exploration
@@ -1541,6 +1726,8 @@ mod tests {
             ("POST", "/selection/stage", Scope::Admin), ("POST", "/selection/rollback", Scope::Admin),
             ("POST", "/tools/execute", Scope::Admin), ("POST", "/speak", Scope::Admin),
             ("POST", "/dream", Scope::Admin), ("POST", "/music/generate", Scope::Admin),
+            ("POST", "/music/render", Scope::Admin), ("POST", "/expression/preview", Scope::Admin),
+            ("POST", "/expression/render", Scope::Admin),
             ("POST", "/v1/chat/completions", Scope::Admin), ("POST", "/benchmark", Scope::Admin),
         ] {
             for (key, owned) in [("test-read-key", Scope::Read), ("test-ingest-key", Scope::Ingest), ("test-approve-key", Scope::Approve)] {
@@ -1553,6 +1740,235 @@ mod tests {
                 assert!(response.headers()["content-type"].to_str().unwrap().starts_with("application/json"));
             }
         }
+    }
+
+    /// Sets environment variables for one test and puts them back. Only used
+    /// while `API_KEY_LOCK` is held.
+    struct EnvGuard(Vec<(&'static str, Option<String>)>);
+    impl EnvGuard {
+        fn set(values: &[(&'static str, Option<&str>)]) -> EnvGuard {
+            let previous = values.iter().map(|(name, _)| (*name, std::env::var(name).ok())).collect();
+            for (name, value) in values {
+                unsafe { match value { Some(v) => std::env::set_var(name, v), None => std::env::remove_var(name) } }
+            }
+            EnvGuard(previous)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, previous) in &self.0 {
+                unsafe { match previous { Some(v) => std::env::set_var(name, v), None => std::env::remove_var(name) } }
+            }
+        }
+    }
+
+    async fn send(app: &Router, method: &str, path: &str, body: serde_json::Value)
+        -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        use tower::ServiceExt;
+        let request = Request::builder().method(method).uri(path).header("X-RGW-Key", "test-admin-key")
+            .header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        (parts.status, parts.headers, axum::body::to_bytes(body, 16 * 1024 * 1024).await.unwrap())
+    }
+
+    fn json(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn speak_honours_the_configured_engine_and_fails_closed_without_one() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let app = app_router(super::failure_status_tests::state().await);
+        let hello = serde_json::json!({"text": "I remember Friday. The newer information says Monday."});
+        {
+            let _env = EnvGuard::set(&[("RGW_TTS_ENGINE", None)]);
+            let (status, headers, _) = send(&app, "POST", "/speak", hello.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "disabled unless configured");
+            assert!(headers["content-type"].to_str().unwrap().starts_with("application/json"));
+        }
+        let _env = EnvGuard::set(&[("RGW_TTS_ENGINE", Some("wav_tone")), ("RGW_SPEECH_SAMPLE_RATE", Some("8000")),
+            ("RGW_TTS_VOICE", None)]);
+        let (status, headers, neutral) = send(&app, "POST", "/speak", hello.clone()).await;
+        assert_eq!((status, headers["content-type"].to_str().unwrap()), (StatusCode::OK, "audio/wav"));
+        assert_eq!((&neutral[0..4], &neutral[8..12]), (&b"RIFF"[..], &b"WAVE"[..]));
+        assert_eq!(u32::from_le_bytes(neutral[24..28].try_into().unwrap()), 8000, "RGW_SPEECH_SAMPLE_RATE is used");
+
+        let mut slow = hello.clone();
+        slow["prosody"] = serde_json::json!({"rate_wpm": 1, "pitch_shift": 0.0, "pause_ms": 150, "intensity": 0.6});
+        let (status, _, slowed) = send(&app, "POST", "/speak", slow).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(slowed.len() > neutral.len(), "prosody override applied (and clamped, not rejected)");
+
+        for text in ["   ".to_string(), "x".repeat(crate::speech::MAX_SPEECH_CHARS + 1)] {
+            let (status, _, _) = send(&app, "POST", "/speak", serde_json::json!({"text": text})).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn music_renders_locally_and_musicgen_is_gone() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let before = serde_json::to_value(&*state.self_model.lock().await).unwrap();
+
+        let request = serde_json::json!({"bars": 2, "sample_rate": 8000, "seed": 7});
+        let (status, headers, wav) = send(&app, "POST", "/music/render", request.clone()).await;
+        assert_eq!((status, headers["content-type"].to_str().unwrap()), (StatusCode::OK, "audio/wav"));
+        assert_eq!((&wav[0..4], &wav[8..16], &wav[36..40]), (&b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..]));
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize, wav.len() - 44);
+        assert!(wav[44..].iter().any(|b| *b != 0), "not silence");
+        assert_eq!(send(&app, "POST", "/music/render", request.clone()).await.2, wav, "replayable");
+
+        // The returned state continues the piece: same motif, next phrase position.
+        let composer = json(headers["x-rgw-composer-state"].as_bytes());
+        assert_eq!((composer["phrase_position"].as_u64(), composer["motif"].as_array().unwrap().len()), (Some(2), 4));
+        let next = serde_json::json!({"bars": 2, "sample_rate": 8000, "composer": composer});
+        let (status, headers, continued) = send(&app, "POST", "/music/render", next).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(continued, wav);
+        let after = json(headers["x-rgw-composer-state"].as_bytes());
+        assert_eq!((after["phrase_position"].as_u64(), &after["motif"]), (Some(4), &composer["motif"]));
+
+        // An explicit frame is honoured; length stays inside RGW_MAX_MUSIC_SECONDS (30 s by default).
+        let long = serde_json::json!({"bars": 60000, "sample_rate": 8000,
+            "frame": {"valence": -0.8, "arousal": 0.0, "energy": 0.2, "resolved_surprise": 0.9}});
+        let (status, _, capped) = send(&app, "POST", "/music/render", long).await;
+        assert_eq!(status, StatusCode::OK);
+        let seconds = (capped.len() - 44) as f64 / 16_000.0;
+        assert!(seconds > 20.0 && seconds < 30.0, "{seconds}");
+
+        let (status, _, body) = send(&app, "POST", "/music/generate", serde_json::json!({"duration_secs": 5})).await;
+        assert_eq!(status, StatusCode::GONE);
+        let body = json(&body);
+        assert!(body["error"].as_str().unwrap().contains("CC-BY-NC-4.0"));
+        assert_eq!(body["alternative"], "POST /music/render");
+
+        // Seeded MIDI replays; the unseeded route still answers.
+        let (status, headers, midi) = send(&app, "GET", "/music/midi?seed=5", serde_json::json!({})).await;
+        assert_eq!((status, headers["content-type"].to_str().unwrap()), (StatusCode::OK, "audio/midi"));
+        assert!(midi.starts_with(b"MThd"));
+        assert_eq!(send(&app, "GET", "/music/midi?seed=5", serde_json::json!({})).await.2, midi);
+        assert_eq!(send(&app, "GET", "/music/midi", serde_json::json!({})).await.0, StatusCode::OK);
+        assert_eq!(send(&app, "GET", "/music", serde_json::json!({})).await.0, StatusCode::OK);
+
+        assert_eq!(serde_json::to_value(&*state.self_model.lock().await).unwrap(), before, "no affect was touched");
+    }
+
+    #[tokio::test]
+    async fn expression_preview_is_free_of_side_effects_and_render_enforces_the_gates() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let _env = EnvGuard::set(&[("RGW_TTS_ENGINE", Some("wav_tone")), ("RGW_SPEECH_SAMPLE_RATE", Some("8000"))]);
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let before = serde_json::to_value(&*state.self_model.lock().await).unwrap();
+        let jepa = crate::predictor::diagnostics();
+
+        let request = serde_json::json!({
+            "listener_scope": "household",
+            "candidates": [
+                {"id": 41, "source_nodes": [41], "text": "The meeting is scheduled for Friday.",
+                 "approved": true, "listener_scope": "household", "relevance": 0.9},
+                {"id": 87, "source_nodes": [87], "text": "The meeting was moved to Monday.",
+                 "approved": true, "listener_scope": "household", "relevance": 0.5},
+                {"id": 5, "source_nodes": [5], "text": "The safe code is 4471.",
+                 "approved": false, "listener_scope": "household", "relevance": 1.0, "consensus": 1.0},
+                {"id": 6, "source_nodes": [6], "text": "The audit found a shortfall.",
+                 "approved": true, "listener_scope": "board", "relevance": 1.0, "consensus": 1.0},
+            ],
+            "relations": [{"type": "supersedes", "newer": 87, "older": 41}],
+            "bars": 1, "sample_rate": 8000,
+        });
+
+        let (status, _, body) = send(&app, "POST", "/expression/preview", request.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains("4471") && !text.contains("shortfall"), "rejected text never leaves");
+        let preview = json(&body);
+        assert_eq!((preview["status"].as_str(), preview["jepa_mode"].as_str()), (Some("approved"), Some("off")));
+        assert_eq!(preview["utterance"]["text"],
+            "I remember: The meeting is scheduled for Friday. The newer information says: The meeting was moved to Monday.");
+        assert_eq!(preview["utterance"]["source_nodes"], serde_json::json!([41, 87]));
+        assert_eq!(preview["packet"]["rejected"], serde_json::json!([
+            {"utterance_id": 5, "reason": "not_approved"}, {"utterance_id": 6, "reason": "out_of_scope"}]));
+        // Predictor off: an affect-only frame, with missing evidence reported as missing.
+        assert!(preview["frame"]["predicted_motion"].is_null() && preview["frame"]["resolved_surprise"].is_null());
+        assert!(preview["prosody"]["rate_wpm"].is_u64() && preview["music"]["tempo_bpm"].is_u64());
+        assert_eq!(preview["resources"]["llm_calls"], 0);
+        assert_eq!((preview["resources"]["midi_bytes"].as_u64(), preview["resources"]["wav_bytes"].as_u64()), (Some(0), Some(0)));
+        for absent in ["correlation_id", "wav_base64", "midi_base64", "speech_wav_base64", "composer_state"] {
+            assert!(preview.get(absent).is_none(), "{absent}");
+        }
+
+        // Render: the same decision, now with a correlation id and local audio.
+        let mut render = request.clone();
+        render["audio"] = "wav".into();
+        render["speak"] = true.into();
+        let (status, _, body) = send(&app, "POST", "/expression/render", render.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let rendered = json(&body);
+        assert_eq!(rendered["utterance"], preview["utterance"]);
+        let id: uuid::Uuid = serde_json::from_value(rendered["correlation_id"].clone()).unwrap();
+        assert!(!id.is_nil());
+        // "UklGR" is "RIFF" in base64.
+        assert!(rendered["wav_base64"].as_str().unwrap().starts_with("UklGR"));
+        assert!(rendered["speech_wav_base64"].as_str().unwrap().starts_with("UklGR"));
+        assert_eq!(rendered["composer_state"]["phrase_position"], 1);
+        assert!(rendered["resources"]["wav_bytes"].as_u64().unwrap() > 88);
+        assert_eq!(rendered["resources"]["llm_calls"], 0);
+        let again = json(&send(&app, "POST", "/expression/render", render.clone()).await.2);
+        assert_ne!(again["correlation_id"], rendered["correlation_id"], "one id per rendering");
+        assert_eq!(again["wav_base64"], rendered["wav_base64"]);
+
+        render["audio"] = "midi".into();
+        let midi = json(&send(&app, "POST", "/expression/render", render.clone()).await.2);
+        // "TVRoZA" is "MThd" in base64.
+        assert!(midi["midi_base64"].as_str().unwrap().starts_with("TVRoZA") && midi.get("wav_base64").is_none());
+        assert!(midi["resources"]["midi_bytes"].as_u64().unwrap() > 22);
+
+        // Asking for unapproved or out-of-scope content is refused outright: no voice, no music.
+        for (utterance_id, scope, reason) in [(5, "household", "not_approved"), (6, "household", "out_of_scope"),
+            (41, "board", "out_of_scope"), (999, "household", "unknown")] {
+            let mut refused = render.clone();
+            refused["utterance_id"] = utterance_id.into();
+            refused["listener_scope"] = scope.into();
+            let (status, _, body) = send(&app, "POST", "/expression/render", refused).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{utterance_id} for {scope}");
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(!text.contains("4471"));
+            let refusal = json(&body);
+            assert_eq!((refusal["status"].as_str(), refusal["refusal"].as_str()), (Some("refused"), Some(reason)));
+            assert_eq!((refusal["utterance"]["intent"].as_str(), refusal["utterance"]["text"].as_str()), (Some("silence"), Some("")));
+            assert!(refusal["correlation_id"].is_string(), "a refusal is traceable too");
+            for absent in ["wav_base64", "midi_base64", "speech_wav_base64"] {
+                assert!(refusal.get(absent).is_none(), "{absent}");
+            }
+        }
+
+        // Nothing approved for this listener: silence. Music may still play; nothing is spoken.
+        let mut nobody = render.clone();
+        nobody["listener_scope"] = "street".into();
+        let (status, _, body) = send(&app, "POST", "/expression/render", nobody).await;
+        let silent = json(&body);
+        assert_eq!((status, silent["status"].as_str()), (StatusCode::OK, Some("silence")));
+        assert!(silent["packet"]["facts"].as_array().unwrap().is_empty());
+        assert!(silent.get("speech_wav_base64").is_none() && silent["midi_base64"].is_string());
+
+        let long_scope = serde_json::json!({"listener_scope": "x".repeat(129)});
+        assert_eq!(send(&app, "POST", "/expression/preview", long_scope).await.0, StatusCode::BAD_REQUEST);
+
+        // With TTS off the expression still renders; the voice reports why it is absent.
+        {
+            let _off = EnvGuard::set(&[("RGW_TTS_ENGINE", None)]);
+            let quiet = json(&send(&app, "POST", "/expression/render", render.clone()).await.2);
+            assert_eq!((quiet["status"].as_str(), quiet["speech_error"].as_str()), (Some("approved"), Some("TTS disabled")));
+            assert!(quiet.get("speech_wav_base64").is_none());
+        }
+
+        assert_eq!(serde_json::to_value(&*state.self_model.lock().await).unwrap(), before, "affect untouched");
+        assert_eq!(crate::predictor::diagnostics(), jepa, "predictor untouched");
+        assert!(crate::predictor::engine().is_none(), "RGW_JEPA_MODE stays off by default");
     }
 
     #[tokio::test]
@@ -2257,6 +2673,9 @@ pub fn app_router(state: Arc<AppState>) -> Router {
         .route("/speak", post(speak_endpoint))
         .route("/dream", post(dream_endpoint))
         .route("/music/generate", post(music_generate_endpoint))
+        .route("/music/render", post(music_render_endpoint))
+        .route("/expression/preview", post(expression_preview_endpoint))
+        .route("/expression/render", post(expression_render_endpoint))
         // Signal ingest — external events feed into the cognitive loop
         .route("/ingest/signal", post(ingest_signal_endpoint))
         .route("/tom/record", post(tom_record_endpoint))

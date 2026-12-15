@@ -193,7 +193,7 @@ impl Admission {
         let class = match path {
             "/walk" | "/v1/chat/completions" | "/benchmark" | "/dream" => Some(&self.walks),
             "/ingest/signal" | "/tools/execute" => Some(&self.work),
-            "/prune" | "/music/generate" | "/speak" => Some(&self.maintenance),
+            "/prune" | "/music/generate" | "/music/render" | "/expression/render" | "/speak" => Some(&self.maintenance),
             p if p.starts_with("/motor/proposals/") && p.ends_with("/approve") => Some(&self.work),
             _ => None,
         };
@@ -446,7 +446,7 @@ mod tests {
             assert!(admission.acquire(path).is_err(), "{path}");
         }
         let prune = admission.acquire("/prune").unwrap();
-        for path in ["/prune", "/music/generate", "/speak"] {
+        for path in ["/prune", "/music/generate", "/music/render", "/expression/render", "/speak"] {
             assert!(admission.acquire(path).is_err());
         }
         drop((benchmark, walk, work, prune));

@@ -718,6 +718,45 @@ fn action_mean_is_learned_from_earlier_outcomes_only() {
 // ── Isolation ──
 
 #[test]
+fn trajectory_observation_is_read_only_and_bound_to_one_projection() {
+    let (model, nodes) = structured();
+    let off = Engine::new(JepaMode::Off, "alpha");
+    off.publish(model.clone());
+    assert_eq!(off.trajectory_observation(), None);
+    let engine = observing("alpha", &model);
+    assert_eq!(engine.trajectory_observation(), None, "no decision yet");
+
+    let first = decide(&engine, 0, "explore", Delivery::Sent);
+    let one = engine.trajectory_observation().unwrap();
+    assert_eq!((one.revision, one.states.len(), one.known_regions.len()), (model.revision(), 1, 0));
+    // Persistence stands in for missing evidence; it is not a prediction.
+    assert_eq!((one.predicted_next, one.resolved_surprise), (None, None));
+
+    decide(&engine, 1, "explore", Delivery::Sent);
+    decide(&engine, 2, "explore", Delivery::Queued);
+    let three = engine.trajectory_observation().unwrap();
+    let state = |k: usize| model.encode_path(&[a(k)]).unwrap();
+    assert_eq!(three.states, [state(0), state(1), state(2)], "oldest first, current last");
+    assert_eq!(three.known_regions, [state(1), state(0)], "earlier decisions, newest first");
+
+    // A resolved outcome is an earlier prediction checked against an observation.
+    engine.resolve(first, Some(nodes[1].embedding.as_slice()), Some(true));
+    assert_eq!(engine.trajectory_observation().unwrap().resolved_surprise, engine.transition(first).unwrap().surprise);
+
+    // Asking changes nothing.
+    let (counters, ledger) = (engine.diagnostics(), engine.ledger_len());
+    engine.trajectory_observation();
+    assert_eq!((engine.diagnostics(), engine.ledger_len()), (counters, ledger));
+
+    // A refit publishes another projection: the old trajectory is not comparable.
+    let (other_nodes, other_edges) = synthetic_graph(8, CHAINS, DIM);
+    let refit = Model::fit(&other_nodes, &other_edges, None);
+    assert_ne!(refit.revision(), model.revision());
+    engine.publish(refit);
+    assert_eq!(engine.trajectory_observation(), None);
+}
+
+#[test]
 fn personas_and_graphs_stay_isolated() {
     let (first_nodes, first_edges) = synthetic_graph(7, CHAINS, DIM);
     let (second_nodes, second_edges) = synthetic_graph(8, CHAINS, DIM);
