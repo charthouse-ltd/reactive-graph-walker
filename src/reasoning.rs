@@ -34,7 +34,7 @@
 //!
 //! Every node lives in a [`TemporalEpoch`]. A `hypothetical` node is a
 //! what-if: it never blocks, fails or retires a lived (`past` or `present`)
-//! fact, and never raises a contradiction against a `past` one. A consequence
+//! fact, and never raises a contradiction against a lived one. A consequence
 //! is never expected of a node recorded as having happened before its cause.
 //!
 //! [`backward_chain_unblock`] reads a report the other way round: from a
@@ -478,7 +478,9 @@ fn relation_cycles(graph: &ReasoningGraph, position: &HashMap<i32, usize>, relat
     let n = graph.nodes.len();
     let mut adjacency: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (edge, e) in graph.edges.iter().enumerate() {
-        if e.relation == relation {
+        if e.relation == relation
+            && !(graph.nodes[position[&e.from]].epoch == TemporalEpoch::Hypothetical
+                && graph.nodes[position[&e.to]].epoch != TemporalEpoch::Hypothetical) {
             adjacency[position[&e.from]].push((edge, position[&e.to]));
         }
     }
@@ -566,12 +568,6 @@ pub fn deduce(graph: &ReasoningGraph) -> DeductionReport {
     evaluate_with_hops(graph, MAX_CAUSAL_HOPS)
 }
 
-/// A what-if never contradicts a settled past fact; it has to be promoted
-/// to the present first.
-fn lived_past_against_what_if(a: TemporalEpoch, b: TemporalEpoch) -> bool {
-    matches!((a, b), (TemporalEpoch::Past, TemporalEpoch::Hypothetical) | (TemporalEpoch::Hypothetical, TemporalEpoch::Past))
-}
-
 fn evaluate_with_hops(graph: &ReasoningGraph, causal_hops: usize) -> DeductionReport {
     if let Err(error) = graph.validate() {
         return DeductionReport { error: Some(error), ..DeductionReport::default() };
@@ -590,7 +586,7 @@ fn evaluate_with_hops(graph: &ReasoningGraph, causal_hops: usize) -> DeductionRe
     let supersession = relation_cycles(graph, &position, CausalRelation::Supersedes);
     let mut successors = vec![Vec::new(); n];
     for e in &graph.edges {
-        if e.relation == CausalRelation::Supersedes {
+        if e.relation == CausalRelation::Supersedes && authority(position[&e.from], position[&e.to]) {
             successors[position[&e.from]].push(position[&e.to]);
         }
     }
@@ -676,7 +672,7 @@ fn evaluate_with_hops(graph: &ReasoningGraph, causal_hops: usize) -> DeductionRe
     // Chronology: `a` precedes `b` when `happened_before` edges lead from a to b.
     let mut later: Vec<Vec<usize>> = vec![Vec::new(); n];
     for e in &graph.edges {
-        if e.relation == CausalRelation::HappenedBefore {
+        if e.relation == CausalRelation::HappenedBefore && authority(position[&e.from], position[&e.to]) {
             later[position[&e.from]].push(position[&e.to]);
         }
     }
@@ -705,13 +701,14 @@ fn evaluate_with_hops(graph: &ReasoningGraph, causal_hops: usize) -> DeductionRe
     let mut expected_hops = vec![0u8; n];
     for hop in 1..=causal_hops.clamp(1, MAX_CAUSAL_HOPS) as u8 {
         let mut found: Vec<(usize, Vec<ProofStep>)> = Vec::new();
+        let mut queued = vec![false; n];
         for (edge, e) in graph.edges.iter().enumerate() {
             let (from, to) = (position[&e.from], position[&e.to]);
-            if e.relation != CausalRelation::Causes || blocked_proof[from].is_some() || superseded(from) || superseded(to) {
+            if e.relation != CausalRelation::Causes || !authority(from, to) || blocked_proof[from].is_some() || superseded(from) || superseded(to) {
                 continue;
             }
             let causing = if hop == 1 { status(from) == NodeStatus::ObservedActive } else { expected_hops[from] == hop - 1 };
-            if !causing || status(to) != NodeStatus::Unknown || expected_proof[to].is_some() || found.iter().any(|(node, _)| *node == to) {
+            if !causing || status(to) != NodeStatus::Unknown || expected_proof[to].is_some() || queued[to] {
                 continue;
             }
             // An effect recorded as earlier than its cause is not expected of it.
@@ -727,6 +724,7 @@ fn evaluate_with_hops(graph: &ReasoningGraph, causal_hops: usize) -> DeductionRe
                 }
                 None => vec![node_step(from), edge_step(graph, edge)],
             };
+            queued[to] = true;
             found.push((to, proof));
         }
         if found.is_empty() {
@@ -747,7 +745,7 @@ fn evaluate_with_hops(graph: &ReasoningGraph, causal_hops: usize) -> DeductionRe
             && status(to) == NodeStatus::ObservedActive
             && !superseded(from)
             && !superseded(to)
-            && !lived_past_against_what_if(epoch(from), epoch(to))
+            && authority(from, to) && authority(to, from)
             && seen.insert((from.min(to), from.max(to)))
         {
             conflicts.push(conflict(graph, ConflictKind::Contradiction, vec![from, to], vec![node_step(from), node_step(to), edge_step(graph, edge)]));
@@ -1798,9 +1796,14 @@ mod tests {
         let imagined = evaluate_graph(&in_epoch(base.clone(), &[(1, Hypothetical), (2, Past), (3, Hypothetical), (6, Hypothetical), (7, Hypothetical)]));
         assert!(imagined.conflicts.is_empty(), "a what-if never contradicts the lived past");
         assert!(imagined.deductions.is_empty(), "a what-if blocks, fails and retires nothing lived");
-        // Against the present, a what-if contradiction is still a question worth asking.
+        // The same boundary applies to the present, including indirect effects.
         let present = evaluate_graph(&in_epoch(base.clone(), &[(1, Hypothetical)]));
-        assert_eq!(present.conflicts.len(), 1);
+        assert!(present.conflicts.is_empty());
+        let mixed = in_epoch(graph(&[(1, ObservedActive), (2, ObservedActive), (3, Unknown), (4, ObservedActive)],
+            &[(1, Supersedes, 2), (2, Supersedes, 1), (4, Supersedes, 2), (1, Causes, 3),
+              (1, HappenedBefore, 2), (2, HappenedBefore, 1)]), &[(1, Hypothetical)]);
+        let report = deduce(&mixed);
+        assert!(report.conflicts.is_empty() && report.node(2).unwrap().superseded && !report.node(3).unwrap().expected);
         // Among themselves, what-ifs reason normally.
         let dreamt = evaluate_graph(&in_epoch(base.clone(), &[(3, Hypothetical), (4, Hypothetical), (5, Hypothetical), (6, Hypothetical), (7, Hypothetical), (8, Hypothetical)]));
         assert_eq!(facts(&dreamt), [(4, DerivedFact::Blocked), (5, DerivedFact::Blocked), (8, DerivedFact::Superseded)]);

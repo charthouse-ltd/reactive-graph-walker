@@ -43,6 +43,12 @@ pub const MAX_SANDBOX_TTL_SECS: f64 = 30.0 * 86_400.0;
 /// The relation a dream shortcut is staged under. It has no causal reading.
 pub const DREAM_SHORTCUT_RELATION: &str = "dream_insight";
 
+/// Reserved speculative labels cannot be submitted as permanent edges.
+pub fn speculative_relation(relation: &str) -> bool {
+    matches!(relation.trim().split(['_', '-', ':', ' ']).next().unwrap_or_default().to_ascii_lowercase().as_str(),
+        "dream" | "hypothesis" | "hypothetical" | "counterfactual" | "speculative")
+}
+
 /// `RGW_SANDBOX_ENABLED`: off unless set to `1`, `true` or `on`. Off means
 /// nothing is staged and no sidecar table is created.
 pub fn enabled_from_env_value(value: Option<&str>) -> bool {
@@ -204,6 +210,7 @@ pub enum SandboxError {
     /// A time to live must be finite, positive and at most [`MAX_SANDBOX_TTL_SECS`].
     InvalidTtl,
     InvalidTime,
+    IdExhausted,
     InvalidRelation { limit: usize },
     LabelTooLong { limit: usize },
     SelfEdge,
@@ -218,6 +225,7 @@ impl std::fmt::Display for SandboxError {
             Self::InvalidCoherence => write!(f, "coherence must be within 0..=1"),
             Self::InvalidPredictionError => write!(f, "prediction_error must be finite and not negative"),
             Self::InvalidTtl => write!(f, "ttl_secs must be positive and at most {MAX_SANDBOX_TTL_SECS}"),
+            Self::IdExhausted => write!(f, "sandbox id range exhausted"),
             Self::InvalidTime => write!(f, "timestamps must be finite"),
             Self::InvalidRelation { limit } => write!(f, "relation needs 1..={limit} characters"),
             Self::LabelTooLong { limit } => write!(f, "label is longer than {limit} characters"),
@@ -339,6 +347,9 @@ fn expiry(now_secs: f64, ttl_secs: Option<f64>) -> Result<f64, SandboxError> {
     if !(ttl.is_finite() && ttl > 0.0 && ttl <= MAX_SANDBOX_TTL_SECS) {
         return Err(SandboxError::InvalidTtl);
     }
+    if now_secs + ttl <= now_secs || !(now_secs + ttl).is_finite() {
+        return Err(SandboxError::InvalidTtl);
+    }
     Ok(now_secs + ttl)
 }
 
@@ -397,7 +408,7 @@ impl SandboxGraph {
             if node.label.chars().count() > MAX_NODE_LABEL_CHARS {
                 return Err(SandboxError::LabelTooLong { limit: MAX_NODE_LABEL_CHARS });
             }
-            if !(node.created_at_secs.is_finite() && node.expires_at_secs.is_finite()) {
+            if !(node.created_at_secs.is_finite() && node.expires_at_secs.is_finite() && node.expires_at_secs > node.created_at_secs) {
                 return Err(SandboxError::InvalidTime);
             }
             if node.id < 0 || !ids.insert(node.id) {
@@ -411,7 +422,7 @@ impl SandboxGraph {
             if edge.source_node == edge.target_node {
                 return Err(SandboxError::SelfEdge);
             }
-            if !(edge.created_at_secs.is_finite() && edge.expires_at_secs.is_finite()) {
+            if !(edge.created_at_secs.is_finite() && edge.expires_at_secs.is_finite() && edge.expires_at_secs > edge.created_at_secs) {
                 return Err(SandboxError::InvalidTime);
             }
             if edge.id < 0 || !ids.insert(edge.id) {
@@ -421,7 +432,7 @@ impl SandboxGraph {
         }
         nodes.sort_by_key(|node| node.id);
         edges.sort_by_key(|edge| edge.id);
-        let next_id = ids.iter().max().map_or(0, |id| id + 1);
+        let next_id = ids.iter().max().map_or(Ok(0), |id| id.checked_add(1).ok_or(SandboxError::IdExhausted))?;
         Ok(SandboxGraph { nodes, edges, next_id })
     }
 
@@ -469,11 +480,12 @@ impl SandboxGraph {
             }
             return Ok(known.id);
         }
+        let next = self.next_id.checked_add(1).ok_or(SandboxError::IdExhausted)?;
         if !make_room(&mut self.nodes, MAX_SANDBOX_NODES, now_secs, |n| n.expires_at_secs, |n| n.status, |n| n.id) {
             return Err(SandboxError::Full { entry: EntryKind::Node, limit: MAX_SANDBOX_NODES });
         }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = next;
         self.nodes.push(SandboxNode {
             id,
             origin: candidate.origin,
@@ -513,11 +525,12 @@ impl SandboxGraph {
             }
             return Ok(known.id);
         }
+        let next = self.next_id.checked_add(1).ok_or(SandboxError::IdExhausted)?;
         if !make_room(&mut self.edges, MAX_SANDBOX_EDGES, now_secs, |e| e.expires_at_secs, |e| e.status, |e| e.id) {
             return Err(SandboxError::Full { entry: EntryKind::Edge, limit: MAX_SANDBOX_EDGES });
         }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = next;
         self.edges.push(SandboxEdge {
             id,
             origin: candidate.origin,
@@ -537,6 +550,9 @@ impl SandboxGraph {
     /// Drop every entry whose time is up, whatever its status. Returns how
     /// many were dropped.
     pub fn prune_expired(&mut self, now_secs: f64) -> usize {
+        if !now_secs.is_finite() {
+            return 0;
+        }
         let before = self.nodes.len() + self.edges.len();
         self.nodes.retain(|node| node.expires_at_secs > now_secs);
         self.edges.retain(|edge| edge.expires_at_secs > now_secs);
@@ -574,6 +590,12 @@ impl SandboxGraph {
         now_secs: f64,
     ) -> PromotionBatch {
         let mut batch = PromotionBatch::default();
+        if !now_secs.is_finite() || valid_scores(gate.min_coherence, Some(gate.max_prediction_error)).is_err()
+            || graph.nodes.iter().any(|n| n.epoch == TemporalEpoch::Hypothetical)
+        {
+            batch.refused = true;
+            return batch;
+        }
         for status in self
             .nodes
             .iter_mut()
@@ -585,13 +607,15 @@ impl SandboxGraph {
             *status = SandboxStatus::Expired;
             batch.expired += 1;
         }
-        if report.error.is_some() || report.truncated || graph.validate().is_err() {
+        // The supplied report may predate the graph. Recompute the baseline.
+        let lived = deduce(graph);
+        if report.error.is_some() || report.truncated || lived.error.is_some() || lived.truncated {
             batch.refused = true;
             self.prune_expired(now_secs);
             return batch;
         }
 
-        let baseline: HashSet<(ConflictKind, Vec<i32>)> = report.conflicts.iter().map(|c| (c.kind, c.nodes.clone())).collect();
+        let baseline: HashSet<(ConflictKind, Vec<i32>)> = lived.conflicts.iter().map(|c| (c.kind, c.nodes.clone())).collect();
         let observed: Option<HashSet<i32>> = observed_nodes.map(|nodes| nodes.iter().copied().collect());
         let seen = |node: i32| observed.as_ref().is_none_or(|set| set.contains(&node));
         let within_gate = |coherence: f32, prediction_error: Option<f32>| {
@@ -606,7 +630,7 @@ impl SandboxGraph {
             }
         };
         // What the deduction with a candidate has that the one without did not.
-        let new_conflict = |trial: &ReasoningGraph| {
+        let new_conflict = |trial: &ReasoningGraph, ends: &[i32]| {
             let tried = deduce(trial);
             if tried.error.is_some() || tried.truncated {
                 return Some(RejectionReason::IncompleteDeduction);
@@ -614,12 +638,40 @@ impl SandboxGraph {
             tried
                 .conflicts
                 .into_iter()
-                .find(|c| !baseline.contains(&(c.kind, c.nodes.clone())))
+                .find(|c| !baseline.contains(&(c.kind, c.nodes.clone()))
+                    || (!ends.is_empty() && ends.iter().all(|id| c.nodes.contains(id))))
                 .map(|c| RejectionReason::IntroducesConflict { conflict: c.kind, nodes: c.nodes })
         };
 
         let mut trial = graph.clone();
         let mut known: HashSet<i32> = trial.nodes.iter().map(|node| node.id).collect();
+        // Include prior promotions so splitting a cycle across requests
+        // cannot bypass validation. Current lived observations take priority.
+        let mut assumed = HashSet::new();
+        for node in self.nodes.iter().filter(|n| n.status == SandboxStatus::Promoted && n.expires_at_secs > now_secs) {
+            assumed.insert(node.node);
+            if known.insert(node.node) {
+                trial.nodes.push(FactNode {
+                    id: node.node, label: node.label.clone(), status: node.assumed_status,
+                    epoch: TemporalEpoch::Present, stored_at_secs: Some(node.created_at_secs),
+                });
+            } else if let Some(current) = trial.nodes.iter_mut().find(|n| n.id == node.node && n.status == NodeStatus::Unknown) {
+                current.status = node.assumed_status;
+            }
+        }
+        for edge in self.edges.iter().filter(|e| e.status == SandboxStatus::Promoted && e.expires_at_secs > now_secs) {
+            if let Some(relation) = CausalRelation::from_edge_type(&edge.relation) {
+                let prior = CausalEdge { from: edge.source_node, relation, to: edge.target_node };
+                if !trial.edges.contains(&prior) {
+                    trial.edges.push(prior);
+                }
+            }
+        }
+        if new_conflict(&trial, &[]).is_some() {
+            batch.refused = true;
+            self.prune_expired(now_secs);
+            return batch;
+        }
         let mut node_verdict: HashMap<usize, Result<(), RejectionReason>> = HashMap::new();
         // Sandbox-only nodes placed in the trial graph, and those left waiting.
         let mut placed: HashMap<i32, usize> = HashMap::new();
@@ -638,11 +690,15 @@ impl SandboxGraph {
                 batch.deferred += 1;
                 continue;
             }
+            if !assumed.insert(node.node) {
+                node_verdict.insert(index, Err(RejectionReason::Redundant));
+                continue;
+            }
             if let Some(position) = trial.nodes.iter().position(|n| n.id == node.node) {
                 // A counterfactual about a known node: imagine its status.
                 let lived = trial.nodes[position].status;
                 trial.nodes[position].status = node.assumed_status;
-                let verdict = new_conflict(&trial).map_or(Ok(()), Err);
+                let verdict = new_conflict(&trial, &[node.node]).map_or(Ok(()), Err);
                 if verdict.is_err() {
                     trial.nodes[position].status = lived;
                 }
@@ -673,12 +729,12 @@ impl SandboxGraph {
                 edge_verdict.push((index, Err(reason)));
                 continue;
             }
-            if ends.iter().any(|node| !seen(*node) || waiting.contains(node)) {
-                batch.deferred += 1;
+            if let Some(node) = ends.into_iter().find(|node| !known.contains(node) && !waiting.contains(node)) {
+                edge_verdict.push((index, Err(RejectionReason::UnknownNode { node })));
                 continue;
             }
-            if let Some(node) = ends.into_iter().find(|node| !known.contains(node)) {
-                edge_verdict.push((index, Err(RejectionReason::UnknownNode { node })));
+            if ends.iter().any(|node| !seen(*node) || waiting.contains(node)) {
+                batch.deferred += 1;
                 continue;
             }
             let verdict = match CausalRelation::from_edge_type(&edge.relation) {
@@ -686,11 +742,17 @@ impl SandboxGraph {
                     let candidate = CausalEdge { from: edge.source_node, relation, to: edge.target_node };
                     if trial.edges.contains(&candidate) {
                         Err(RejectionReason::Redundant)
+                    } else if relation == CausalRelation::Contradicts && ends.iter().all(|id|
+                        lived.node(*id).is_some_and(|n| n.status == NodeStatus::ObservedActive && !n.superseded))
+                    {
+                        let mut nodes = ends.to_vec();
+                        nodes.sort_unstable();
+                        Err(RejectionReason::IntroducesConflict { conflict: ConflictKind::Contradiction, nodes })
                     } else if trial.edges.len() >= MAX_REASONING_EDGES {
                         Err(RejectionReason::GraphBound)
                     } else {
                         trial.edges.push(candidate);
-                        match new_conflict(&trial) {
+                        match new_conflict(&trial, &ends) {
                             Some(reason) => {
                                 trial.edges.pop();
                                 Err(reason)
@@ -701,7 +763,7 @@ impl SandboxGraph {
                 }
                 // No causal reading: nothing to deduce, but two facts that
                 // actively contradict each other are not associated.
-                None if report.conflicts.iter().any(|c| c.kind == ConflictKind::Contradiction && ends.iter().all(|node| c.nodes.contains(node))) => {
+                None if lived.conflicts.iter().any(|c| c.kind == ConflictKind::Contradiction && ends.iter().all(|node| c.nodes.contains(node))) => {
                     Err(RejectionReason::ContradictoryEndpoints)
                 }
                 None => Ok(()),
@@ -733,6 +795,15 @@ impl SandboxGraph {
             }
         }
 
+        if !fallen.is_empty() {
+            trial.nodes.retain(|n| !fallen.contains(&n.id));
+            trial.edges.retain(|e| !fallen.contains(&e.from) && !fallen.contains(&e.to));
+            if new_conflict(&trial, &[]).is_some() {
+                batch.refused = true;
+                self.prune_expired(now_secs);
+                return batch;
+            }
+        }
         let mut node_verdict: Vec<_> = node_verdict.into_iter().collect();
         node_verdict.sort_by_key(|(index, _)| self.nodes[*index].id);
         for (index, verdict) in node_verdict {
@@ -865,6 +936,7 @@ mod tests {
         sandbox.stage_edge(EdgeCandidate { ttl_secs: Some(10.0), ..edge(SandboxOrigin::Dream, 1, "similar", 2, 0.9) }, 0.0).unwrap();
         sandbox.stage_edge(EdgeCandidate { ttl_secs: Some(100.0), ..edge(SandboxOrigin::Dream, 2, "similar", 3, 0.9) }, 0.0).unwrap();
         sandbox.stage_node(NodeCandidate { ttl_secs: Some(10.0), ..node(9, Unknown) }, 0.0).unwrap();
+        assert_eq!(sandbox.prune_expired(f64::NAN), 0);
         assert_eq!(sandbox.prune_expired(9.9), 0);
         let mut copy = sandbox.clone();
         assert_eq!(copy.prune_expired(10.0), 2, "an entry is gone at its expiry time");
@@ -908,7 +980,7 @@ mod tests {
 
         let batch = sandbox.validate_and_promote(&g, &before, None, &PromotionGate::default(), 1.0);
         let promoted: Vec<i64> = batch.edges.iter().map(|e| e.id).collect();
-        assert_eq!(promoted, [ids[0], ids[9], ids[10]]);
+        assert_eq!(promoted, [ids[0], ids[9]]);
         assert!(batch.edges.iter().all(|e| e.status == SandboxStatus::Promoted && e.epoch == TemporalEpoch::Present));
         let reasons: Vec<(i64, RejectionReason)> = batch.rejected.iter().map(|r| (r.id, r.reason.clone())).collect();
         assert_eq!(reasons, [
@@ -920,9 +992,10 @@ mod tests {
             (ids[6], RejectionReason::HighPredictionError { prediction_error: 0.9, max: 0.5 }),
             (ids[7], RejectionReason::UnknownNode { node: 99 }),
             (ids[8], RejectionReason::Redundant),
+            (ids[10], RejectionReason::IntroducesConflict { conflict: ConflictKind::Contradiction, nodes: vec![1, 2] }),
         ]);
         assert_eq!((batch.host_writes, batch.llm_calls, batch.expired, batch.deferred, batch.refused), (0, 0, 0, 0, false));
-        assert_eq!(sandbox.counts(), SandboxCounts { nodes: 0, edges: 11, staged: 0, promoted: 3, rejected: 8, expired: 0 });
+        assert_eq!(sandbox.counts(), SandboxCounts { nodes: 0, edges: 11, staged: 0, promoted: 2, rejected: 9, expired: 0 });
         assert!(sandbox.edges().iter().filter(|e| e.status == SandboxStatus::Rejected).all(|e| e.epoch == TemporalEpoch::Hypothetical));
         // The lived graph and its report are untouched, and a second pass has nothing left to judge.
         assert_eq!(evaluate_graph(&g), before);
@@ -967,6 +1040,11 @@ mod tests {
 
     #[test]
     fn unobserved_entries_wait_and_an_incomplete_report_judges_nothing() {
+        let active = graph(&[(1, ObservedActive), (2, ObservedActive)], &[]);
+        let mut masked = SandboxGraph::new();
+        masked.stage_node(node(1, Unknown), 0.0).unwrap();
+        masked.stage_edge(edge(SandboxOrigin::Dream, 1, "contradicts", 2, 0.9), 0.0).unwrap();
+        assert!(validate(&mut masked, &active, None, 1.0).edges.is_empty());
         let g = graph(&[(1, Unknown), (2, Unknown), (3, Unknown)], &[]);
         let mut sandbox = SandboxGraph::new();
         let seen = sandbox.stage_edge(edge(SandboxOrigin::Dream, 1, "similar", 2, 0.9), 0.0).unwrap();
@@ -986,6 +1064,17 @@ mod tests {
         // Observed later, they are judged then.
         let later = validate(&mut sandbox, &g, Some(&[1, 2, 3, 60]), 2.0);
         assert_eq!((later.nodes.len(), later.edges.len(), later.deferred), (1, 2, 0));
+
+        for relation in ["happened_before", "supersedes"] {
+            let mut split = SandboxGraph::new();
+            split.stage_edge(edge(SandboxOrigin::Dream, 1, relation, 2, 0.9), 0.0).unwrap();
+            let invalid = PromotionGate { min_coherence: f32::NAN, ..PromotionGate::default() };
+            assert!(split.validate_and_promote(&g, &evaluate_graph(&g), None, &invalid, 1.0).refused);
+            assert!(validate(&mut split, &g, None, f64::NAN).refused);
+            assert_eq!(validate(&mut split, &g, None, 1.0).edges.len(), 1);
+            split.stage_edge(edge(SandboxOrigin::Dream, 2, relation, 1, 0.9), 2.0).unwrap();
+            assert_eq!(validate(&mut split, &g, None, 3.0).rejected.len(), 1);
+        }
 
         // A custom gate is honoured.
         let mut strict = SandboxGraph::new();

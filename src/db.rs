@@ -269,6 +269,11 @@ pub async fn create_edge(
     weight: f32,
     emotional_charge: f32,
 ) -> Result<i32, sqlx::Error> {
+    if crate::sandbox::enabled_from_env_value(std::env::var("RGW_SANDBOX_ENABLED").ok().as_deref())
+        && crate::sandbox::speculative_relation(edge_type)
+    {
+        return Err(sqlx::Error::Protocol("speculative edges require sandbox staging".into()));
+    }
     let row = sqlx::query(
         "INSERT INTO memory_edges (source_id, target_id, edge_type, weight, emotional_charge, \
          traversal_count, last_traversed, created_at) \
@@ -1162,6 +1167,29 @@ pub async fn ensure_sandbox_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('rgw_world_schema')::bigint)").execute(&mut *tx).await?;
     sqlx::Executor::execute(&mut *tx, SANDBOX_DDL).await?;
+    // A bounded, unique slot per scope also protects against concurrent
+    // inserts outside the application. Backfill earlier schemas atomically.
+    for (table, limit) in [
+        ("rgw_world_sandbox_nodes", crate::sandbox::MAX_SANDBOX_NODES),
+        ("rgw_world_sandbox_edges", crate::sandbox::MAX_SANDBOX_EDGES),
+    ] {
+        let installed = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = 'slot' AND NOT attisdropped)",
+        ).bind(table).fetch_one(&mut *tx).await?;
+        if !installed {
+            let migration = format!("
+                ALTER TABLE {table} ADD COLUMN slot integer CHECK (slot BETWEEN 1 AND {limit});
+                WITH numbered AS (
+                    SELECT persona_key, graph_key, id, row_number() OVER (PARTITION BY persona_key, graph_key ORDER BY id)::integer AS slot
+                    FROM {table}
+                )
+                UPDATE {table} AS t SET slot = n.slot FROM numbered AS n
+                WHERE t.persona_key = n.persona_key AND t.graph_key = n.graph_key AND t.id = n.id;
+                ALTER TABLE {table} ALTER COLUMN slot SET NOT NULL, ADD UNIQUE (persona_key, graph_key, slot);
+            ");
+            sqlx::Executor::execute(&mut *tx, migration.as_str()).await?;
+        }
+    }
     tx.commit().await
 }
 
@@ -1238,11 +1266,17 @@ async fn read_sandbox(conn: &mut sqlx::PgConnection, persona_key: &str, graph_ke
 /// nothing. Fails closed: rows that do not decode or break a bound of the
 /// sandbox are an `Err`, never a partly loaded sandbox.
 pub async fn load_sandbox(pool: &PgPool, persona_key: &str, graph_key: &str) -> Result<crate::sandbox::SandboxGraph, sqlx::Error> {
-    if !table_exists(pool, "rgw_world_sandbox_nodes").await? || !table_exists(pool, "rgw_world_sandbox_edges").await? {
-        return Ok(crate::sandbox::SandboxGraph::new());
-    }
-    let mut conn = pool.acquire().await?;
-    read_sandbox(&mut conn, persona_key, graph_key).await
+    let mut tx = predictor_graph_snapshot(pool).await?;
+    let tables = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT to_regclass('rgw_world_sandbox_nodes') IS NOT NULL, to_regclass('rgw_world_sandbox_edges') IS NOT NULL",
+    ).fetch_one(&mut *tx).await?;
+    let graph = match tables {
+        (false, false) => crate::sandbox::SandboxGraph::new(),
+        (true, true) => read_sandbox(&mut tx, persona_key, graph_key).await?,
+        _ => return Err(sqlx::Error::Protocol("incomplete sandbox schema".into())),
+    };
+    tx.commit().await?;
+    Ok(graph)
 }
 
 /// Load the sandbox, apply `change`, and store what it left, as one
@@ -1281,9 +1315,9 @@ pub async fn update_sandbox<T>(
         // The rows travel as one JSON document each; the column list is fixed here.
         sqlx::query(
             "INSERT INTO rgw_world_sandbox_nodes (persona_key, graph_key, id, origin, epoch, node_id, label, assumed_status, \
-                coherence, prediction_error, created_at_secs, expires_at_secs, status) \
+                coherence, prediction_error, created_at_secs, expires_at_secs, status, slot) \
              SELECT $1, $2, r.id, r.origin, r.epoch, r.node, r.label, r.assumed_status, \
-                r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status \
+                r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status, row_number() OVER (ORDER BY r.id)::integer \
              FROM jsonb_to_recordset($3::text::jsonb) AS r(id BIGINT, origin TEXT, epoch TEXT, node INT, label TEXT, assumed_status TEXT, \
                 coherence REAL, prediction_error REAL, created_at_secs DOUBLE PRECISION, expires_at_secs DOUBLE PRECISION, status TEXT)",
         )
@@ -1294,9 +1328,9 @@ pub async fn update_sandbox<T>(
         .await?;
         sqlx::query(
             "INSERT INTO rgw_world_sandbox_edges (persona_key, graph_key, id, origin, epoch, source_node, target_node, relation, \
-                coherence, prediction_error, created_at_secs, expires_at_secs, status) \
+                coherence, prediction_error, created_at_secs, expires_at_secs, status, slot) \
              SELECT $1, $2, r.id, r.origin, r.epoch, r.source_node, r.target_node, r.relation, \
-                r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status \
+                r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status, row_number() OVER (ORDER BY r.id)::integer \
              FROM jsonb_to_recordset($3::text::jsonb) AS r(id BIGINT, origin TEXT, epoch TEXT, source_node INT, target_node INT, relation TEXT, \
                 coherence REAL, prediction_error REAL, created_at_secs DOUBLE PRECISION, expires_at_secs DOUBLE PRECISION, status TEXT)",
         )
@@ -1543,6 +1577,19 @@ async fn live_graph_snapshot(pool: &PgPool) -> Result<(sqlx::Transaction<'static
     sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
     check_graph_owner(&mut tx, &scope, true).await?;
     Ok((tx, scope.persona))
+}
+
+/// Restrict speculative walks to the same owner as the live graph.
+pub async fn dream_nodes(pool: &PgPool, ids: &[i32]) -> Result<std::collections::HashSet<i32>, sqlx::Error> {
+    let (mut tx, owner) = live_graph_snapshot(pool).await?;
+    let filter = if owner.is_some() { "persona = $2" } else { "$2::text IS NULL" };
+    let nodes = sqlx::query_scalar::<_, i32>(&format!("SELECT id FROM memory_vectors WHERE id = ANY($1::integer[]) AND {filter}"))
+        .bind(ids)
+        .bind(owner.as_deref())
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(nodes.into_iter().collect())
 }
 
 /// The typed neighbourhood of `seed_node_ids`: every node reachable in at

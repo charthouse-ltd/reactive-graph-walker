@@ -107,7 +107,8 @@ pub fn three_factor_plasticity_delta(base_delta: f32, prediction_error: f32, eli
         return 0.0;
     }
     let factor = |x: f32| 0.5 + if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.5 };
-    (base_delta * factor(prediction_error) * factor(eligibility)).clamp(-MAX_PLASTICITY_DELTA, MAX_PLASTICITY_DELTA)
+    let delta = (base_delta * factor(prediction_error) * factor(eligibility)).clamp(-MAX_PLASTICITY_DELTA, MAX_PLASTICITY_DELTA);
+    if delta == 0.0 && base_delta != 0.0 { f32::from_bits(1).copysign(base_delta) } else { delta }
 }
 
 /// Most of an edge's score lateral inhibition may take away.
@@ -420,7 +421,8 @@ pub fn walk_single(
                 // Lateral inhibition: an inhibitory edge toward a node other
                 // walkers already occupy is damped (0 for every other edge).
                 let competitor_energy = collective_ref.and_then(|c| c.visited_nodes.get(&next_id)).copied().unwrap_or(0) as f32;
-                (e, score * (1.0 - lateral_inhibition_penalty(&e.edge_type, competitor_energy)))
+                let score = score * (1.0 - lateral_inhibition_penalty(&e.edge_type, competitor_energy));
+                (e, if score.is_finite() { score.clamp(f32::EPSILON, 1e30) } else { f32::EPSILON })
             }).collect()
         };
 
@@ -2173,6 +2175,9 @@ mod tests {
         assert!(three_factor_plasticity_delta(-base, 1.0, 1.0) < 0.0);
         for wild in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(three_factor_plasticity_delta(wild, 0.5, 0.5), 0.0);
+        }
+        for tiny in [f32::from_bits(1), -f32::from_bits(1)] {
+            assert_eq!(three_factor_plasticity_delta(tiny, 0.0, 0.0), tiny);
         }
         for huge in [1e30, -1e30, f32::MAX, 10.0] {
             let delta = three_factor_plasticity_delta(huge, 1.0, 1.0);

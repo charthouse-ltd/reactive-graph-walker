@@ -83,6 +83,17 @@ pub async fn dream(
     motor_gate: &crate::motor::MotorGate,
     config: DreamConfig,
 ) -> DreamReport {
+    dream_with_sandbox(pool, self_model, motor_gate, config, false).await
+}
+
+pub async fn dream_with_sandbox(
+    pool: &PgPool,
+    self_model: &Arc<tokio::sync::Mutex<SelfModel>>,
+    motor_gate: &crate::motor::MotorGate,
+    config: DreamConfig,
+    sandbox: bool,
+) -> DreamReport {
+    let sandbox = sandbox || crate::sandbox::enabled_from_env_value(std::env::var("RGW_SANDBOX_ENABLED").ok().as_deref());
     let start = Instant::now();
 
     // Compliant mode: no dreaming. Graph stays frozen.
@@ -156,7 +167,7 @@ pub async fn dream(
     let knowledge_domains = db::all_knowledge_domains(pool).await.unwrap_or_default();
     let kd_for_walks = knowledge_domains.clone(); // moved into the walk closure; original kept for Phase 4
 
-    let dream_results: Vec<DreamWalkResult> = tokio::task::spawn_blocking(move || {
+    let mut dream_results: Vec<DreamWalkResult> = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         (0..config.n_walks)
             .into_par_iter()
@@ -168,6 +179,14 @@ pub async fn dream(
     })
     .await
     .unwrap_or_default();
+
+    // A shortcut also depends on the intermediate nodes. Discard the whole
+    // walk if any of them is missing or belongs to a different graph.
+    if sandbox {
+        let ids: Vec<i32> = dream_results.iter().flat_map(|walk| walk.node_path.iter().copied()).collect();
+        let owned = db::dream_nodes(pool, &ids).await.unwrap_or_default();
+        dream_results.retain(|walk| walk.node_path.iter().all(|id| owned.contains(id)));
+    }
 
     // Phase 3: Analyze dream walks for novel connections: pairs of nodes in
     // different domains that the walk reached several hops apart and never
@@ -212,7 +231,7 @@ pub async fn dream(
     // Without it, the behaviour of earlier versions is kept: each kept
     // connection becomes a weak `dream_insight` edge.
     let mut edges_created = 0;
-    if crate::sandbox::enabled_from_env_value(std::env::var("RGW_SANDBOX_ENABLED").ok().as_deref()) {
+    if sandbox {
         let candidates = dream_candidates(&kept);
         if !candidates.is_empty() {
             let scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
@@ -234,7 +253,7 @@ pub async fn dream(
                 conn.source_node,
                 conn.target_node,
                 crate::sandbox::DREAM_SHORTCUT_RELATION,
-                conn.walk_weight.min(0.5), // Dream edges start weak
+                conn.walk_weight.clamp(MIN_WEIGHT_FLOOR, 0.5), // Dream edges start weak
                 0.0,
             ).await {
                 Ok(_) => edges_created += 1,
@@ -319,10 +338,7 @@ struct DreamWalkResult {
 /// and which the walk never joined in a single hop.
 ///
 /// A hop the walk took is an edge that already exists, so proposing it again
-/// adds nothing; [`cross_domain_connections`] lists exactly those hops and
-/// they are excluded here, together with the seed's own first hop. What is
-/// left is what a dream is for: two things far apart that turned out to be
-/// reachable from one another.
+/// adds nothing, even when a domain lookup failed on that hop.
 ///
 /// Positions follow the walk: `node_path[0]` is the seed (its domain is
 /// `seed_domain`), `domains_path[i]` is the domain of `node_path[i + 1]`, and
@@ -336,14 +352,10 @@ fn long_range_shortcuts(node_path: &[i32], domains_path: &[String], hop_weights:
     let n = node_path.len().min(domains_path.len() + 1);
     let domain = |i: usize| if i == 0 { seed_domain } else { domains_path[i - 1].as_str() };
     let unordered = |a: i32, b: i32| (a.min(b), a.max(b));
-    let mut already: std::collections::HashSet<(i32, i32)> =
-        cross_domain_connections(node_path, domains_path, 0.0).iter().map(|hop| unordered(hop.source_node, hop.target_node)).collect();
-    if n >= 2 {
-        already.insert(unordered(node_path[0], node_path[1]));
-    }
+    let already: std::collections::HashSet<_> = node_path.windows(2).map(|pair| unordered(pair[0], pair[1])).collect();
     let path_strength = |i: usize, k: usize| match hop_weights.get(i..k) {
         Some(hops) if !hops.is_empty() => {
-            let mean = hops.iter().copied().filter(|w| w.is_finite()).sum::<f32>() / hops.len() as f32;
+            let mean = (hops.iter().copied().filter(|w| w.is_finite()).map(f64::from).sum::<f64>() / hops.len() as f64) as f32;
             mean.max(0.0)
         }
         _ => 0.0,
@@ -460,13 +472,13 @@ pub const MAX_SWS_DOWNSCALE_RATE: f32 = 0.5;
 /// cycle moves `rate` of the way toward [`MIN_WEIGHT_FLOOR`]; a reinforced
 /// edge keeps its weight. Relative order among stale edges is preserved.
 ///
-/// The result is finite and never below the floor unless the weight already
-/// was (a weight under the floor is left alone, never raised). Nothing is
+/// The result is finite and never below the floor. Nothing is
 /// deleted by this function or by anything that calls it.
 pub fn synaptic_homeostasis_weight(weight: f32, reinforced: bool, rate: f32) -> f32 {
     if !weight.is_finite() {
         return MIN_WEIGHT_FLOOR;
     }
+    let weight = weight.clamp(MIN_WEIGHT_FLOOR, 1.0);
     if reinforced || weight <= MIN_WEIGHT_FLOOR {
         return weight;
     }
@@ -491,6 +503,7 @@ pub fn downscale_stale_weights(edges: &[SleepEdge], rate: f32) -> Vec<(i32, f32)
     edges
         .iter()
         .filter_map(|edge| {
+            if edge.reinforced || !(MIN_WEIGHT_FLOOR..=1.0).contains(&edge.weight) { return None; }
             let delta = synaptic_homeostasis_weight(edge.weight, edge.reinforced, rate) - edge.weight;
             (delta.is_finite() && delta < 0.0).then_some((edge.id, delta))
         })
@@ -574,6 +587,7 @@ pub fn prioritize_swr_replay(candidates: &[ReplayCandidate], limit: usize) -> Ve
 /// `node_path[i + 1]` (invariant: `domains_path.len() == node_path.len() - 1`).
 /// A hop from `node_path[i + 1]` to `node_path[i + 2]` is cross-domain when both
 /// domains are known (non-empty) and differ.
+#[cfg(test)]
 fn cross_domain_connections(
     node_path: &[i32],
     domains_path: &[String],
@@ -866,6 +880,7 @@ pub fn start_dream_loop(
     pool: PgPool,
     self_model: Arc<tokio::sync::Mutex<SelfModel>>,
     motor_gate: Arc<crate::motor::MotorGate>,
+    brain: Arc<crate::api::BrainState>,
 ) {
     tokio::spawn(async move {
         let config = DreamConfig {
@@ -896,7 +911,8 @@ pub fn start_dream_loop(
             tokio::time::sleep(std::time::Duration::from_secs_f64(cycle_secs)).await;
 
             // ── Run a dream cycle ──
-            let report = dream(&pool, &self_model, &motor_gate, config.clone()).await;
+            let sandbox = brain.sandbox_enabled() || crate::sandbox::enabled_from_env_value(std::env::var("RGW_SANDBOX_ENABLED").ok().as_deref());
+            let report = dream_with_sandbox(&pool, &self_model, &motor_gate, config.clone(), sandbox).await;
             if report.edges_created > 0 || report.connections_kept > 0 {
                 tracing::info!(
                     "[dream] Cycle: {} edges created, {} connections kept, {} insights (energy={:.2})",
@@ -927,7 +943,7 @@ pub fn start_dream_loop(
             let auto_prune = std::env::var("RGW_ENABLE_AUTO_PRUNE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            if auto_prune && energy < 0.3 {
+            if auto_prune && !sandbox && !brain.sandbox_enabled() && energy < 0.3 {
                 match db::prune_nodes(&pool, 0.1, 7).await {
                     Ok(prune_count) if prune_count > 0 => {
                         tracing::warn!(
@@ -1056,6 +1072,9 @@ mod tests {
         // The seed's own first hop is an existing edge as well.
         let seeded = long_range_shortcuts(&[1, 2, 3, 2, 1], &doms(&["b", "b", "b", "a"]), &[0.5; 4], "a");
         assert!(seeded.iter().all(|c| (c.source_node.min(c.target_node), c.source_node.max(c.target_node)) != (1, 2)), "{:?}", pairs(&seeded));
+        assert!(long_range_shortcuts(&[9, 1, 2, 3, 1], &doms(&["", "b", "b", "a"]), &[0.5; 4], "")
+            .iter().all(|c| (c.source_node, c.target_node) != (2, 1)));
+        assert!(long_range_shortcuts(&[1, 2, 3], &doms(&["a", "b"]), &[f32::MAX; 2], "a")[0].walk_weight.is_finite());
         // Missing hop weights still give a shortcut, with no strength to speak of.
         assert_eq!(long_range_shortcuts(&[1, 2, 3], &doms(&["a", "b"]), &[], "s")[0].walk_weight, 0.0);
     }
@@ -1156,11 +1175,11 @@ mod tests {
             (strong, weak) = (s, w);
         }
         assert!(strong >= MIN_WEIGHT_FLOOR && strong - MIN_WEIGHT_FLOOR < 1e-3 && strong > 0.0);
-        // At or under the floor nothing moves; garbage becomes the floor; the rate is bounded.
+        // Sub-floor inputs become the floor; garbage becomes the floor; the rate is bounded.
         for (weight, rate, expected) in [
             (MIN_WEIGHT_FLOOR, 0.5, MIN_WEIGHT_FLOOR),
-            (0.01, 0.5, 0.01),
-            (-3.0, 0.5, -3.0),
+            (0.01, 0.5, MIN_WEIGHT_FLOOR),
+            (-3.0, 0.5, MIN_WEIGHT_FLOOR),
             (f32::NAN, 0.5, MIN_WEIGHT_FLOOR),
             (f32::INFINITY, 0.5, MIN_WEIGHT_FLOOR),
             (0.85, f32::NAN, 0.85),

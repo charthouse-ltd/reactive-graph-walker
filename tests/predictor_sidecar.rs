@@ -1629,13 +1629,12 @@ async fn a_persona_arriving_during_graph_load_is_not_trained_on() -> anyhow::Res
 
 const SANDBOX_TABLES: &str = "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema() AND tablename IN ('rgw_world_sandbox_nodes', 'rgw_world_sandbox_edges')";
 
-async fn memory_rows(pool: &sqlx::PgPool) -> anyhow::Result<(i64, i64, i64)> {
-    Ok((
-        count(pool, "SELECT count(*) FROM memory_vectors").await?,
-        count(pool, "SELECT count(*) FROM memory_edges").await?,
-        // Weights and traversals too: a speculative edge must not move them.
-        count(pool, "SELECT (coalesce(sum(weight), 0) * 1000)::bigint + coalesce(sum(traversal_count), 0)::bigint FROM memory_edges").await?,
-    ))
+async fn memory_rows(pool: &sqlx::PgPool) -> anyhow::Result<(String, String)> {
+    // Compare every column in one snapshot, including timestamps and exact weights.
+    Ok(sqlx::query_as(
+        "SELECT (SELECT coalesce(jsonb_agg(to_jsonb(v) ORDER BY v.id)::text, '[]') FROM memory_vectors v),
+                (SELECT coalesce(jsonb_agg(to_jsonb(e) ORDER BY e.id)::text, '[]') FROM memory_edges e)",
+    ).fetch_one(pool).await?)
 }
 
 fn staged_edge(origin: SandboxOrigin, source_node: i32, relation: &str, target_node: i32, ttl_secs: Option<f64>) -> EdgeCandidate {
@@ -1709,6 +1708,14 @@ async fn sandbox_tables_are_created_lazily_and_isolated_by_persona_and_graph() -
     assert_eq!(db::load_sandbox(&pool, "one", "g1").await?, stored);
     assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_sandbox_edges").await?, 3);
     assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_sandbox_edges WHERE epoch <> 'hypothetical' OR status <> 'staged'").await?, 0);
+
+    // A direct writer cannot step outside the bounded slot range.
+    for (table, limit) in [("rgw_world_sandbox_nodes", 512), ("rgw_world_sandbox_edges", 1024)] {
+        let error = sqlx::query(&format!("UPDATE {table} SET slot = $1 WHERE persona_key = 'one' AND graph_key = 'g1'"))
+            .bind(limit + 1).execute(&pool).await.unwrap_err();
+        assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("23514"));
+    }
+    assert_eq!(db::load_sandbox(&pool, "one", "g1").await?, stored);
 
     // Staging wrote the sidecar and nothing else.
     assert_eq!(memory_rows(&pool).await?, memory);

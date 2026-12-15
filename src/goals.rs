@@ -236,7 +236,8 @@ pub struct GoalProposal {
 impl GoalProposal {
     /// Expected free energy, value form: higher is better.
     pub fn efe(&self) -> f32 {
-        self.pragmatic_value + self.epistemic_value - self.effort_cost
+        let value = self.pragmatic_value + self.epistemic_value - self.effort_cost;
+        if value.is_finite() { value } else { f32::MIN }
     }
 }
 
@@ -317,7 +318,7 @@ pub fn propose_goals(obs: &Observation, config: &GoalConfig) -> Vec<GoalProposal
     for progress in obs.learning_progress.iter().take(MAX_PROGRESS_REGIONS) {
         let gain = progress.progress();
         let region = progress.region.trim();
-        if gain <= config.min_progress || region.is_empty() || region.chars().count() > MAX_REGION_CHARS {
+        if !config.min_progress.is_finite() || config.min_progress < 0.0 || gain <= config.min_progress || region.is_empty() || region.chars().count() > MAX_REGION_CHARS {
             continue;
         }
         out.push(GoalProposal {
@@ -423,7 +424,7 @@ impl GoalArbiter {
         });
         self.expired_total += update.expired.len() as u64;
         self.completed_total += update.completed.len() as u64;
-        if !now.is_finite() {
+        if !now.is_finite() || now + config.ttl() <= now {
             return update;
         }
 
@@ -450,6 +451,15 @@ impl GoalArbiter {
         }
         self.dropped_total += update.dropped as u64;
         update
+    }
+
+    /// Filter a state snapshot without completing goals from an empty observation.
+    pub fn expire(&mut self, now: f64) {
+        if now.is_finite() {
+            let before = self.goals.len();
+            self.goals.retain(|goal| goal.expires_at_secs > now);
+            self.expired_total += (before - self.goals.len()) as u64;
+        }
     }
 
     /// What [`Self::observe`] would leave in the queue, without changing it.
@@ -486,9 +496,20 @@ pub struct Habit {
 /// context is `(listener_scope, context)`: what one listener taught is never
 /// read for another. Highest utility wins; ties go to the lower `action_id`.
 pub fn habit_candidate(bandit: &PreferenceBandit, context: &PreferenceContext, actions: &[PlanAction], report: &DeductionReport) -> Option<Habit> {
+    use crate::reasoning::{MAX_ACTION_ID_CHARS, MAX_ACTION_NODE_REFS, MAX_PLAN_ACTIONS, valid_latent};
+    let mut ids = std::collections::HashSet::new();
+    if context.0.trim().is_empty() || actions.len() > MAX_PLAN_ACTIONS || actions.iter().any(|action| {
+        action.action_id.trim().is_empty() || action.action_id.chars().count() > MAX_ACTION_ID_CHARS
+            || !ids.insert(&action.action_id) || !valid_latent(&action.delta)
+            || action.requires.len() + action.forbidden.len() > MAX_ACTION_NODE_REFS
+    }) {
+        return None;
+    }
     actions
         .iter()
-        .filter(|action| action.approved && action_is_legal(action, report))
+        .filter(|action| action.approved && action_is_legal(action, report)
+            && action.requires.iter().all(|id| report.node(*id).is_some_and(|n|
+                !n.blocked && !n.superseded && n.status != crate::reasoning::NodeStatus::Unknown)))
         .filter_map(|action| {
             let expression_id = action.expression_id?;
             let utility = bandit.utility(context, expression_id)?;
@@ -516,7 +537,8 @@ impl GateSignals {
         let report = obs.report.filter(|report| report.error.is_none());
         GateSignals {
             conflict_count: report.map_or(0, |report| report.conflicts.len()),
-            goal_blocked: report.is_some_and(|report| obs.targets.iter().any(|target| report.node(*target).is_some_and(|state| state.blocked))),
+            goal_blocked: obs.targets.iter().any(|target| report.and_then(|r| r.node(*target)).is_none_or(|state|
+                state.blocked || state.superseded || state.status == crate::reasoning::NodeStatus::ObservedFailed)),
             prediction_error,
         }
     }
@@ -574,12 +596,15 @@ pub fn arbitrate(signals: &GateSignals, habit: Option<Habit>, thresholds: &GateT
     if signals.goal_blocked {
         reasons.push(EscalationReason::GoalBlocked);
     }
-    if !(signals.prediction_error <= thresholds.max_prediction_error) {
+    if !(0.0..=GateThresholds::default().max_prediction_error).contains(&thresholds.max_prediction_error)
+        || !(0.0..=thresholds.max_prediction_error).contains(&signals.prediction_error) {
         reasons.push(EscalationReason::Surprise { prediction_error: signals.prediction_error, threshold: thresholds.max_prediction_error });
     }
     match &habit {
         None => reasons.push(EscalationReason::NoHabit),
-        Some(habit) if !(habit.confidence >= thresholds.min_habit_confidence) => {
+        Some(habit) if !(GateThresholds::default().min_habit_confidence..=1.0).contains(&thresholds.min_habit_confidence)
+            || !(thresholds.min_habit_confidence..=1.0).contains(&habit.confidence)
+            || !(0.0..=1.0).contains(&habit.utility) || habit.evidence == 0 => {
             reasons.push(EscalationReason::LowHabitConfidence { confidence: habit.confidence, threshold: thresholds.min_habit_confidence })
         }
         Some(_) => {}
@@ -669,6 +694,9 @@ mod tests {
         for p in &proposed {
             assert!(p.efe().is_finite() && (p.efe() - (p.pragmatic_value + p.epistemic_value - p.effort_cost)).abs() < 1e-6);
         }
+        let mut invalid = proposed[0].clone();
+        invalid.effort_cost = f32::NAN;
+        assert!(invalid.efe().is_finite() && invalid.efe() < proposed.last().unwrap().efe());
         assert_eq!(proposed, propose_goals(&obs, &config), "deterministic");
 
         // The same world, rested: effort is cheaper, so the same goal scores higher.
@@ -826,6 +854,7 @@ mod tests {
         assert!(habit_candidate(&bandit, &preference_context("stranger", "evening"), &actions, &report).is_none());
         // Approving the liked action makes it the habit; an incomplete report allows none.
         let approved = vec![action("liked", 1, true), action("also", 2, true), action("disliked", 3, true)];
+        assert!(habit_candidate(&bandit, &room, &[action("same", 1, true), action("same", 2, false)], &report).is_none());
         let strong = habit_candidate(&bandit, &room, &approved, &report).unwrap();
         assert_eq!(strong.action_id, "also", "equal utility: lower action_id");
         assert!(strong.confidence >= 0.7 && strong.utility > 0.9);
@@ -850,6 +879,12 @@ mod tests {
         assert_eq!(reasons(calm, None), [EscalationReason::NoHabit]);
         assert_eq!(reasons(calm, Some(habit(0.49))), [EscalationReason::LowHabitConfidence { confidence: 0.49, threshold: 0.5 }]);
         assert_eq!(reasons(GateSignals { conflict_count: 1, goal_blocked: true, prediction_error: 0.9 }, None).len(), 4, "every reason is listed");
+        for bad in [f32::NEG_INFINITY, -0.1, f32::INFINITY, f32::NAN] {
+            assert!(!arbitrate(&GateSignals { prediction_error: bad, ..calm }, Some(habit(0.8)), &thresholds).is_habit());
+            assert!(!arbitrate(&calm, Some(habit(bad)), &thresholds).is_habit());
+        }
+        assert!(!arbitrate(&GateSignals { prediction_error: 0.9, ..calm }, Some(habit(0.8)),
+            &GateThresholds { max_prediction_error: 1.0, ..thresholds }).is_habit());
         // Not-a-number never passes a threshold.
         assert!(!arbitrate(&GateSignals { prediction_error: f32::NAN, ..calm }, Some(habit(0.8)), &thresholds).is_habit());
         assert!(!arbitrate(&calm, Some(habit(f32::NAN)), &thresholds).is_habit());
