@@ -95,14 +95,33 @@ async fn sidecar_is_additive_idempotent_isolated_and_survives_restart() -> anyho
     assert_eq!(loaded.basis(), projection.basis());
     assert_eq!(loaded.mean(), projection.mean());
     assert!(db::load_projection(&pool, "two", &graph).await?.is_none(), "checkpoints are per namespace");
-    // A checkpoint belongs to the graph it was fitted on: another graph
-    // identity neither loads it nor may claim its revision.
+    // A checkpoint is addressed by (persona_key, graph_key, revision). Under
+    // one address, different content is a conflict and never taken for success.
+    let mut other_mean = projection.mean().to_vec();
+    other_mean[0] += 1.0;
+    let impostor = predictor::Projection::from_parts(
+        projection.dim(),
+        projection.rank(),
+        projection.revision(),
+        projection.fitted_nodes(),
+        other_mean,
+        projection.basis().to_vec(),
+    )
+    .expect("a well-formed projection with other content");
+    assert!(
+        db::save_projection(&pool, "one", &graph, &impostor).await.is_err(),
+        "different content under the same address is not taken for success"
+    );
+    assert_eq!(db::load_projection(&pool, "one", &graph).await?.expect("still there").mean(), projection.mean());
+    // Another graph neither loads this checkpoint nor is refused its own: the
+    // same encoder is stored again, independently, under that graph.
     let elsewhere = format!("{graph}-replaced");
     assert!(db::load_projection(&pool, "one", &elsewhere).await?.is_none(), "checkpoints are per graph");
-    assert!(
-        db::save_projection(&pool, "one", &elsewhere, projection).await.is_err(),
-        "a conflicting row under the same revision is not taken for success"
-    );
+    db::save_projection(&pool, "one", &elsewhere, projection).await?;
+    let theirs = db::load_projection(&pool, "one", &elsewhere).await?.expect("the other graph's own checkpoint");
+    assert_eq!((theirs.revision(), theirs.basis()), (projection.revision(), projection.basis()));
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_models WHERE persona_key = 'one'").await?, 2);
+    assert!(db::save_projection(&pool, "one", &elsewhere, &impostor).await.is_err());
     sqlx::query(
         "INSERT INTO rgw_world_models (persona_key, revision, encoder_version, embedding_dim, latent_rank, \
             fitted_nodes, mean, basis, graph_key, created_at) \
@@ -1094,6 +1113,137 @@ async fn identical_embedding_distributions_under_one_namespace_do_not_share_hist
     Ok(())
 }
 
+/// Columns of the checkpoint table's primary key, in key order.
+async fn checkpoint_key(pool: &sqlx::PgPool) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_constraint c \
+         CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) \
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
+         WHERE c.conrelid = to_regclass('rgw_world_models') AND c.contype = 'p' ORDER BY k.ord",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn checkpoint_key_of_an_existing_table_is_migrated_to_per_graph() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_checkpoint_key").await?;
+    let per_graph = ["persona_key", "graph_key", "revision"].map(String::from).to_vec();
+
+    // A fresh table is created with the per-graph key.
+    db::ensure_predictor_schema(&pool).await?;
+    assert_eq!(checkpoint_key(&pool).await?, per_graph);
+
+    // A table from before: keyed by (persona_key, revision), holding a row.
+    sqlx::raw_sql(
+        "DROP TABLE rgw_world_models; \
+         CREATE TABLE rgw_world_models ( \
+             persona_key TEXT NOT NULL, revision BIGINT NOT NULL, encoder_version INTEGER NOT NULL, \
+             created_at TIMESTAMPTZ NOT NULL DEFAULT now(), embedding_dim INTEGER NOT NULL, \
+             latent_rank INTEGER NOT NULL, fitted_nodes INTEGER NOT NULL, mean REAL[] NOT NULL, \
+             basis REAL[] NOT NULL, graph_key TEXT NOT NULL DEFAULT '', \
+             CONSTRAINT legacy_models_key PRIMARY KEY (persona_key, revision)); \
+         INSERT INTO rgw_world_models (persona_key, revision, encoder_version, embedding_dim, latent_rank, \
+             fitted_nodes, mean, basis, graph_key) \
+         VALUES ('legacy', 7, 1, 1, 1, 2, ARRAY[0]::real[], ARRAY[1]::real[], 'graph-a');",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(checkpoint_key(&pool).await?, ["persona_key", "revision"].map(String::from).to_vec());
+
+    // The key is replaced in place, the row stays, and running again changes nothing.
+    db::ensure_predictor_schema(&pool).await?;
+    assert_eq!(checkpoint_key(&pool).await?, per_graph);
+    db::ensure_predictor_schema(&pool).await?;
+    assert_eq!(checkpoint_key(&pool).await?, per_graph);
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_models WHERE persona_key = 'legacy'").await?, 1);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM pg_constraint WHERE conrelid = to_regclass('rgw_world_models') AND contype = 'p'")
+            .await?,
+        1
+    );
+
+    // Under the migrated key a second graph stores the same revision beside it.
+    sqlx::query(
+        "INSERT INTO rgw_world_models (persona_key, revision, encoder_version, embedding_dim, latent_rank, \
+            fitted_nodes, mean, basis, graph_key) \
+         VALUES ('legacy', 7, 1, 1, 1, 2, ARRAY[0]::real[], ARRAY[1]::real[], 'graph-b')",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_models WHERE persona_key = 'legacy'").await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn identical_encoders_each_keep_a_loadable_checkpoint_through_a_small_graph_change() -> anyhow::Result<()> {
+    const TWIN: i32 = 1000;
+    let pool = common::fixture::fixture_pool("jepa_twin_checkpoints").await?;
+    db::ensure_predictor_schema(&pool).await?;
+    // Graph B is an exact copy of graph A under other ids: one encoder,
+    // value for value, hence one revision R.
+    sqlx::query("UPDATE memory_vectors SET persona = 'one'").execute(&pool).await?;
+    let (one, two) = (GraphScope::from_env_value(Some("one")), GraphScope::from_env_value(Some("two")));
+    let (nodes_one, edges_one) = db::predictor_graph(&pool, &one, MAX_NODES, MAX_EDGES).await?;
+    for node in &nodes_one {
+        insert_memory(&pool, node.id + TWIN, "two", &node.domain, &node.embedding).await?;
+    }
+    for edge in &edges_one {
+        insert_edge(&pool, edge.source + TWIN, edge.target + TWIN, &edge.edge_type).await?;
+    }
+    let revision = Model::fit(&nodes_one, &edges_one, None).revision();
+    let (key_one, key_two) =
+        (db::predictor_graph_key(&pool, &one).await?, db::predictor_graph_key(&pool, &two).await?);
+    assert_ne!(key_one, key_two);
+    let checkpoints = "SELECT count(*) FROM rgw_world_models WHERE persona_key = 'shared'";
+
+    // A boots first and stores R. B fits the identical R and stores its own.
+    let engine_one = boot_scoped(&pool, "shared", &one).await?;
+    assert_eq!(engine_one.model().revision(), revision);
+    assert_eq!(count(&pool, checkpoints).await?, 1);
+    let engine_two = boot_scoped(&pool, "shared", &two).await?;
+    assert_eq!(engine_two.model().revision(), revision);
+    assert!(!engine_two.is_degraded());
+    assert_eq!(count(&pool, checkpoints).await?, 2, "each graph has its own checkpoint row");
+    for key in [&key_one, &key_two] {
+        let own = db::load_projection(&pool, "shared", key).await?.expect("each graph loads its own checkpoint");
+        assert_eq!(own.revision(), revision);
+    }
+
+    // B records history under R.
+    let id_two = Uuid::new_v4();
+    let walk_two = WALK.map(|node| node + TWIN);
+    let pending = engine_two.capture(id_two, "search", "alpha", &walk_two, None, None).expect("captured");
+    engine_two.finish(pending, Delivery::Sent);
+    engine_two.resolve(id_two, Some(common::fixture::axis(3).as_slice()), Some(true));
+    wait_stored(&pool, "shared", id_two, "ready", 1).await?;
+    assert!(engine_two.drain(std::time::Duration::from_secs(5)).await);
+    drop((engine_one, engine_two));
+
+    // B gains one memory with an embedding of its own: far below the size at
+    // which a graph is refitted, yet a fresh fit would be another encoder.
+    insert_memory(&pool, TWIN + 900, "two", "alpha", &common::fixture::axis(50)).await?;
+    let (nodes_two, edges_two) = db::predictor_graph(&pool, &two, MAX_NODES, MAX_EDGES).await?;
+    assert_eq!(nodes_two.len(), nodes_one.len() + 1);
+    assert_ne!(Model::fit(&nodes_two, &edges_two, None).revision(), revision, "without its checkpoint B would refit");
+
+    // B restarts: it loads its own R and gets its R history back.
+    let again_two = boot_scoped(&pool, "shared", &two).await?;
+    assert_eq!(again_two.model().revision(), revision, "B's own checkpoint was loaded");
+    assert!(!again_two.is_degraded());
+    assert_eq!(again_two.counters().restored, 1);
+    let restored = again_two.transition(id_two).expect("B's snapshot under R is restored");
+    assert_eq!((restored.status, restored.model_revision), (TransitionStatus::Ready, revision));
+    assert_eq!(again_two.diagnostics()["residuals"]["n"], 1);
+    assert_eq!(count(&pool, checkpoints).await?, 2, "no refitted checkpoint was stored");
+
+    // A is untouched by any of it.
+    let again_one = boot_scoped(&pool, "shared", &one).await?;
+    assert_eq!(again_one.model().revision(), revision);
+    assert_eq!((again_one.counters().restored, again_one.ledger_len()), (0, 0));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_persona_arriving_during_graph_load_is_not_trained_on() -> anyhow::Result<()> {
     const INTRUDER: i32 = 500;
@@ -1108,9 +1258,12 @@ async fn a_persona_arriving_during_graph_load_is_not_trained_on() -> anyhow::Res
     let mut snapshot = db::predictor_graph_snapshot(&pool).await?;
     db::predictor_graph_owned(&mut snapshot, &unscoped).await?;
 
-    // A second persona commits before the first page is read.
+    // A second persona commits before the first page is read. All its nodes
+    // first: an edge needs both of its ends (immediate foreign keys).
     for i in 0..6i32 {
         insert_memory(&pool, INTRUDER + i, "two", "alpha", &common::fixture::axis(100 + i as usize)).await?;
+    }
+    for i in 0..6i32 {
         insert_edge(&pool, INTRUDER + i, INTRUDER + (i + 1) % 6, "related").await?;
     }
     insert_edge(&pool, HUB, INTRUDER, "related").await?;

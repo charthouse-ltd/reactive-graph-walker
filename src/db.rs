@@ -974,12 +974,47 @@ CREATE TABLE IF NOT EXISTS rgw_world_models (
     mean              REAL[] NOT NULL,
     basis             REAL[] NOT NULL,
     graph_key         TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (persona_key, revision)
+    PRIMARY KEY (persona_key, graph_key, revision)
 );
 ALTER TABLE rgw_world_transitions ADD COLUMN IF NOT EXISTS lifecycle_revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE rgw_world_models ADD COLUMN IF NOT EXISTS graph_key TEXT NOT NULL DEFAULT '';
 ALTER TABLE rgw_world_transitions ADD COLUMN IF NOT EXISTS graph_key TEXT NOT NULL DEFAULT '';
 ALTER TABLE rgw_world_transitions ADD COLUMN IF NOT EXISTS outcome_fingerprint TEXT;
+-- A checkpoint is addressed per graph: (persona_key, graph_key, revision).
+-- Tables created before that carry the key (persona_key, revision), under
+-- which two graphs with the same encoder could store only one row. Rows that
+-- were unique under the old key are unique under the new one, so the key is
+-- replaced in place. Checked again under the lock, so two processes booting
+-- at once replace it once; a table that already has the key is left alone.
+DO $$
+DECLARE
+    models CONSTANT regclass := to_regclass('rgw_world_models');
+    wanted CONSTANT text[] := ARRAY['persona_key', 'graph_key', 'revision'];
+    held text;
+    held_columns text[];
+BEGIN
+    FOR attempt IN 1..2 LOOP
+        held := NULL;
+        held_columns := NULL;
+        SELECT c.conname,
+               (SELECT array_agg(a.attname::text ORDER BY k.ord)
+                  FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+                  JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum)
+          INTO held, held_columns
+          FROM pg_constraint c
+         WHERE c.conrelid = models AND c.contype = 'p';
+        EXIT WHEN held_columns IS NOT DISTINCT FROM wanted;
+        IF attempt = 1 THEN
+            EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', models);
+        ELSE
+            IF held IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', models, held);
+            END IF;
+            EXECUTE format('ALTER TABLE %s ADD PRIMARY KEY (persona_key, graph_key, revision)', models);
+        END IF;
+    END LOOP;
+END
+$$;
 ";
 
 /// Connections the predictor may hold. The motor gate, the walker and every
@@ -1331,16 +1366,16 @@ fn decode_world_transitions(
     Ok(())
 }
 
-/// Store a fitted projection under its revision, bound to the graph it was
-/// fitted on. A row already stored under that revision is accepted only if it
-/// is the same projection, value for value: a conflict is never taken for
-/// success on trust.
+/// Store a fitted projection as the checkpoint of one graph, addressed by
+/// `(persona_key, graph_key, revision)`. A row already stored under that
+/// address is accepted only if it is the same projection, value for value: a
+/// conflict is never taken for success on trust.
 ///
 /// A revision is the encoder's content, so two graphs with the same embedding
-/// distribution share one. That row then stays bound to the graph that stored
-/// it first ([`load_projection`] never hands it to the other), and the other
-/// graph's identical encoder is still durably on record. What keeps their
-/// histories apart is the `graph_key` on every transition, not this table.
+/// distribution arrive at the same one. Each of them still stores its own
+/// row, and [`load_projection`] hands each graph its own: success here always
+/// means that this graph can load this checkpoint after a restart, also once
+/// the two graphs have drifted apart.
 pub async fn save_projection(
     pool: &PgPool,
     persona_key: &str,
@@ -1351,7 +1386,7 @@ pub async fn save_projection(
         "INSERT INTO rgw_world_models (persona_key, revision, encoder_version, embedding_dim, latent_rank, \
             fitted_nodes, mean, basis, graph_key) \
          VALUES ($1, $2, $3, $4, $5, $6, $7::real[], $8::real[], $9) \
-         ON CONFLICT (persona_key, revision) DO NOTHING",
+         ON CONFLICT (persona_key, graph_key, revision) DO NOTHING",
     )
     .bind(persona_key)
     .bind(p.revision())
@@ -1369,19 +1404,22 @@ pub async fn save_projection(
     }
     let same: Option<bool> = sqlx::query_scalar(
         "SELECT encoder_version = $3 AND mean = $4::real[] AND basis = $5::real[] \
-         FROM rgw_world_models WHERE persona_key = $1 AND revision = $2",
+         FROM rgw_world_models WHERE persona_key = $1 AND revision = $2 AND graph_key = $6",
     )
     .bind(persona_key)
     .bind(p.revision())
     .bind(crate::predictor::ENCODER_VERSION)
     .bind(p.mean().to_vec())
     .bind(p.basis().to_vec())
+    .bind(graph_key)
     .fetch_optional(pool)
     .await?;
     if same == Some(true) {
         Ok(())
     } else {
-        Err(sqlx::Error::Protocol("a different projection is already stored under this revision".into()))
+        Err(sqlx::Error::Protocol(
+            "a different projection is already stored for this graph under this revision".into(),
+        ))
     }
 }
 
@@ -1442,32 +1480,48 @@ type TransitionSink = std::sync::Arc<
         + Sync,
 >;
 
-/// Snapshots whose latest state still has to reach the table, with the
-/// number of attempts already made.
-type RetrySet = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, u8>>>;
+/// Snapshots whose latest state still has to reach the table: the number of
+/// attempts already made, and the snapshot as it was when its write failed.
+/// The retry does not depend on the ledger still holding it.
+type RetrySet =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, (u8, Box<crate::predictor::Transition>)>>>;
 
 /// Writes snapshots from one background task, so a caller never waits on the
 /// database. Order of arrival does not decide anything: the upsert only moves
 /// a row forward (see [`save_world_transition`]).
 ///
 /// A write that fails, times out or finds the queue full is not lost: its
-/// snapshot is noted and written again from the engine's current copy, a
-/// bounded number of times. The task ends when the store is dropped, after
-/// writing what was queued; [`crate::predictor::Engine::drain`] waits for it.
+/// snapshot is kept and written again, a bounded number of times, from the
+/// engine's current copy, or as it was kept when the ledger has evicted it
+/// meanwhile. The task ends when the store is dropped, after writing what was
+/// queued; [`crate::predictor::Engine::drain`] waits for it.
 pub struct PgTransitionStore {
     tx: tokio::sync::mpsc::Sender<WriterJob>,
     engine: std::sync::Weak<crate::predictor::Engine>,
     retry: RetrySet,
 }
 
-fn note_retry(retry: &RetrySet, id: uuid::Uuid, attempts: u8) -> bool {
+/// Keep `t` for another attempt. False when it is given up on instead.
+fn note_retry(retry: &RetrySet, t: &crate::predictor::Transition, attempts: u8) -> bool {
+    let id = t.correlation_id;
     let mut pending = retry.lock().unwrap_or_else(|e| e.into_inner());
     if attempts > TRANSITION_RETRIES || (pending.len() >= TRANSITION_RETRY_CAP && !pending.contains_key(&id)) {
         pending.remove(&id);
         return false;
     }
-    let entry = pending.entry(id).or_insert(attempts);
-    *entry = (*entry).max(attempts);
+    match pending.entry(id) {
+        std::collections::hash_map::Entry::Occupied(mut waiting) => {
+            let (made, kept) = waiting.get_mut();
+            *made = (*made).max(attempts);
+            // Never put an older state over a newer one that is waiting.
+            if (t.lifecycle_revision, t.outcome_revision) >= (kept.lifecycle_revision, kept.outcome_revision) {
+                **kept = t.clone();
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(free) => {
+            free.insert((attempts, Box::new(t.clone())));
+        }
+    }
     true
 }
 
@@ -1490,7 +1544,7 @@ async fn write_transition(
             e.note_storage_failure();
         }
     }
-    if !note_retry(retry, t.correlation_id, attempts + 1) {
+    if !note_retry(retry, t, attempts + 1) {
         tracing::warn!(correlation_id = %t.correlation_id, "[jepa] transition persistence abandoned");
         if let Some(e) = &engine {
             e.note_storage_abandoned();
@@ -1498,16 +1552,15 @@ async fn write_transition(
     }
 }
 
-/// Write the current state of every snapshot waiting for a retry.
+/// Write every snapshot waiting for a retry: its current state where the
+/// ledger still holds it, and otherwise the state that was kept with it. A
+/// snapshot evicted from the ledger (or whose engine is gone) is still owed to
+/// the table, so it leaves the retry set written or counted as given up on,
+/// never silently.
 async fn retry_transitions(sink: &TransitionSink, engine: &std::sync::Weak<crate::predictor::Engine>, retry: &RetrySet) {
-    let due: Vec<(uuid::Uuid, u8)> = retry.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
-    if due.is_empty() {
-        return;
-    }
-    let Some(live) = engine.upgrade() else { return };
-    for (id, attempts) in due {
-        // Evicted since: there is nothing left to write.
-        let Some(current) = live.transition(id) else { continue };
+    let due: Vec<_> = retry.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+    for (id, (attempts, kept)) in due {
+        let current = engine.upgrade().and_then(|live| live.transition(id)).unwrap_or(*kept);
         write_transition(sink, engine, retry, &current, attempts).await;
     }
 }
@@ -1571,9 +1624,9 @@ impl crate::predictor::TransitionStore for PgTransitionStore {
         if self.tx.try_send(WriterJob::Save(Box::new(transition.clone()))).is_ok() {
             return;
         }
-        // Queue full: count it, and let the writer pick the snapshot up again
-        // from the engine instead of dropping the change.
-        let noted = note_retry(&self.retry, transition.correlation_id, 1);
+        // Queue full: count it, and keep the snapshot for the writer to pick
+        // up again instead of dropping the change.
+        let noted = note_retry(&self.retry, transition, 1);
         if let Some(e) = self.engine.upgrade() {
             e.note_storage_failure();
             if !noted {
@@ -1616,6 +1669,8 @@ pub async fn reconcile_predictor(
     pool: &PgPool,
     engine: &std::sync::Arc<crate::predictor::Engine>,
 ) -> Result<usize, sqlx::Error> {
+    // Until this pass is over, a drain does not take the store's word.
+    let _at_work = engine.begin_reconciliation();
     let tickets = engine.reconcile_tickets();
     let mut resolved = 0;
     for chunk in tickets.chunks(512) {
@@ -1774,6 +1829,10 @@ pub fn start_predictor(
             }
             store = Some(std::sync::Arc::new(PgTransitionStore::new(pool.clone(), &engine)));
         }
+        // Reconciliation follows the boot at once. It is announced before the
+        // store is attached, so a shutdown that finds the store also finds
+        // this pass, and waits for it before it flushes.
+        let reconciling = durable.then(|| engine.begin_reconciliation());
         // Restore, attach, publish: in that order, off the reactor.
         let booting = engine.clone();
         let restored = tokio::task::spawn_blocking(move || booting.boot(model, rows, store)).await.unwrap_or(0);
@@ -1788,6 +1847,7 @@ pub fn start_predictor(
         } else {
             0
         };
+        drop(reconciling);
         tracing::info!(
             nodes = skill.nodes, edges = skill.edges, queries = skill.queries,
             baseline_mrr = skill.baseline_mrr, predictor_mrr = skill.predictor_mrr,
@@ -1858,6 +1918,74 @@ mod predictor_writer_tests {
         let (closed, _) = tokio::sync::mpsc::channel::<WriterJob>(1);
         let gone = PgTransitionStore { tx: closed, engine: Arc::downgrade(&engine), retry: Default::default() };
         assert!(matches!(gone.flush(), Flush::Closed));
+    }
+
+    #[tokio::test]
+    async fn retry_of_a_snapshot_evicted_from_the_ledger_is_written_and_never_drained_away() {
+        let engine = engine();
+        // A decision whose write is still owed when the ledger moves on.
+        let doomed = decide(&engine);
+        let owed = engine.transition(doomed).expect("in the ledger");
+        for _ in 0..crate::predictor::LEDGER_CAP {
+            decide(&engine);
+        }
+        assert!(engine.transition(doomed).is_none(), "evicted from the ledger");
+
+        let healthy = Arc::new(AtomicBool::new(false));
+        // What reached the table: which snapshot, in which state.
+        let written: Arc<Mutex<Vec<(uuid::Uuid, i64)>>> = Default::default();
+        let kept = (owed.correlation_id, owed.lifecycle_revision);
+        let (up, rows) = (healthy.clone(), written.clone());
+        let sink: TransitionSink = Arc::new(move |t| {
+            let ok = up.load(Ordering::SeqCst);
+            if ok {
+                rows.lock().unwrap().push((t.correlation_id, t.lifecycle_revision));
+            }
+            Box::pin(async move { ok })
+        });
+        let store = Arc::new(PgTransitionStore::with_sink(sink, &engine));
+        engine.attach_store(store.clone());
+
+        // The database is down: the write fails and waits for a retry. The
+        // ledger cannot supply the snapshot any more. If the retry pass let it
+        // go for that reason, nothing would be waiting and the flush marker
+        // would be answered although the row never reached the table.
+        store.save(&owed);
+        assert!(!engine.drain(Duration::from_millis(200)).await, "an evicted retry is not a written one");
+        assert_eq!(store.retry_backlog(), 1, "the snapshot is still owed");
+        assert!(written.lock().unwrap().is_empty());
+        assert_eq!(engine.counters().storage_abandoned, 0);
+
+        // The database is back: the snapshot is written as it was kept.
+        healthy.store(true, Ordering::SeqCst);
+        assert!(engine.drain(Duration::from_secs(10)).await, "drained once the kept snapshot was written");
+        assert_eq!(store.retry_backlog(), 0);
+        assert_eq!(*written.lock().unwrap(), vec![kept]);
+        assert_eq!(engine.counters().storage_abandoned, 0);
+
+        // Down for good: the evicted snapshot is given up on after its
+        // retries, and that is counted. It never just disappears.
+        healthy.store(false, Ordering::SeqCst);
+        store.save(&owed);
+        assert!(!engine.drain(Duration::from_secs(20)).await, "an abandoned evicted write is not a drained one");
+        assert_eq!(engine.counters().storage_abandoned, 1);
+        assert_eq!(store.retry_backlog(), 0);
+        assert_eq!(written.lock().unwrap().len(), 1);
+
+        // The same holds without an engine: the kept snapshot is all it takes.
+        healthy.store(true, Ordering::SeqCst);
+        let retry: RetrySet = Default::default();
+        assert!(note_retry(&retry, &owed, 1));
+        let sink: TransitionSink = {
+            let rows = written.clone();
+            Arc::new(move |t| {
+                rows.lock().unwrap().push((t.correlation_id, t.lifecycle_revision));
+                Box::pin(async { true })
+            })
+        };
+        retry_transitions(&sink, &std::sync::Weak::new(), &retry).await;
+        assert!(retry.lock().unwrap().is_empty());
+        assert_eq!(*written.lock().unwrap(), vec![kept, kept]);
     }
 
     #[tokio::test]

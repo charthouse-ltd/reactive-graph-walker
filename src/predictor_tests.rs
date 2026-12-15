@@ -1780,6 +1780,86 @@ async fn drain_waits_for_an_in_flight_embedding_before_it_flushes() {
     assert_eq!(markers, vec![vec![TransitionStatus::Sent, TransitionStatus::Ready]], "the resolved row was handed over first");
 }
 
+#[tokio::test]
+async fn drain_waits_for_a_reconciliation_pass_before_it_flushes() {
+    let (model, nodes) = structured();
+    let engine = Arc::new(observing("alpha", &model));
+    let store = Flushing::new(Writer::Written);
+    engine.attach_store(store.clone());
+    let observation = nodes[1].embedding.clone();
+    engine.set_embedder(Arc::new(move |_: &str| Some(observation.clone())));
+    let id = decide(&engine, 0, "search", Delivery::Sent);
+
+    // Startup reconciliation has taken its tickets and is waiting for the
+    // outcome record. Nothing is being embedded: only the pass itself says
+    // that a row is still to come.
+    let pass = engine.begin_reconciliation();
+    let ticket = engine.reconcile_tickets().pop().unwrap();
+    assert_eq!((engine.resolving(), engine.reconciling()), (0, 1));
+
+    // The read does not return within the budget: not drained, and the writer
+    // was not asked, because a marker taken now would be ahead of the replay.
+    assert!(!engine.drain(std::time::Duration::from_millis(60)).await);
+    assert!(store.markers.lock().unwrap().is_empty(), "no flush while a reconciliation pass is at work");
+
+    // With budget to spare, drain waits for the pass and what it replays.
+    let draining = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.drain(std::time::Duration::from_secs(20)).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!draining.is_finished(), "drain is waiting for the reconciliation pass");
+    let replayed = engine.resolve_reconciled(&ticket, VerifiedOutcome::new("it worked", None, Some(true))).await;
+    assert!(matches!(replayed, Resolution::Resolved { revision: 1, .. }), "{replayed:?}");
+    // The replay is applied, yet the pass may have more to read.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!draining.is_finished(), "an applied replay does not end the pass");
+    assert!(store.markers.lock().unwrap().is_empty());
+
+    drop(pass);
+    assert!(draining.await.unwrap(), "drained once the pass was over and its row written");
+    assert_eq!((engine.resolving(), engine.reconciling()), (0, 0));
+    assert_eq!(engine.transition(id).unwrap().status, TransitionStatus::Ready);
+    let markers = store.markers.lock().unwrap().clone();
+    assert_eq!(markers, vec![vec![TransitionStatus::Sent, TransitionStatus::Ready]], "the replayed row was handed over first");
+}
+
+/// A store that is handed one more snapshot while its first flush marker is
+/// already on its way: that snapshot lands behind the marker.
+struct Overtaken {
+    late: StdMutex<Option<Arc<Engine>>>,
+    events: StdMutex<Vec<&'static str>>,
+}
+
+impl TransitionStore for Overtaken {
+    fn save(&self, _: &Transition) {
+        self.events.lock().unwrap().push("save");
+    }
+
+    fn flush(&self) -> Flush {
+        self.events.lock().unwrap().push("flush");
+        if let Some(engine) = self.late.lock().unwrap().take() {
+            decide(&engine, 1, "search", Delivery::Sent);
+        }
+        Flush::Idle
+    }
+}
+
+#[tokio::test]
+async fn drain_flushes_again_when_a_row_arrives_behind_its_marker() {
+    let (model, _) = structured();
+    let engine = Arc::new(observing("alpha", &model));
+    let store = Arc::new(Overtaken { late: StdMutex::new(None), events: StdMutex::new(Vec::new()) });
+    engine.attach_store(store.clone());
+    decide(&engine, 0, "search", Delivery::Sent);
+    *store.late.lock().unwrap() = Some(engine.clone());
+
+    // The first marker is acknowledged, but a row was handed over after it:
+    // that acknowledgement does not cover the row, so the store is asked again.
+    assert!(engine.drain(std::time::Duration::from_secs(5)).await);
+    assert_eq!(*store.events.lock().unwrap(), vec!["save", "flush", "save", "flush"]);
+}
+
 #[test]
 fn history_of_another_graph_is_not_restored_even_under_an_identical_encoder() {
     // Two personas with the same embedding distribution: the same projection,

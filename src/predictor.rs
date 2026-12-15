@@ -1879,6 +1879,15 @@ pub struct Engine {
     /// in progress). [`Engine::drain`] waits for this to reach zero.
     resolving: AtomicUsize,
     resolved: tokio::sync::Notify,
+    /// Reconciliation passes at work ([`Engine::begin_reconciliation`]). One
+    /// of them may be waiting for the outcome record with nothing resolving
+    /// yet, so [`Engine::drain`] waits for this to reach zero as well.
+    reconciling: AtomicUsize,
+    /// Snapshots being handed to the store right now, and how many were ever
+    /// handed over. Together they tell [`Engine::drain`] whether anything
+    /// reached the store behind its flush marker.
+    persisting: AtomicUsize,
+    handed_over: AtomicUsize,
     /// At most one outcome embedding runs at a time, so the predictor never
     /// holds more than one inference worth of the shared embedder. Order of
     /// completion does not matter: revisions decide which outcome applies.
@@ -1904,6 +1913,9 @@ impl Engine {
             in_flight: AtomicUsize::new(0),
             resolving: AtomicUsize::new(0),
             resolved: tokio::sync::Notify::new(),
+            reconciling: AtomicUsize::new(0),
+            persisting: AtomicUsize::new(0),
+            handed_over: AtomicUsize::new(0),
             embedding: tokio::sync::Mutex::new(()),
             degraded: AtomicBool::new(false),
             graph_key: OnceLock::new(),
@@ -1990,51 +2002,92 @@ impl Engine {
         self.resolving.load(Ordering::SeqCst)
     }
 
-    /// Wait (up to `budget`) until every outcome being embedded has been
-    /// applied and the store has written all it accepted. For graceful
-    /// shutdown.
+    /// Reconciliation passes at work.
+    pub fn reconciling(&self) -> usize {
+        self.reconciling.load(Ordering::SeqCst)
+    }
+
+    /// Announce a reconciliation pass, for as long as the returned guard
+    /// lives. Take it before the pass reads anything: between its read of the
+    /// outcome record and the replay of what it found nothing is resolving,
+    /// and only this tells [`Engine::drain`] that a row is still to come.
+    pub fn begin_reconciliation(&self) -> Reconciliation<'_> {
+        self.reconciling.fetch_add(1, Ordering::SeqCst);
+        Reconciliation(self)
+    }
+
+    /// Nothing is producing a row: no outcome is being embedded, no
+    /// reconciliation pass is at work, no snapshot is on its way to the store.
+    fn quiescent(&self) -> bool {
+        self.resolving() == 0 && self.reconciling() == 0 && self.persisting.load(Ordering::SeqCst) == 0
+    }
+
+    /// Wait (up to `budget`) until every producer of rows is done (outcomes
+    /// being embedded, reconciliation passes and the embeddings they start)
+    /// and the store has written all it accepted. For graceful shutdown.
     ///
-    /// True only when that is so: no resolution outstanding, and then either
-    /// no store at all, or a store that took the flush marker and confirmed
-    /// that nothing is left, retries included. A writer that is saturated,
-    /// unresponsive or gone, a write that is still being retried, and a write
-    /// given up on while draining all answer false.
+    /// True only when that is so: nothing producing, and then either no store
+    /// at all, or a store that took the flush marker and confirmed that
+    /// nothing is left, retries included, with no row handed over behind that
+    /// marker. A writer that is saturated, unresponsive or gone, a write that
+    /// is still being retried, a write given up on while draining, and
+    /// producers that do not come to rest within the budget all answer false.
     pub async fn drain(&self, budget: std::time::Duration) -> bool {
         let deadline = tokio::time::Instant::now() + budget;
         let abandoned = self.counters().storage_abandoned;
-        // First the resolutions: each of them still has a row to hand to the
-        // store, so a flush marker taken before they finish proves nothing.
         loop {
-            let applied = self.resolved.notified();
-            tokio::pin!(applied);
-            applied.as_mut().enable();
-            if self.resolving() == 0 {
-                break;
+            // First the producers: each of them still has a row to hand to
+            // the store, so a flush marker taken before they finish proves
+            // nothing. The count of rows handed over is read before the
+            // check: a row counted by then is either seen on its way here, or
+            // already with the store and so ahead of the marker.
+            let handed_over = loop {
+                let settled = self.resolved.notified();
+                tokio::pin!(settled);
+                settled.as_mut().enable();
+                let handed_over = self.handed_over.load(Ordering::SeqCst);
+                if self.quiescent() {
+                    break handed_over;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                // Woken when a producer finishes. A hand-over takes no time
+                // and is simply looked at again.
+                let again = (now + std::time::Duration::from_millis(5)).min(deadline);
+                let _ = tokio::time::timeout_at(again, settled).await;
+            };
+            let Some(store) = self.store.get() else { return true };
+            loop {
+                match store.flush() {
+                    Flush::Idle => break,
+                    Flush::Closed => return false,
+                    // No room for the marker: wait for capacity, within the budget.
+                    Flush::Busy => {
+                        let again = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
+                        if again >= deadline {
+                            return false;
+                        }
+                        tokio::time::sleep_until(again).await;
+                    }
+                    Flush::Pending(done) => match tokio::time::timeout_at(deadline, done).await {
+                        Ok(Ok(true)) => break,
+                        _ => return false,
+                    },
+                }
             }
-            if tokio::time::timeout_at(deadline, applied).await.is_err() {
+            // The marker vouches for what was handed over before it. If a
+            // producer started meanwhile, or a row arrived behind the marker,
+            // the answer is not in yet: wait and flush again.
+            if self.quiescent() && self.handed_over.load(Ordering::SeqCst) == handed_over {
+                return self.counters().storage_abandoned == abandoned;
+            }
+            if tokio::time::Instant::now() >= deadline {
                 return false;
             }
+            tokio::task::yield_now().await;
         }
-        let Some(store) = self.store.get() else { return true };
-        loop {
-            match store.flush() {
-                Flush::Idle => break,
-                Flush::Closed => return false,
-                // No room for the marker: wait for capacity, within the budget.
-                Flush::Busy => {
-                    let again = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
-                    if again >= deadline {
-                        return false;
-                    }
-                    tokio::time::sleep_until(again).await;
-                }
-                Flush::Pending(done) => match tokio::time::timeout_at(deadline, done).await {
-                    Ok(Ok(true)) => break,
-                    _ => return false,
-                },
-            }
-        }
-        self.resolving() == 0 && self.counters().storage_abandoned == abandoned
     }
 
     pub fn counters(&self) -> Counters {
@@ -2044,7 +2097,11 @@ impl Engine {
     /// A storage failure must never change what the caller does next.
     fn persist(&self, t: &Transition) {
         let Some(store) = self.store.get() else { return };
+        // Announced before the hand-over and counted with it: see `drain`.
+        self.persisting.fetch_add(1, Ordering::SeqCst);
+        self.handed_over.fetch_add(1, Ordering::SeqCst);
         let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.save(t)));
+        self.persisting.fetch_sub(1, Ordering::SeqCst);
         if saved.is_err() {
             self.note_storage_failure();
         }
@@ -2626,6 +2683,19 @@ struct Outstanding<'a>(&'a Engine);
 impl Drop for Outstanding<'_> {
     fn drop(&mut self) {
         if self.0.resolving.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.resolved.notify_waiters();
+        }
+    }
+}
+
+/// A reconciliation pass at work ([`Engine::begin_reconciliation`]). Dropping
+/// it (also when the pass fails, or is cancelled by its time limit) tells
+/// [`Engine::drain`].
+pub struct Reconciliation<'a>(&'a Engine);
+
+impl Drop for Reconciliation<'_> {
+    fn drop(&mut self) {
+        if self.0.reconciling.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.0.resolved.notify_waiters();
         }
     }
