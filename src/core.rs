@@ -659,7 +659,7 @@ pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<No
 
     // Embed the signal content (semantic understanding, not just counters)
     if !signal.content.is_empty() && signal.content.len() > 10
-        && let Ok(emb) = crate::embed::embed_text(&signal.content) {
+        && let Ok(emb) = crate::embed::embed_text_yielding(&signal.content) {
             // Update thought embedding (what I'm thinking right now)
             self_model.thought_embedding = Some(emb.clone());
 

@@ -1036,15 +1036,17 @@ impl OutcomeRecord {
 
 impl MotorGate {
     fn remember_sent(&self, cmd: &MotorCommand, target: &str) {
+        // Latent predictor (observe-only): the snapshot of this command is now
+        // executed. Told first, before the origin below makes the command
+        // eligible for callbacks, so an immediate callback always finds its
+        // snapshot marked sent. Authorization itself is unchanged.
+        crate::predictor::on_sent(cmd.correlation_id);
         let mut origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
         origins.retain(|(id, _)| *id != cmd.correlation_id);
         origins.push_back((cmd.correlation_id, MotorOrigin {
             action: cmd.action.clone(), domain: cmd.domain.clone(), target: target.to_string(),
         }));
         while origins.len() > PROPOSAL_CAP { origins.pop_front(); }
-        drop(origins);
-        // Latent predictor (observe-only): an approved proposal's snapshot is now executed.
-        crate::predictor::on_sent(cmd.correlation_id);
     }
 
     fn origin(&self, id: uuid::Uuid) -> Option<MotorOrigin> {

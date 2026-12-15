@@ -1368,6 +1368,14 @@ pub struct Transition {
     pub lifecycle_revision: i64,
     /// Shadow rollout summary, when the model is active and a goal is known.
     pub shadow: Option<serde_json::Value>,
+    /// Identity of the graph the decision was taken on (empty when the engine
+    /// was never bound to one). History is only ever restored into a model of
+    /// the same graph, whatever the encoder revision happens to be.
+    pub graph_key: String,
+    /// Fingerprint of the authoritative outcome this row reflects
+    /// ([`outcome_fingerprint`]): success flag, outcome text and lesson.
+    /// `None` until resolved, or when resolved without the callback itself.
+    pub outcome_fingerprint: Option<String>,
 }
 
 impl Transition {
@@ -1419,11 +1427,90 @@ impl Transition {
 pub trait TransitionStore: Send + Sync {
     fn save(&self, transition: &Transition);
 
-    /// Ask for everything accepted so far to be written. The receiver fires
-    /// once it has been. `None` when there is nothing to wait for.
-    fn flush(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
-        None
+    /// Ask for everything accepted so far to be written.
+    fn flush(&self) -> Flush {
+        Flush::Idle
     }
+}
+
+/// What a store answers when asked to flush.
+pub enum Flush {
+    /// The store holds nothing back: there is nothing to wait for.
+    Idle,
+    /// The marker was accepted. Fires `true` once everything accepted before
+    /// it has been written, retries included. `false`, or a dropped sender,
+    /// means it was not.
+    Pending(tokio::sync::oneshot::Receiver<bool>),
+    /// The writer's queue is full and could not take the marker: ask again.
+    Busy,
+    /// The writer is gone; nothing more will be written.
+    Closed,
+}
+
+/// A verified outcome, as the motor gate stored it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedOutcome {
+    /// The text that is embedded as the observation ([`outcome_text`]).
+    pub text: String,
+    pub success: Option<bool>,
+    /// [`outcome_fingerprint`] of the stored callback.
+    pub fingerprint: String,
+}
+
+impl VerifiedOutcome {
+    pub fn new(outcome: &str, lesson: Option<&str>, success: Option<bool>) -> VerifiedOutcome {
+        VerifiedOutcome {
+            text: outcome_text(outcome, lesson),
+            success,
+            fingerprint: outcome_fingerprint(outcome, lesson, success),
+        }
+    }
+}
+
+/// Content identity of an authoritative outcome: its success flag, outcome
+/// text and lesson, each length-prefixed so no two different callbacks read
+/// alike. Stored with the row it resolved, so a restart can tell a corrected
+/// callback from the one already applied without relying on clocks.
+/// 128 bits of FNV-1a, in hex. Change detection, not a security boundary.
+pub fn outcome_fingerprint(outcome: &str, lesson: Option<&str>, success: Option<bool>) -> String {
+    let mut lanes: [u64; 2] = [0xCBF2_9CE4_8422_2325, 0x6C62_272E_07BB_0142];
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            for (i, h) in lanes.iter_mut().enumerate() {
+                *h ^= (*b as u64).wrapping_add(i as u64 * 0x9E);
+                *h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+        }
+    };
+    eat(&[match success {
+        None => 0u8,
+        Some(false) => 1,
+        Some(true) => 2,
+    }]);
+    eat(&(outcome.len() as u64).to_le_bytes());
+    eat(outcome.as_bytes());
+    match lesson {
+        None => eat(&[0]),
+        Some(lesson) => {
+            eat(&[1]);
+            eat(&(lesson.len() as u64).to_le_bytes());
+            eat(lesson.as_bytes());
+        }
+    }
+    format!("{:016x}{:016x}", lanes[0], lanes[1])
+}
+
+/// What reconciliation knew about an executed snapshot before it read the
+/// authoritative record. Its outcome may only be applied while the snapshot
+/// has received no callback since ([`Engine::resolve_reconciled`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReconcileTicket {
+    pub correlation_id: uuid::Uuid,
+    pub status: TransitionStatus,
+    /// Fingerprint of the outcome the snapshot reflected.
+    pub outcome_fingerprint: Option<String>,
+    /// Latest outcome revision issued or applied when the ticket was taken.
+    basis: i64,
 }
 
 /// Which memories a predictor is trained on.
@@ -1524,6 +1611,9 @@ pub struct Counters {
     pub outcomes_not_sent: u64,
     /// Stale callbacks dropped because a newer one for the same snapshot won.
     pub outcomes_superseded: u64,
+    /// Reconciled outcomes dropped because a live callback arrived after the
+    /// authoritative record had been read: the live one is the newer truth.
+    pub reconciliations_superseded: u64,
     pub observations_missing: u64,
     pub restored: u64,
     /// Snapshots that left a bounded window (their evidence left with them).
@@ -1785,6 +1875,10 @@ pub struct Engine {
     store: OnceLock<Arc<dyn TransitionStore>>,
     embedder: RwLock<Embedder>,
     in_flight: AtomicUsize,
+    /// Outcomes issued a revision whose result is not applied yet (embedding
+    /// in progress). [`Engine::drain`] waits for this to reach zero.
+    resolving: AtomicUsize,
+    resolved: tokio::sync::Notify,
     /// At most one outcome embedding runs at a time, so the predictor never
     /// holds more than one inference worth of the shared embedder. Order of
     /// completion does not matter: revisions decide which outcome applies.
@@ -1808,6 +1902,8 @@ impl Engine {
             store: OnceLock::new(),
             embedder: RwLock::new(embedder),
             in_flight: AtomicUsize::new(0),
+            resolving: AtomicUsize::new(0),
+            resolved: tokio::sync::Notify::new(),
             embedding: tokio::sync::Mutex::new(()),
             degraded: AtomicBool::new(false),
             graph_key: OnceLock::new(),
@@ -1889,11 +1985,56 @@ impl Engine {
         self.lock().counters.storage_abandoned += 1;
     }
 
-    /// Wait (up to `budget`) until the store has written what it accepted.
-    /// For graceful shutdown. True when it did, or there is no store.
+    /// Outcomes whose embedding has not been applied yet.
+    pub fn resolving(&self) -> usize {
+        self.resolving.load(Ordering::SeqCst)
+    }
+
+    /// Wait (up to `budget`) until every outcome being embedded has been
+    /// applied and the store has written all it accepted. For graceful
+    /// shutdown.
+    ///
+    /// True only when that is so: no resolution outstanding, and then either
+    /// no store at all, or a store that took the flush marker and confirmed
+    /// that nothing is left, retries included. A writer that is saturated,
+    /// unresponsive or gone, a write that is still being retried, and a write
+    /// given up on while draining all answer false.
     pub async fn drain(&self, budget: std::time::Duration) -> bool {
-        let Some(done) = self.store.get().and_then(|s| s.flush()) else { return true };
-        matches!(tokio::time::timeout(budget, done).await, Ok(Ok(())))
+        let deadline = tokio::time::Instant::now() + budget;
+        let abandoned = self.counters().storage_abandoned;
+        // First the resolutions: each of them still has a row to hand to the
+        // store, so a flush marker taken before they finish proves nothing.
+        loop {
+            let applied = self.resolved.notified();
+            tokio::pin!(applied);
+            applied.as_mut().enable();
+            if self.resolving() == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, applied).await.is_err() {
+                return false;
+            }
+        }
+        let Some(store) = self.store.get() else { return true };
+        loop {
+            match store.flush() {
+                Flush::Idle => break,
+                Flush::Closed => return false,
+                // No room for the marker: wait for capacity, within the budget.
+                Flush::Busy => {
+                    let again = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
+                    if again >= deadline {
+                        return false;
+                    }
+                    tokio::time::sleep_until(again).await;
+                }
+                Flush::Pending(done) => match tokio::time::timeout_at(deadline, done).await {
+                    Ok(Ok(true)) => break,
+                    _ => return false,
+                },
+            }
+        }
+        self.resolving() == 0 && self.counters().storage_abandoned == abandoned
     }
 
     pub fn counters(&self) -> Counters {
@@ -1987,9 +2128,8 @@ impl Engine {
         state_history.extend_from_slice(&state);
         st.counters.decisions_captured += 1;
         let decision_at = st.next_decision_at();
-        drop(st);
 
-        Some(PendingDecision(Transition {
+        let t = Transition {
             persona_key: self.persona_key.clone(),
             correlation_id,
             decision_at,
@@ -2016,13 +2156,36 @@ impl Engine {
             outcome_revision: 0,
             lifecycle_revision: 0,
             shadow,
-        }))
+            graph_key: self.graph_key().unwrap_or_default().to_string(),
+            outcome_fingerprint: None,
+        };
+        // Registered now, before the command can reach the gate: by the time
+        // the gate accepts a callback for it, the snapshot is in the ledger
+        // (see `mark_sent`, which the gate calls before it exposes the command
+        // to callbacks). Nothing is stored until dispatch says what happened.
+        if st.insert(t.clone()) {
+            st.rebuild_evidence();
+        }
+        drop(st);
+        Some(PendingDecision(t))
     }
 
-    /// Enter a captured decision into the ledger once dispatch has returned.
+    /// Record how dispatch of a captured decision went.
+    ///
+    /// The snapshot is already in the ledger. If the gate delivered the
+    /// command it has been marked sent on the way, and a callback may even
+    /// have resolved it: then dispatch has nothing to add and the snapshot is
+    /// returned as it stands, never set back to `sent`.
     pub fn finish(&self, pending: PendingDecision, delivery: Delivery) -> Transition {
-        let mut t = pending.0;
+        let captured = pending.0;
+        let id = captured.correlation_id;
         let mut st = self.lock();
+        let mut t = match st.entries.get(&id) {
+            Some(current) if current.status != TransitionStatus::Decided => return current.clone(),
+            Some(_) => st.take(id).unwrap_or(captured),
+            // Pushed out of the pending window while dispatch was under way.
+            None => captured,
+        };
         match delivery {
             Delivery::Sent => {
                 t.status = TransitionStatus::Sent;
@@ -2038,8 +2201,7 @@ impl Engine {
                 st.counters.excluded += 1;
             }
         }
-        t.lifecycle_revision =
-            st.entries.get(&t.correlation_id).map(|old| old.lifecycle_revision).unwrap_or(0) + 1;
+        t.lifecycle_revision += 1;
         if st.insert(t.clone()) {
             st.rebuild_evidence();
         }
@@ -2107,7 +2269,11 @@ impl Engine {
     /// Take the next outcome revision of a snapshot. Called synchronously, in
     /// authoritative callback order, before any embedding is scheduled: this
     /// is what fixes the order of callbacks, however long each takes to embed.
-    fn issue(&self, correlation_id: uuid::Uuid) -> Result<i64, Resolution> {
+    ///
+    /// With `basis` (reconciliation), the revision is only issued while the
+    /// snapshot's latest revision is still the one the ticket saw: any live
+    /// callback since then is newer than what reconciliation read.
+    fn issue(&self, correlation_id: uuid::Uuid, basis: Option<i64>) -> Result<i64, Resolution> {
         if self.mode == JepaMode::Off {
             return Err(Resolution::Disabled);
         }
@@ -2120,7 +2286,12 @@ impl Engine {
             st.counters.outcomes_not_sent += 1;
             return Err(Resolution::NotSent);
         }
-        let revision = st.issued.get(&correlation_id).copied().unwrap_or(0).max(applied) + 1;
+        let latest = st.issued.get(&correlation_id).copied().unwrap_or(0).max(applied);
+        if basis.is_some_and(|seen| seen != latest) {
+            st.counters.reconciliations_superseded += 1;
+            return Err(Resolution::Superseded);
+        }
+        let revision = latest + 1;
         st.issued.insert(correlation_id, revision);
         Ok(revision)
     }
@@ -2142,8 +2313,8 @@ impl Engine {
         observed_embedding: Option<&[f32]>,
         success: Option<bool>,
     ) -> Resolution {
-        match self.issue(correlation_id) {
-            Ok(revision) => self.apply(correlation_id, revision, observed_embedding, success),
+        match self.issue(correlation_id, None) {
+            Ok(revision) => self.apply(correlation_id, revision, observed_embedding, success, None),
             Err(unresolved) => unresolved,
         }
     }
@@ -2157,6 +2328,7 @@ impl Engine {
         revision: i64,
         observed_embedding: Option<&[f32]>,
         success: Option<bool>,
+        fingerprint: Option<&str>,
     ) -> Resolution {
         let model = self.model();
         let mut st = self.lock();
@@ -2198,6 +2370,7 @@ impl Engine {
             }
         }
         t.success = success;
+        t.outcome_fingerprint = fingerprint.map(str::to_string);
         t.observed_at = Some(now_secs());
         t.outcome_revision = revision;
         t.lifecycle_revision += 1;
@@ -2228,47 +2401,81 @@ impl Engine {
         tokio::task::spawn_blocking(move || embedder(&text)).await.ok().flatten()
     }
 
-    /// Resolve from outcome text. Returns at once.
+    /// Resolve from outcome text. Returns at once. See [`Engine::resolve_outcome`].
+    pub fn resolve_text(self: &Arc<Self>, correlation_id: uuid::Uuid, text: String, success: Option<bool>) {
+        let fingerprint = outcome_fingerprint(&text, None, success);
+        self.resolve_outcome(correlation_id, VerifiedOutcome { text, success, fingerprint });
+    }
+
+    /// Resolve from a verified outcome. Returns at once.
     ///
     /// The revision is issued here, synchronously, so callbacks keep the order
     /// they were stored in. Embedding inference then runs on a blocking
     /// thread, off the caller's path. Without a runtime, or past the in-flight
     /// bound, the outcome is recorded without an observation, under the same
     /// revision rule: it supersedes every older callback still being embedded.
-    pub fn resolve_text(self: &Arc<Self>, correlation_id: uuid::Uuid, text: String, success: Option<bool>) {
-        let Ok(revision) = self.issue(correlation_id) else { return };
+    pub fn resolve_outcome(self: &Arc<Self>, correlation_id: uuid::Uuid, outcome: VerifiedOutcome) {
+        let Ok(revision) = self.issue(correlation_id, None) else { return };
+        let VerifiedOutcome { text, success, fingerprint } = outcome;
         let runtime = tokio::runtime::Handle::try_current().ok().filter(|_| !text.trim().is_empty());
         let Some(runtime) = runtime else {
-            self.apply(correlation_id, revision, None, success);
+            self.apply(correlation_id, revision, None, success, Some(&fingerprint));
             return;
         };
         if self.in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            self.apply(correlation_id, revision, None, success);
+            self.apply(correlation_id, revision, None, success, Some(&fingerprint));
             return;
         }
+        // Counted before the task exists, so `drain` cannot miss it.
+        self.resolving.fetch_add(1, Ordering::SeqCst);
         let engine = self.clone();
         runtime.spawn(async move {
+            let _outstanding = Outstanding(&engine);
             let embedding = engine.embed(correlation_id, revision, text).await;
-            engine.apply(correlation_id, revision, embedding.as_deref(), success);
+            engine.apply(correlation_id, revision, embedding.as_deref(), success, Some(&fingerprint));
             engine.in_flight.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
-    /// [`Engine::resolve_text`], awaited: for reconciliation, where outcomes
-    /// are replayed one after another and none may be dropped for load.
-    pub async fn resolve_text_ordered(
-        &self,
-        correlation_id: uuid::Uuid,
-        text: String,
-        success: Option<bool>,
-    ) -> Resolution {
-        let revision = match self.issue(correlation_id) {
+    /// Executed snapshots as reconciliation tickets. Take them before the
+    /// authoritative record is read: a ticket is what proves, afterwards, that
+    /// no live callback overtook that read.
+    pub fn reconcile_tickets(&self) -> Vec<ReconcileTicket> {
+        let st = self.lock();
+        st.executed
+            .iter()
+            .filter_map(|(_, id)| st.entries.get(id))
+            .map(|t| ReconcileTicket {
+                correlation_id: t.correlation_id,
+                status: t.status,
+                outcome_fingerprint: t.outcome_fingerprint.clone(),
+                basis: st.issued.get(&t.correlation_id).copied().unwrap_or(0).max(t.outcome_revision),
+            })
+            .collect()
+    }
+
+    /// Apply an outcome read from the authoritative record after `ticket` was
+    /// taken, awaited: outcomes are replayed one after another and none is
+    /// dropped for load.
+    ///
+    /// The motor gate commits a callback before the predictor hears of it, so
+    /// a record read after the ticket is at least as new as every callback the
+    /// ticket had seen. A callback that arrives later is newer than the read:
+    /// then the replay is stale and changes nothing ([`Resolution::Superseded`]),
+    /// both when the callback came before this call and when it comes while
+    /// the replay is still being embedded.
+    pub async fn resolve_reconciled(&self, ticket: &ReconcileTicket, outcome: VerifiedOutcome) -> Resolution {
+        let correlation_id = ticket.correlation_id;
+        let revision = match self.issue(correlation_id, Some(ticket.basis)) {
             Ok(revision) => revision,
             Err(unresolved) => return unresolved,
         };
+        self.resolving.fetch_add(1, Ordering::SeqCst);
+        let _outstanding = Outstanding(self);
+        let VerifiedOutcome { text, success, fingerprint } = outcome;
         let embedding = if text.trim().is_empty() { None } else { self.embed(correlation_id, revision, text).await };
-        self.apply(correlation_id, revision, embedding.as_deref(), success)
+        self.apply(correlation_id, revision, embedding.as_deref(), success, Some(&fingerprint))
     }
 
     /// Rehydrate the ledger and its statistics from stored rows. Rows of
@@ -2287,6 +2494,7 @@ impl Engine {
         let mut restored = 0;
         for t in rows {
             if t.persona_key != self.persona_key
+                || t.graph_key != self.graph_key().unwrap_or_default()
                 || t.encoder_version != ENCODER_VERSION
                 || t.model_revision != revision
                 || !t.well_formed()
@@ -2300,17 +2508,6 @@ impl Engine {
         st.rebuild_evidence();
         st.counters.restored += restored as u64;
         restored
-    }
-
-    /// Executed snapshots as `(id, status, observed_at, success)`, for
-    /// reconciling them against the authoritative outcome record.
-    pub fn executed_snapshots(&self) -> Vec<(uuid::Uuid, TransitionStatus, Option<f64>, Option<bool>)> {
-        let st = self.lock();
-        st.executed
-            .iter()
-            .filter_map(|(_, id)| st.entries.get(id))
-            .map(|t| (t.correlation_id, t.status, t.observed_at, t.success))
-            .collect()
     }
 
     /// A copy of the snapshot for `correlation_id`, if the ledger holds one.
@@ -2422,6 +2619,18 @@ impl Engine {
     }
 }
 
+/// One outcome on its way to being applied. Dropping it (also on a panic)
+/// tells [`Engine::drain`].
+struct Outstanding<'a>(&'a Engine);
+
+impl Drop for Outstanding<'_> {
+    fn drop(&mut self) {
+        if self.0.resolving.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.resolved.notify_waiters();
+        }
+    }
+}
+
 // ── Process-wide engine and the hooks the rest of RGW calls ────────────────
 //
 // Every hook is a no-op until `install` ran with a mode other than `off`.
@@ -2527,8 +2736,8 @@ pub fn on_rejected(correlation_id: uuid::Uuid) {
 /// returns.
 pub fn on_outcome(callback: &crate::motor::MotorOutcome) {
     if let Some(e) = engine() {
-        let text = outcome_text(&callback.outcome, callback.lesson.as_deref());
-        e.resolve_text(callback.correlation_id, text, callback.success);
+        let outcome = VerifiedOutcome::new(&callback.outcome, callback.lesson.as_deref(), callback.success);
+        e.resolve_outcome(callback.correlation_id, outcome);
     }
 }
 

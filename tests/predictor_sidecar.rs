@@ -145,7 +145,7 @@ async fn sidecar_is_additive_idempotent_isolated_and_survives_restart() -> anyho
     );
 
     // Restart: the ledger and its statistics come back; nothing is replayed.
-    let rows = db::recent_world_transitions(&pool, "one", model.revision(), 100).await?;
+    let rows = db::recent_world_transitions(&pool, "one", "", model.revision(), 100).await?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].status, TransitionStatus::Ready);
     assert_eq!(rows[0].outcome_revision, 2);
@@ -160,10 +160,12 @@ async fn sidecar_is_additive_idempotent_isolated_and_survives_restart() -> anyho
     let stranger = Engine::new(JepaMode::Observe, "two");
     stranger.publish(model.clone());
     assert_eq!(stranger.restore(rows), 0);
-    let theirs = db::recent_world_transitions(&pool, "two", model.revision(), 100).await?;
+    let theirs = db::recent_world_transitions(&pool, "two", "", model.revision(), 100).await?;
     assert_eq!(theirs.len(), 1);
     assert_eq!((theirs[0].persona_key.as_str(), theirs[0].status), ("two", TransitionStatus::Sent));
-    assert!(db::recent_world_transitions(&pool, "one", model.revision() + 1, 100).await?.is_empty());
+    assert!(db::recent_world_transitions(&pool, "one", "", model.revision() + 1, 100).await?.is_empty());
+    // Nor does another graph of the same namespace and encoder revision.
+    assert!(db::recent_world_transitions(&pool, "one", "another/graph", model.revision(), 100).await?.is_empty());
 
     // The table refuses rows of the wrong shape.
     let malformed = sqlx::query(
@@ -439,8 +441,10 @@ async fn delayed_sent_upsert_cannot_downgrade_a_ready_row() -> anyhow::Result<()
     predictor::TransitionStore::save(&writer, &late_ready);
     predictor::TransitionStore::save(&writer, &late_sent);
     wait_stored(&pool, "mono", late, "ready", 1).await?;
-    let flushed = predictor::TransitionStore::flush(&writer).expect("the writer takes a flush marker");
-    flushed.await?;
+    let predictor::Flush::Pending(flushed) = predictor::TransitionStore::flush(&writer) else {
+        anyhow::bail!("the writer takes a flush marker");
+    };
+    assert!(flushed.await?, "everything accepted was written");
     assert_eq!(stored(&pool, "mono", late).await?, Some(("ready".to_string(), 1)));
     assert_eq!(writer.retry_backlog(), 0);
     Ok(())
@@ -671,10 +675,11 @@ async fn two_personas_in_one_graph_schema_do_not_share_training() -> anyhow::Res
     // A snapshot of one graph is not restored into a model of the other.
     let (id, _) = decide_sent(&engine_one, "search");
     wait_stored(&pool, "shared", id, "sent", 0).await?;
-    let rows = db::recent_world_transitions(&pool, "shared", engine_one.model().revision(), 100).await?;
+    let rows = db::recent_world_transitions(&pool, "shared", &key_one, engine_one.model().revision(), 100).await?;
     assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].graph_key, key_one);
     assert_eq!(engine_two.restore(rows), 0);
-    assert!(db::recent_world_transitions(&pool, "shared", engine_two.model().revision(), 100).await?.is_empty());
+    assert!(db::recent_world_transitions(&pool, "shared", &key_two, engine_two.model().revision(), 100).await?.is_empty());
     Ok(())
 }
 
@@ -716,7 +721,7 @@ async fn more_than_the_ledger_cap_restores_identical_statistics_and_predictions(
         count(&pool, "SELECT count(*) FROM rgw_world_transitions WHERE persona_key = 'window'").await?,
         (executed + unexecuted) as i64
     );
-    let rows = db::recent_world_transitions(&pool, "window", model.revision(), predictor::LEDGER_CAP as i64).await?;
+    let rows = db::recent_world_transitions(&pool, "window", "", model.revision(), predictor::LEDGER_CAP as i64).await?;
     let is_executed =
         |t: &Transition| matches!(t.status, TransitionStatus::Sent | TransitionStatus::Observed | TransitionStatus::Ready);
     assert_eq!(rows.iter().filter(|t| is_executed(t)).count(), predictor::LEDGER_CAP, "exclusions cost no executed sample");
@@ -864,5 +869,263 @@ async fn slow_embedder_and_saturated_predictor_pool_leave_the_reactor_and_motor_
     let pause = longest.load(std::sync::atomic::Ordering::SeqCst);
     assert!(pause < 250, "the reactor was held for {pause} ms");
     server.abort();
+    Ok(())
+}
+
+// ── Sign-off review: fingerprints, stale reconciliation, graph binding ──
+
+/// [`record_authoritative_outcome`], with a lesson.
+async fn record_outcome_with_lesson(
+    pool: &sqlx::PgPool,
+    id: Uuid,
+    outcome: &str,
+    lesson: Option<&str>,
+    success: bool,
+    received_at: u64,
+) -> anyhow::Result<()> {
+    let detail = json!({
+        "correlation_id": id, "outcome": outcome, "success": success, "lesson": lesson,
+        "origin": { "action": "search", "domain": "alpha", "target": "diverger" },
+        "received_at": received_at, "reflected": true,
+    });
+    sqlx::query(
+        "INSERT INTO rgw_episodes (occurred_at, kind, headline, detail, source_type, source_ref) \
+         VALUES (NOW() AT TIME ZONE 'UTC', 'motor_outcome', $1, $2, 'motor_outcome', $3) \
+         ON CONFLICT (source_type, source_ref) DO UPDATE SET \
+            occurred_at = EXCLUDED.occurred_at, headline = EXCLUDED.headline, detail = EXCLUDED.detail",
+    )
+    .bind(outcome)
+    .bind(detail.to_string())
+    .bind(id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `(success, outcome_revision, outcome_fingerprint)` of a stored snapshot.
+async fn stored_outcome(pool: &sqlx::PgPool, persona: &str, id: Uuid) -> anyhow::Result<(Option<bool>, i64, Option<String>)> {
+    Ok(sqlx::query_as(
+        "SELECT success, outcome_revision, outcome_fingerprint FROM rgw_world_transitions \
+         WHERE persona_key = $1 AND correlation_id = $2::uuid",
+    )
+    .bind(persona)
+    .bind(id.to_string())
+    .fetch_one(pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn same_second_same_success_correction_is_reconciled_after_restart() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_fingerprint").await?;
+    let received_at = unix_now();
+    let fingerprint = |outcome: &str, lesson: Option<&str>| predictor::outcome_fingerprint(outcome, lesson, Some(true));
+
+    let first = boot(&pool, "finger").await?;
+    let (id, _) = decide_sent(&first, "search");
+    wait_stored(&pool, "finger", id, "sent", 0).await?;
+    record_outcome_with_lesson(&pool, id, "found it", Some("prefer primary sources"), true, received_at).await?;
+    assert!(first.drain(std::time::Duration::from_secs(5)).await);
+    drop(first);
+
+    // Restart: resolved, and the row says which outcome it reflects.
+    let second = boot(&pool, "finger").await?;
+    wait_stored(&pool, "finger", id, "ready", 1).await?;
+    let original = fingerprint("found it", Some("prefer primary sources"));
+    assert_eq!(second.transition(id).unwrap().outcome_fingerprint.as_deref(), Some(original.as_str()));
+    assert!(second.drain(std::time::Duration::from_secs(5)).await);
+    assert_eq!(stored_outcome(&pool, "finger", id).await?, (Some(true), 1, Some(original.clone())));
+    drop(second);
+
+    // A correction in the same second, with the same success flag: only the
+    // lesson changed, and `received_at` did not move. The process dies before
+    // the sidecar hears of it. No timestamp and no flag can tell; content does.
+    record_outcome_with_lesson(&pool, id, "found it", Some("two of them were mirrors"), true, received_at).await?;
+    let third = boot(&pool, "finger").await?;
+    let lesson_corrected = fingerprint("found it", Some("two of them were mirrors"));
+    assert_ne!(lesson_corrected, original);
+    let t = third.transition(id).unwrap();
+    assert_eq!((t.success, t.outcome_revision), (Some(true), 2));
+    assert_eq!(t.outcome_fingerprint.as_deref(), Some(lesson_corrected.as_str()));
+    assert_eq!(third.counters().outcomes_repeated, 1);
+    wait_stored(&pool, "finger", id, "ready", 2).await?;
+    assert!(third.drain(std::time::Duration::from_secs(5)).await);
+    assert_eq!(stored_outcome(&pool, "finger", id).await?, (Some(true), 2, Some(lesson_corrected)));
+    drop(third);
+
+    // The outcome text is corrected, same flag, with a receipt time that even
+    // lies before the last observation (another host's clock).
+    record_outcome_with_lesson(&pool, id, "found it in the archive", Some("two of them were mirrors"), true, received_at - 30)
+        .await?;
+    let fourth = boot(&pool, "finger").await?;
+    let text_corrected = fingerprint("found it in the archive", Some("two of them were mirrors"));
+    assert_eq!(fourth.transition(id).unwrap().outcome_revision, 3);
+    wait_stored(&pool, "finger", id, "ready", 3).await?;
+    assert!(fourth.drain(std::time::Duration::from_secs(5)).await);
+    assert_eq!(stored_outcome(&pool, "finger", id).await?, (Some(true), 3, Some(text_corrected.clone())));
+    drop(fourth);
+
+    // Nothing is behind any more: a restart replays nothing.
+    let fifth = boot(&pool, "finger").await?;
+    let counters = fifth.counters();
+    assert_eq!((counters.outcomes_resolved, counters.outcomes_repeated, counters.restored), (0, 0, 1));
+    assert_eq!(stored_outcome(&pool, "finger", id).await?, (Some(true), 3, Some(text_corrected)));
+    assert_eq!(fifth.diagnostics()["residuals"]["n"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_reconciliation_read_cannot_overwrite_a_live_correction() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_stale_replay").await?;
+    let engine = boot(&pool, "race").await?;
+    let (id, _) = decide_sent(&engine, "search");
+    wait_stored(&pool, "race", id, "sent", 0).await?;
+    record_outcome_with_lesson(&pool, id, "it worked", None, true, unix_now()).await?;
+
+    // Reconciliation takes its tickets and reads the record: a success.
+    let tickets = engine.reconcile_tickets();
+    let read = db::predictor_outcomes_behind(&pool, &tickets).await?;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].1.success, Some(true));
+
+    // While it is busy elsewhere, the correction commits and reaches the
+    // predictor through the motor gate.
+    record_outcome_with_lesson(&pool, id, "it did not work after all", None, false, unix_now()).await?;
+    let correction = predictor::VerifiedOutcome::new("it did not work after all", None, Some(false));
+    engine.resolve_outcome(id, correction.clone());
+    wait_stored(&pool, "race", id, "ready", 1).await?;
+
+    // Now the replay of what was read before: stale, and it changes nothing.
+    for (ticket, outcome) in read {
+        assert_eq!(engine.resolve_reconciled(&ticket, outcome).await, Resolution::Superseded);
+    }
+    let t = engine.transition(id).unwrap();
+    assert_eq!((t.success, t.outcome_revision), (Some(false), 1));
+    assert_eq!(t.outcome_fingerprint.as_deref(), Some(correction.fingerprint.as_str()));
+    assert_eq!(engine.counters().reconciliations_superseded, 1);
+    assert!(engine.drain(std::time::Duration::from_secs(5)).await);
+    assert_eq!(stored_outcome(&pool, "race", id).await?, (Some(false), 1, Some(correction.fingerprint.clone())));
+    assert_eq!(engine.diagnostics()["actions"]["search"]["successes"], 0);
+
+    // A full pass now finds the sidecar in line with the record.
+    assert_eq!(db::reconcile_predictor(&pool, &engine).await?, 0);
+    assert_eq!(stored_outcome(&pool, "race", id).await?, (Some(false), 1, Some(correction.fingerprint)));
+    Ok(())
+}
+
+/// A process start for one persona of a shared graph table.
+async fn boot_scoped(pool: &sqlx::PgPool, key: &str, scope: &GraphScope) -> anyhow::Result<Arc<Engine>> {
+    let engine = Arc::new(Engine::new(JepaMode::Observe, key));
+    engine.set_embedder(fixed_embedder(common::fixture::axis(3)));
+    db::start_predictor(pool.clone(), engine.clone(), scope.clone()).await?;
+    anyhow::ensure!(engine.model().is_fitted(), "the predictor boots");
+    Ok(engine)
+}
+
+#[tokio::test]
+async fn identical_embedding_distributions_under_one_namespace_do_not_share_history() -> anyhow::Result<()> {
+    const TWIN: i32 = 1000;
+    let pool = common::fixture::fixture_pool("jepa_twins").await?;
+    db::ensure_predictor_schema(&pool).await?;
+    // The second persona is an exact copy of the first: the same embeddings,
+    // domains and edges under other ids. Their encoders cannot be told apart.
+    sqlx::query("UPDATE memory_vectors SET persona = 'one'").execute(&pool).await?;
+    let (one, two) = (GraphScope::from_env_value(Some("one")), GraphScope::from_env_value(Some("two")));
+    let (nodes_one, edges_one) = db::predictor_graph(&pool, &one, MAX_NODES, MAX_EDGES).await?;
+    for node in &nodes_one {
+        insert_memory(&pool, node.id + TWIN, "two", &node.domain, &node.embedding).await?;
+    }
+    for edge in &edges_one {
+        insert_edge(&pool, edge.source + TWIN, edge.target + TWIN, &edge.edge_type).await?;
+    }
+    let (nodes_two, edges_two) = db::predictor_graph(&pool, &two, MAX_NODES, MAX_EDGES).await?;
+    assert_eq!((nodes_two.len(), edges_two.len()), (nodes_one.len(), edges_one.len()));
+    let revision = Model::fit(&nodes_one, &edges_one, None).revision();
+    assert_eq!(Model::fit(&nodes_two, &edges_two, None).revision(), revision, "identical distributions, one revision");
+    let (key_one, key_two) =
+        (db::predictor_graph_key(&pool, &one).await?, db::predictor_graph_key(&pool, &two).await?);
+    assert_ne!(key_one, key_two);
+
+    // Both run under one `RGW_JEPA_PERSONA_KEY`. The first records history.
+    let engine_one = boot_scoped(&pool, "shared", &one).await?;
+    let (id_one, _) = decide_sent(&engine_one, "search");
+    engine_one.resolve(id_one, Some(common::fixture::axis(3).as_slice()), Some(true));
+    wait_stored(&pool, "shared", id_one, "ready", 1).await?;
+    assert!(engine_one.drain(std::time::Duration::from_secs(5)).await);
+
+    // The second boots with the same revision. Its identical encoder is not
+    // a conflict, and none of the first persona's history is restored.
+    let engine_two = boot_scoped(&pool, "shared", &two).await?;
+    assert_eq!(engine_two.model().revision(), revision);
+    assert_eq!(engine_two.graph_key(), Some(key_two.as_str()));
+    assert!(!engine_two.is_degraded(), "an identical encoder of another graph is not a failed checkpoint");
+    assert_eq!(engine_two.diagnostics()["durability"], "durable");
+    assert_eq!(engine_two.counters().restored, 0);
+    assert_eq!(engine_two.ledger_len(), 0);
+    assert!(engine_two.transition(id_one).is_none());
+    assert_eq!(engine_two.diagnostics()["residuals"]["n"], 0);
+    assert_eq!(db::reconcile_predictor(&pool, &engine_two).await?, 0);
+    assert!(db::recent_world_transitions(&pool, "shared", &key_two, revision, 100).await?.is_empty());
+    let theirs = db::recent_world_transitions(&pool, "shared", &key_one, revision, 100).await?;
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(engine_two.restore(theirs), 0, "handed over by mistake, they are still refused");
+
+    // The second persona's own history is stored under its own graph.
+    let id_two = Uuid::new_v4();
+    let walk_two = WALK.map(|node| node + TWIN);
+    let pending = engine_two.capture(id_two, "search", "alpha", &walk_two, None, None).expect("captured");
+    engine_two.finish(pending, Delivery::Sent);
+    wait_stored(&pool, "shared", id_two, "sent", 0).await?;
+    assert!(engine_two.drain(std::time::Duration::from_secs(5)).await);
+    assert_eq!(
+        count(&pool, "SELECT count(DISTINCT graph_key) FROM rgw_world_transitions WHERE persona_key = 'shared'").await?,
+        2
+    );
+    drop((engine_one, engine_two));
+
+    // Restarts: each persona gets back exactly its own snapshot.
+    let again_one = boot_scoped(&pool, "shared", &one).await?;
+    assert_eq!(again_one.counters().restored, 1);
+    assert!(again_one.transition(id_one).is_some() && again_one.transition(id_two).is_none());
+    assert_eq!(again_one.diagnostics()["residuals"]["n"], 1);
+    let again_two = boot_scoped(&pool, "shared", &two).await?;
+    assert_eq!(again_two.counters().restored, 1);
+    assert!(again_two.transition(id_two).is_some() && again_two.transition(id_one).is_none());
+    assert_eq!(again_two.diagnostics()["residuals"]["n"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_persona_arriving_during_graph_load_is_not_trained_on() -> anyhow::Result<()> {
+    const INTRUDER: i32 = 500;
+    let pool = common::fixture::fixture_pool("jepa_snapshot").await?;
+    db::ensure_predictor_schema(&pool).await?;
+    sqlx::query("UPDATE memory_vectors SET persona = 'one'").execute(&pool).await?;
+    let unscoped = GraphScope::default();
+    let (expected_nodes, expected_edges) = db::predictor_graph(&pool, &unscoped, MAX_NODES, MAX_EDGES).await?;
+
+    // The loader's snapshot, with the ownership check passed inside it: one
+    // persona, no declared owner needed.
+    let mut snapshot = db::predictor_graph_snapshot(&pool).await?;
+    db::predictor_graph_owned(&mut snapshot, &unscoped).await?;
+
+    // A second persona commits before the first page is read.
+    for i in 0..6i32 {
+        insert_memory(&pool, INTRUDER + i, "two", "alpha", &common::fixture::axis(100 + i as usize)).await?;
+        insert_edge(&pool, INTRUDER + i, INTRUDER + (i + 1) % 6, "related").await?;
+    }
+    insert_edge(&pool, HUB, INTRUDER, "related").await?;
+    assert_eq!(count(&pool, "SELECT count(DISTINCT persona) FROM memory_vectors").await?, 2);
+
+    // The pages are read from the snapshot the check was made in.
+    let (nodes, edges) = db::predictor_graph_within(&mut snapshot, &unscoped, MAX_NODES, MAX_EDGES).await?;
+    snapshot.rollback().await?;
+    assert_eq!((nodes.len(), edges.len()), (expected_nodes.len(), expected_edges.len()));
+    assert!(nodes.iter().all(|n| n.id < INTRUDER), "no memory of the persona that arrived mid-load");
+    assert!(edges.iter().all(|e| e.source < INTRUDER && e.target < INTRUDER));
+    assert_eq!(Model::fit(&nodes, &edges, None).revision(), Model::fit(&expected_nodes, &expected_edges, None).revision());
+
+    // A load that starts now sees both personas, and refuses.
+    let refused = db::predictor_graph(&pool, &unscoped, MAX_NODES, MAX_EDGES).await;
+    assert!(matches!(refused, Err(sqlx::Error::Protocol(_))), "a shared graph needs an owner");
     Ok(())
 }

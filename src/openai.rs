@@ -320,7 +320,7 @@ async fn bypass_completion(
     // into a prompt, so they pass the same source-type privacy filter as the narrative.
     let retr_start = Instant::now();
     let excluded = walker::narrative_excluded_source_types();
-    let memory_context = match crate::embed::embed_text(stimulus) {
+    let memory_context = match crate::embed::embed_text_async(stimulus.to_string()).await {
         Ok(emb) => match crate::db::find_similar_documents(&state.pool, &emb, 5, 0.8, &excluded).await {
             Ok(nodes) if !nodes.is_empty() => {
                 let lines: Vec<String> = nodes

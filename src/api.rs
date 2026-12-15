@@ -204,11 +204,16 @@ pub async fn serve(
         Ok(_) => tracing::info!("[rgw] shutdown: self-model saved ({} signals)", sm.total_signals_processed),
         Err(e) => tracing::error!("[rgw] shutdown: self-model save FAILED: {}", e),
     }
-    // Let the latent predictor's writer finish what it accepted (no-op when off).
+    // Let the latent predictor apply the outcomes it is still embedding and
+    // its writer finish what it accepted (no-op when off). A false answer is
+    // the truth: something was left, and the next boot reconciles it.
     if let Some(jepa) = crate::predictor::engine()
         && !jepa.drain(std::time::Duration::from_secs(2)).await
     {
-        tracing::warn!("[jepa] shutdown: sidecar writer did not drain in time");
+        tracing::warn!(
+            resolving = jepa.resolving(),
+            "[jepa] shutdown: sidecar not fully drained in time; the next boot reconciles what is missing"
+        );
     }
     Ok(())
 }
@@ -1143,7 +1148,8 @@ async fn ingest_signal_endpoint(
     // This is the perception→walk→motor loop: external input activates
     // matching graph nodes, which cascades to spontaneous walks.
     let matched_nodes: Vec<(i32, f32)> = if !req.content.is_empty() && req.content.len() > 10 {
-        match crate::embed::embed_text(&req.content) {
+        // Off the worker: the model's mutex may be held by a background inference.
+        match crate::embed::embed_text_async(req.content.clone()).await {
             Ok(embedding) => {
                 match crate::db::find_similar_nodes(&state.pool, &embedding, 5, 0.7).await {
                     Ok(nodes) => {

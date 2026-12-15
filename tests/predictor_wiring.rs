@@ -217,5 +217,30 @@ async fn observe_mode_records_decisions_without_changing_the_gate() {
     assert_eq!(diagnostics["transitions"]["counters"]["outcomes_not_sent"], 1);
     assert_eq!(diagnostics["transitions"]["counters"]["outcomes_unmatched"], 1);
 
+    // A callback that races dispatch. The snapshot is registered at capture,
+    // and the gate marks it sent on delivery, before the command becomes
+    // eligible for callbacks. So when `dispatch` has returned and the diverger
+    // has not yet recorded it, a callback already finds its snapshot.
+    let live = MotorGate::new(MotorMode::Live);
+    let cmd = command("search");
+    let racing = cmd.correlation_id;
+    let pending = predictor::capture(&cmd, &PATH, [0.1, 0.5, 0.9], Some("gamma"));
+    assert_eq!(status(racing), Some(TransitionStatus::Decided), "registered before dispatch");
+    let dispatched = live.dispatch("diverger", &url, cmd).await;
+    assert_eq!(kind(&dispatched), "sent");
+    assert_eq!(status(racing), Some(TransitionStatus::Sent), "marked sent by the gate itself");
+    predictor::on_outcome(&MotorOutcome { correlation_id: racing, ..outcome.clone() });
+    until(|| status(racing) == Some(TransitionStatus::Ready)).await;
+    // Dispatch is recorded last, and must not put `sent` over the outcome.
+    predictor::on_dispatch(pending, &dispatched);
+    let resolved = engine.transition(racing).unwrap();
+    assert_eq!(resolved.status, TransitionStatus::Ready);
+    assert_eq!((resolved.success, resolved.outcome_revision), (Some(true), 1));
+    assert!(resolved.outcome_fingerprint.is_some());
+    let counters = &predictor::diagnostics()["transitions"]["counters"];
+    assert_eq!(counters["outcomes_unmatched"], 1, "the racing callback was not lost");
+    assert_eq!(counters["outcomes_not_sent"], 1);
+    assert_eq!(counters["outcomes_resolved"], 2);
+
     server.abort();
 }

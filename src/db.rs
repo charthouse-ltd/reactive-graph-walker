@@ -589,7 +589,7 @@ async fn compute_knowledge_domains(pool: &PgPool) -> Result<std::collections::Ha
 
     let mut grounded: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (domain,) in domains {
-        let emb = match crate::embed::embed_text(&domain) {
+        let emb = match crate::embed::embed_text_async(domain.clone()).await {
             Ok(e) => e,
             Err(_) => continue,
         };
@@ -954,6 +954,8 @@ CREATE TABLE IF NOT EXISTS rgw_world_transitions (
     lifecycle_revision BIGINT NOT NULL DEFAULT 0,
     surprise_applied  BOOLEAN NOT NULL DEFAULT FALSE,
     shadow            JSONB,
+    graph_key         TEXT NOT NULL DEFAULT '',
+    outcome_fingerprint TEXT,
     PRIMARY KEY (persona_key, correlation_id),
     CHECK (cardinality(state_history) = 96),
     CHECK (cardinality(predicted_next) = 32),
@@ -976,6 +978,8 @@ CREATE TABLE IF NOT EXISTS rgw_world_models (
 );
 ALTER TABLE rgw_world_transitions ADD COLUMN IF NOT EXISTS lifecycle_revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE rgw_world_models ADD COLUMN IF NOT EXISTS graph_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE rgw_world_transitions ADD COLUMN IF NOT EXISTS graph_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE rgw_world_transitions ADD COLUMN IF NOT EXISTS outcome_fingerprint TEXT;
 ";
 
 /// Connections the predictor may hold. The motor gate, the walker and every
@@ -1043,12 +1047,19 @@ pub async fn predictor_graph_key(pool: &PgPool, scope: &crate::predictor::GraphS
 /// so a `memory_vectors` that holds more than one persona is refused instead
 /// of being trained across. A host table without a `persona` column cannot be
 /// shared in this way and is deployment-local by construction.
-pub async fn predictor_graph_owned(pool: &PgPool, scope: &crate::predictor::GraphScope) -> Result<(), sqlx::Error> {
+///
+/// The answer holds for the snapshot `conn` reads from. Ask inside the
+/// transaction the graph is then loaded in ([`predictor_graph_snapshot`]):
+/// asked on its own, another persona can arrive before the load.
+pub async fn predictor_graph_owned(
+    conn: &mut sqlx::PgConnection,
+    scope: &crate::predictor::GraphScope,
+) -> Result<(), sqlx::Error> {
     let has_persona: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute \
          WHERE attrelid = 'memory_vectors'::regclass AND attname = 'persona' AND NOT attisdropped)",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     match (&scope.persona, has_persona) {
         (Some(_), false) => Err(sqlx::Error::Protocol(
@@ -1058,7 +1069,7 @@ pub async fn predictor_graph_owned(pool: &PgPool, scope: &crate::predictor::Grap
         (None, true) => {
             let personas: i64 =
                 sqlx::query_scalar("SELECT count(DISTINCT persona) FROM memory_vectors WHERE embedding IS NOT NULL")
-                    .fetch_one(pool)
+                    .fetch_one(&mut *conn)
                     .await?;
             if personas > 1 {
                 return Err(sqlx::Error::Protocol(
@@ -1073,13 +1084,38 @@ pub async fn predictor_graph_owned(pool: &PgPool, scope: &crate::predictor::Grap
 /// Nodes (with embeddings) and edges for fitting the predictor, restricted to
 /// `scope`: with a persona, only its memories and the edges whose two
 /// endpoints are both its own. Loaded in pages, never per candidate.
+///
+/// The ownership check and every page read one database snapshot: a persona
+/// that arrives while the graph is being loaded is not in it.
 pub async fn predictor_graph(
     pool: &PgPool,
     scope: &crate::predictor::GraphScope,
     max_nodes: i64,
     max_edges: i64,
 ) -> Result<(Vec<crate::predictor::NodeInput>, Vec<crate::predictor::EdgeInput>), sqlx::Error> {
-    predictor_graph_owned(pool, scope).await?;
+    let mut snapshot = predictor_graph_snapshot(pool).await?;
+    let graph = predictor_graph_within(&mut snapshot, scope, max_nodes, max_edges).await;
+    // Read-only: there is nothing to commit.
+    let _ = snapshot.rollback().await;
+    graph
+}
+
+/// A read-only transaction whose statements all see the database as of its
+/// first query (`REPEATABLE READ`). It holds one connection until dropped.
+pub async fn predictor_graph_snapshot(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut snapshot = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *snapshot).await?;
+    Ok(snapshot)
+}
+
+/// [`predictor_graph`] on one connection: pass a [`predictor_graph_snapshot`].
+pub async fn predictor_graph_within(
+    conn: &mut sqlx::PgConnection,
+    scope: &crate::predictor::GraphScope,
+    max_nodes: i64,
+    max_edges: i64,
+) -> Result<(Vec<crate::predictor::NodeInput>, Vec<crate::predictor::EdgeInput>), sqlx::Error> {
+    predictor_graph_owned(&mut *conn, scope).await?;
     // The persona predicate is only compiled in when a scope asks for it, so a
     // host table without that column still loads.
     let (node_filter, edge_filter) = if scope.persona.is_some() {
@@ -1104,7 +1140,7 @@ pub async fn predictor_graph(
     let mut after = i32::MIN;
     while (nodes.len() as i64) < max_nodes {
         let page = PREDICTOR_NODE_PAGE.min(max_nodes - nodes.len() as i64);
-        let rows = sqlx::query(&node_sql).bind(after).bind(page).bind(&scope.persona).fetch_all(pool).await?;
+        let rows = sqlx::query(&node_sql).bind(after).bind(page).bind(&scope.persona).fetch_all(&mut *conn).await?;
         let fetched = rows.len() as i64;
         for r in &rows {
             let id: i32 = r.try_get("id")?;
@@ -1121,7 +1157,7 @@ pub async fn predictor_graph(
     let mut after = i32::MIN;
     while (edges.len() as i64) < max_edges {
         let page = PREDICTOR_EDGE_PAGE.min(max_edges - edges.len() as i64);
-        let rows = sqlx::query(&edge_sql).bind(after).bind(page).bind(&scope.persona).fetch_all(pool).await?;
+        let rows = sqlx::query(&edge_sql).bind(after).bind(page).bind(&scope.persona).fetch_all(&mut *conn).await?;
         let fetched = rows.len() as i64;
         for r in &rows {
             after = r.try_get("id")?;
@@ -1155,21 +1191,24 @@ pub async fn save_world_transition(pool: &PgPool, t: &crate::predictor::Transiti
         "INSERT INTO rgw_world_transitions (persona_key, correlation_id, decision_at, sent_at, observed_at, \
             action, domain, model_revision, encoder_version, predictor, state_history, history_len, affect, \
             goal_vector, predicted_next, observed_next, prediction_error, baseline_error, surprise, \
-            walk_surprise, walk_control, success, status, outcome_revision, shadow, lifecycle_revision) \
+            walk_surprise, walk_control, success, status, outcome_revision, shadow, lifecycle_revision, \
+            graph_key, outcome_fingerprint) \
          VALUES ($1, $2::uuid, to_timestamp($3::float8), to_timestamp($4::float8), to_timestamp($5::float8), \
             $6, $7, $8, $9, $10, $11::real[], $12, $13::real[], $14::real[], $15::real[], $16::real[], \
-            $17, $18, $19, $20, $21, $22, $23, $24, $25::jsonb, $26) \
+            $17, $18, $19, $20, $21, $22, $23, $24, $25::jsonb, $26, $27, $28) \
          ON CONFLICT (persona_key, correlation_id) DO UPDATE SET \
             sent_at = EXCLUDED.sent_at, observed_at = EXCLUDED.observed_at, \
             observed_next = EXCLUDED.observed_next, prediction_error = EXCLUDED.prediction_error, \
             baseline_error = EXCLUDED.baseline_error, surprise = EXCLUDED.surprise, \
             success = EXCLUDED.success, status = EXCLUDED.status, \
             outcome_revision = EXCLUDED.outcome_revision, \
+            outcome_fingerprint = EXCLUDED.outcome_fingerprint, \
             lifecycle_revision = EXCLUDED.lifecycle_revision \
          WHERE rgw_world_transitions.lifecycle_revision < EXCLUDED.lifecycle_revision \
             AND rgw_world_transitions.outcome_revision <= EXCLUDED.outcome_revision \
             AND rgw_world_transitions.model_revision = EXCLUDED.model_revision \
-            AND rgw_world_transitions.encoder_version = EXCLUDED.encoder_version",
+            AND rgw_world_transitions.encoder_version = EXCLUDED.encoder_version \
+            AND rgw_world_transitions.graph_key = EXCLUDED.graph_key",
     )
     .bind(&t.persona_key)
     .bind(t.correlation_id.to_string())
@@ -1197,19 +1236,23 @@ pub async fn save_world_transition(pool: &PgPool, t: &crate::predictor::Transiti
     .bind(t.outcome_revision)
     .bind(t.shadow.as_ref().map(|v| v.to_string()))
     .bind(t.lifecycle_revision)
+    .bind(&t.graph_key)
+    .bind(&t.outcome_fingerprint)
     .execute(pool)
     .await?;
     Ok(written.rows_affected() > 0)
 }
 
-/// The predictor's two windows of one namespace and encoder revision, oldest
-/// first: the latest `limit` executed snapshots (the evidence window, however
+/// The predictor's two windows of one namespace, graph and encoder revision,
+/// oldest first. Rows of another graph are never returned, even when its
+/// encoder happens to be identical (same content, same revision): the latest `limit` executed snapshots (the evidence window, however
 /// many unexecuted ones were recorded around them) followed by the latest
 /// unexecuted ones (at most `PENDING_CAP`). The order is the ledger's own:
 /// decision time, then id.
 pub async fn recent_world_transitions(
     pool: &PgPool,
     persona_key: &str,
+    graph_key: &str,
     model_revision: i64,
     limit: i64,
 ) -> Result<Vec<crate::predictor::Transition>, sqlx::Error> {
@@ -1223,10 +1266,10 @@ pub async fn recent_world_transitions(
                 action, domain, model_revision, encoder_version, predictor, state_history, history_len, affect, \
                 goal_vector, predicted_next, observed_next, prediction_error, baseline_error, surprise, \
                 walk_surprise, walk_control, success, status, outcome_revision, lifecycle_revision, \
-                shadow::text AS shadow \
+                shadow::text AS shadow, graph_key, outcome_fingerprint \
              FROM rgw_world_transitions \
              WHERE persona_key = $1 AND model_revision = $2 AND encoder_version = $3 \
-                AND (status IN ('sent', 'observed', 'ready')) = $4 \
+                AND (status IN ('sent', 'observed', 'ready')) = $4 AND graph_key = $6 \
              ORDER BY decision_at DESC, correlation_id DESC LIMIT $5",
         )
         .bind(persona_key)
@@ -1234,6 +1277,7 @@ pub async fn recent_world_transitions(
         .bind(crate::predictor::ENCODER_VERSION)
         .bind(executed)
         .bind(window)
+        .bind(graph_key)
         .fetch_all(pool)
         .await?;
         decode_world_transitions(&rows, &mut out)?;
@@ -1280,6 +1324,8 @@ fn decode_world_transitions(
             outcome_revision: r.try_get("outcome_revision")?,
             lifecycle_revision: r.try_get("lifecycle_revision")?,
             shadow: shadow.and_then(|s| serde_json::from_str(&s).ok()),
+            graph_key: r.try_get("graph_key")?,
+            outcome_fingerprint: r.try_get("outcome_fingerprint")?,
         });
     }
     Ok(())
@@ -1287,8 +1333,14 @@ fn decode_world_transitions(
 
 /// Store a fitted projection under its revision, bound to the graph it was
 /// fitted on. A row already stored under that revision is accepted only if it
-/// is the same projection for the same graph: a conflict is never taken for
+/// is the same projection, value for value: a conflict is never taken for
 /// success on trust.
+///
+/// A revision is the encoder's content, so two graphs with the same embedding
+/// distribution share one. That row then stays bound to the graph that stored
+/// it first ([`load_projection`] never hands it to the other), and the other
+/// graph's identical encoder is still durably on record. What keeps their
+/// histories apart is the `graph_key` on every transition, not this table.
 pub async fn save_projection(
     pool: &PgPool,
     persona_key: &str,
@@ -1316,13 +1368,12 @@ pub async fn save_projection(
         return Ok(());
     }
     let same: Option<bool> = sqlx::query_scalar(
-        "SELECT encoder_version = $3 AND graph_key = $4 AND mean = $5::real[] AND basis = $6::real[] \
+        "SELECT encoder_version = $3 AND mean = $4::real[] AND basis = $5::real[] \
          FROM rgw_world_models WHERE persona_key = $1 AND revision = $2",
     )
     .bind(persona_key)
     .bind(p.revision())
     .bind(crate::predictor::ENCODER_VERSION)
-    .bind(graph_key)
     .bind(p.mean().to_vec())
     .bind(p.basis().to_vec())
     .fetch_optional(pool)
@@ -1378,9 +1429,18 @@ const TRANSITION_RETRY_CAP: usize = 4096;
 
 enum WriterJob {
     Save(Box<crate::predictor::Transition>),
-    /// Everything accepted before this marker has been attempted.
-    Flush(tokio::sync::oneshot::Sender<()>),
+    /// Answered `true` once everything accepted before this marker is
+    /// written and no snapshot is waiting for a retry any more.
+    Flush(tokio::sync::oneshot::Sender<bool>),
 }
+
+/// One write of a snapshot: true when the table took it (or already held
+/// something newer). The database in production; anything in a test.
+type TransitionSink = std::sync::Arc<
+    dyn Fn(crate::predictor::Transition) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Snapshots whose latest state still has to reach the table, with the
 /// number of attempts already made.
@@ -1413,14 +1473,14 @@ fn note_retry(retry: &RetrySet, id: uuid::Uuid, attempts: u8) -> bool {
 
 /// One attempt. On failure the snapshot is queued for a retry, or given up.
 async fn write_transition(
-    pool: &PgPool,
+    sink: &TransitionSink,
     engine: &std::sync::Weak<crate::predictor::Engine>,
     retry: &RetrySet,
     t: &crate::predictor::Transition,
     attempts: u8,
 ) {
-    let saved = tokio::time::timeout(TRANSITION_WRITE_TIMEOUT, save_world_transition(pool, t)).await;
-    if matches!(saved, Ok(Ok(_))) {
+    let saved = tokio::time::timeout(TRANSITION_WRITE_TIMEOUT, sink(t.clone())).await;
+    if matches!(saved, Ok(true)) {
         return;
     }
     let engine = engine.upgrade();
@@ -1439,7 +1499,7 @@ async fn write_transition(
 }
 
 /// Write the current state of every snapshot waiting for a retry.
-async fn retry_transitions(pool: &PgPool, engine: &std::sync::Weak<crate::predictor::Engine>, retry: &RetrySet) {
+async fn retry_transitions(sink: &TransitionSink, engine: &std::sync::Weak<crate::predictor::Engine>, retry: &RetrySet) {
     let due: Vec<(uuid::Uuid, u8)> = retry.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
     if due.is_empty() {
         return;
@@ -1448,13 +1508,23 @@ async fn retry_transitions(pool: &PgPool, engine: &std::sync::Weak<crate::predic
     for (id, attempts) in due {
         // Evicted since: there is nothing left to write.
         let Some(current) = live.transition(id) else { continue };
-        write_transition(pool, engine, retry, &current, attempts).await;
+        write_transition(sink, engine, retry, &current, attempts).await;
     }
 }
 
 impl PgTransitionStore {
     /// Must be called inside a Tokio runtime: it starts the writer task.
     pub fn new(pool: PgPool, engine: &std::sync::Arc<crate::predictor::Engine>) -> Self {
+        let sink: TransitionSink = std::sync::Arc::new(move |t: crate::predictor::Transition| {
+            let pool = pool.clone();
+            Box::pin(async move { save_world_transition(&pool, &t).await.is_ok() })
+        });
+        Self::with_sink(sink, engine)
+    }
+
+    /// The writer over any sink. Each write is bounded by
+    /// `TRANSITION_WRITE_TIMEOUT`, whatever the sink does.
+    fn with_sink(sink: TransitionSink, engine: &std::sync::Arc<crate::predictor::Engine>) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WriterJob>(TRANSITION_QUEUE);
         let weak = std::sync::Arc::downgrade(engine);
         let retry: RetrySet = Default::default();
@@ -1462,18 +1532,28 @@ impl PgTransitionStore {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(TRANSITION_RETRY_EVERY);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Flush markers whose writes are not all down yet.
+            let mut flushing: Vec<tokio::sync::oneshot::Sender<bool>> = Vec::new();
             loop {
                 tokio::select! {
                     job = rx.recv() => match job {
-                        Some(WriterJob::Save(t)) => write_transition(&pool, &writer_engine, &writer_retry, &t, 0).await,
+                        Some(WriterJob::Save(t)) => write_transition(&sink, &writer_engine, &writer_retry, &t, 0).await,
                         Some(WriterJob::Flush(done)) => {
-                            retry_transitions(&pool, &writer_engine, &writer_retry).await;
-                            let _ = done.send(());
+                            retry_transitions(&sink, &writer_engine, &writer_retry).await;
+                            flushing.push(done);
                         }
                         // The store was dropped and its queue is empty.
                         None => break,
                     },
-                    _ = tick.tick() => retry_transitions(&pool, &writer_engine, &writer_retry).await,
+                    _ = tick.tick() => retry_transitions(&sink, &writer_engine, &writer_retry).await,
+                }
+                // A marker is only answered once nothing waits for a retry: a
+                // pass that put failed writes back has not written them.
+                flushing.retain(|waiting| !waiting.is_closed());
+                if !flushing.is_empty() && writer_retry.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    for done in flushing.drain(..) {
+                        let _ = done.send(true);
+                    }
                 }
             }
         });
@@ -1502,10 +1582,17 @@ impl crate::predictor::TransitionStore for PgTransitionStore {
         }
     }
 
-    fn flush(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+    fn flush(&self) -> crate::predictor::Flush {
+        use crate::predictor::Flush;
+        use tokio::sync::mpsc::error::TrySendError;
         let (done, wait) = tokio::sync::oneshot::channel();
-        // A full queue cannot take the marker; the caller's budget covers that.
-        self.tx.try_send(WriterJob::Flush(done)).ok().map(|_| wait)
+        // A full queue did not take the marker, and says so: the caller asks
+        // again within its budget instead of taking silence for success.
+        match self.tx.try_send(WriterJob::Flush(done)) {
+            Ok(()) => Flush::Pending(wait),
+            Err(TrySendError::Full(_)) => Flush::Busy,
+            Err(TrySendError::Closed(_)) => Flush::Closed,
+        }
     }
 }
 
@@ -1516,57 +1603,79 @@ impl crate::predictor::TransitionStore for PgTransitionStore {
 /// snapshot `sent` although its outcome is stored, or resolved against an
 /// older callback than the one on record. For every executed snapshot in the
 /// ledger this looks the outcome up and resolves again where the sidecar is
-/// behind: never resolved, resolved before the record was last written, or
-/// carrying another success flag. Returns how many snapshots were resolved.
+/// behind: never resolved, or resolved against an outcome whose content
+/// (success flag, outcome text, lesson) is not the one on record. Content is
+/// compared by fingerprint, stored with the row, so a correction is found
+/// whenever it was made and whatever it changed. No clock is consulted.
+///
+/// This runs while live callbacks arrive. Each snapshot's ticket is taken
+/// before the record is read, and a replay is applied only if no callback
+/// reached that snapshot since: a live correction is never overwritten by an
+/// older read. Returns how many snapshots were resolved.
 pub async fn reconcile_predictor(
     pool: &PgPool,
     engine: &std::sync::Arc<crate::predictor::Engine>,
 ) -> Result<usize, sqlx::Error> {
-    use crate::predictor::{Resolution, TransitionStatus};
-    let snapshots = engine.executed_snapshots();
+    let tickets = engine.reconcile_tickets();
     let mut resolved = 0;
-    for chunk in snapshots.chunks(512) {
-        let ids: Vec<String> = chunk.iter().map(|(id, ..)| id.to_string()).collect();
-        let rows = sqlx::query(
-            "SELECT source_ref, detail FROM rgw_episodes \
-             WHERE source_type = 'motor_outcome' AND detail IS NOT NULL AND source_ref = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(pool)
-        .await?;
-        let mut authoritative: std::collections::HashMap<String, serde_json::Value> =
-            std::collections::HashMap::with_capacity(rows.len());
-        for r in &rows {
-            let detail: String = r.try_get("detail")?;
-            // A row that does not parse is not evidence; skip it.
-            if let Ok(record) = serde_json::from_str::<serde_json::Value>(&detail) {
-                authoritative.insert(r.try_get("source_ref")?, record);
-            }
-        }
-        for (id, status, observed_at, success) in chunk {
-            let Some(record) = authoritative.get(&id.to_string()) else { continue };
-            // Only a matched callback (one with an origin) was ever acknowledged.
-            if record.get("origin").is_none_or(|o| o.is_null()) {
-                continue;
-            }
-            let Some(outcome) = record.get("outcome").and_then(|o| o.as_str()) else { continue };
-            let recorded_success = record.get("success").and_then(|s| s.as_bool());
-            let received_at = record.get("received_at").and_then(|s| s.as_f64()).unwrap_or(0.0);
-            let behind = *status == TransitionStatus::Sent
-                || recorded_success != *success
-                // `received_at` is in whole seconds.
-                || observed_at.is_none_or(|at| received_at > at.floor());
-            if !behind {
-                continue;
-            }
-            let text = crate::predictor::outcome_text(outcome, record.get("lesson").and_then(|l| l.as_str()));
-            if matches!(engine.resolve_text_ordered(*id, text, recorded_success).await, Resolution::Resolved { .. }) {
+    for chunk in tickets.chunks(512) {
+        for (ticket, outcome) in predictor_outcomes_behind(pool, chunk).await? {
+            if matches!(
+                engine.resolve_reconciled(&ticket, outcome).await,
+                crate::predictor::Resolution::Resolved { .. }
+            ) {
                 resolved += 1;
             }
         }
         tokio::task::yield_now().await;
     }
     Ok(resolved)
+}
+
+/// The read half of [`reconcile_predictor`]: the authoritative outcome of
+/// every ticket whose snapshot does not reflect it. `tickets` must have been
+/// taken before this is called.
+pub async fn predictor_outcomes_behind(
+    pool: &PgPool,
+    tickets: &[crate::predictor::ReconcileTicket],
+) -> Result<Vec<(crate::predictor::ReconcileTicket, crate::predictor::VerifiedOutcome)>, sqlx::Error> {
+    let ids: Vec<String> = tickets.iter().map(|t| t.correlation_id.to_string()).collect();
+    let rows = sqlx::query(
+        "SELECT source_ref, detail FROM rgw_episodes \
+         WHERE source_type = 'motor_outcome' AND detail IS NOT NULL AND source_ref = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let mut authoritative: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::with_capacity(rows.len());
+    for r in &rows {
+        let detail: String = r.try_get("detail")?;
+        // A row that does not parse is not evidence; skip it.
+        if let Ok(record) = serde_json::from_str::<serde_json::Value>(&detail) {
+            authoritative.insert(r.try_get("source_ref")?, record);
+        }
+    }
+    let mut behind = Vec::new();
+    for ticket in tickets {
+        let Some(record) = authoritative.get(&ticket.correlation_id.to_string()) else { continue };
+        // Only a matched callback (one with an origin) was ever acknowledged.
+        if record.get("origin").is_none_or(|o| o.is_null()) {
+            continue;
+        }
+        let Some(outcome) = record.get("outcome").and_then(|o| o.as_str()) else { continue };
+        let outcome = crate::predictor::VerifiedOutcome::new(
+            outcome,
+            record.get("lesson").and_then(|l| l.as_str()),
+            record.get("success").and_then(|s| s.as_bool()),
+        );
+        if ticket.status == crate::predictor::TransitionStatus::Sent
+            || ticket.outcome_fingerprint.as_deref() != Some(outcome.fingerprint.as_str())
+        {
+            behind.push((ticket.clone(), outcome));
+        }
+    }
+    Ok(behind)
 }
 
 /// Fit the predictor and bring it into service, in the background.
@@ -1655,8 +1764,8 @@ pub fn start_predictor(
         let mut store: Option<std::sync::Arc<dyn crate::predictor::TransitionStore>> = None;
         if durable {
             let window = crate::predictor::LEDGER_CAP as i64;
-            match bounded(PREDICTOR_STEP_TIMEOUT, recent_world_transitions(&pool, engine.persona_key(), revision, window)).await
-            {
+            let stored_rows = recent_world_transitions(&pool, engine.persona_key(), &graph_key, revision, window);
+            match bounded(PREDICTOR_STEP_TIMEOUT, stored_rows).await {
                 Ok(stored_rows) => rows = stored_rows,
                 Err(_) => {
                     engine.mark_degraded();
@@ -1686,4 +1795,110 @@ pub fn start_predictor(
             "[jepa] structural predictor fitted (observe only)"
         );
     })
+}
+
+#[cfg(test)]
+mod predictor_writer_tests {
+    //! The sidecar writer itself (queue, retries, flush markers) over a sink
+    //! that stands in for the database. No database needed.
+
+    use super::*;
+    use crate::predictor::{Delivery, Engine, Flush, JepaMode, Model, TransitionStore};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn engine() -> Arc<Engine> {
+        let (nodes, edges) = crate::predictor::synthetic_graph(7, 20, 64);
+        let engine = Arc::new(Engine::new(JepaMode::Observe, "writer"));
+        engine.publish(Model::fit(&nodes, &edges, None));
+        engine
+    }
+
+    /// A delivered decision: one snapshot handed to the store.
+    fn decide(engine: &Engine) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        let pending = engine.capture(id, "search", "alpha", &[1], None, None).expect("captured");
+        engine.finish(pending, Delivery::Sent);
+        id
+    }
+
+    #[tokio::test]
+    async fn saturated_writer_is_never_reported_as_drained() {
+        let engine = engine();
+        // A database that accepts a statement and never answers.
+        let entered = Arc::new(AtomicUsize::new(0));
+        let calls = entered.clone();
+        let sink: TransitionSink = Arc::new(move |_t| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending::<bool>())
+        });
+        let store = Arc::new(PgTransitionStore::with_sink(sink, &engine));
+        engine.attach_store(store.clone());
+
+        // More snapshots than the queue holds, before the writer runs at all.
+        const OVERFLOW: usize = 8;
+        for _ in 0..TRANSITION_QUEUE + OVERFLOW {
+            decide(&engine);
+        }
+        assert_eq!(store.retry_backlog(), OVERFLOW, "what did not fit waits for a retry");
+        assert_eq!(engine.counters().storage_failures, OVERFLOW as u64);
+        // The queue has no room for a flush marker, and says so.
+        assert!(matches!(store.flush(), Flush::Busy));
+
+        // Shutdown: the writer is stuck in its first write. Whether or not a
+        // marker gets in meanwhile, nothing confirms the writes: not drained.
+        let started = std::time::Instant::now();
+        assert!(!engine.drain(Duration::from_millis(150)).await, "a saturated writer is not drained");
+        assert!(started.elapsed() >= Duration::from_millis(100), "the budget was used to wait for capacity");
+        assert!(entered.load(Ordering::SeqCst) >= 1, "the writer was running, and stuck");
+        assert!(store.retry_backlog() >= OVERFLOW);
+
+        // A writer that is gone cannot drain either.
+        let (closed, _) = tokio::sync::mpsc::channel::<WriterJob>(1);
+        let gone = PgTransitionStore { tx: closed, engine: Arc::downgrade(&engine), retry: Default::default() };
+        assert!(matches!(gone.flush(), Flush::Closed));
+    }
+
+    #[tokio::test]
+    async fn flush_is_acknowledged_only_once_requeued_writes_are_written() {
+        let engine = engine();
+        let healthy = Arc::new(AtomicBool::new(false));
+        let written: Arc<Mutex<Vec<uuid::Uuid>>> = Default::default();
+        let (up, rows) = (healthy.clone(), written.clone());
+        let sink: TransitionSink = Arc::new(move |t| {
+            let ok = up.load(Ordering::SeqCst);
+            if ok {
+                rows.lock().unwrap().push(t.correlation_id);
+            }
+            Box::pin(async move { ok })
+        });
+        let store = Arc::new(PgTransitionStore::with_sink(sink, &engine));
+        engine.attach_store(store.clone());
+
+        // The database is down: the write fails and is put back for a retry.
+        // The flush marker's own retry pass fails too. One pass that requeued
+        // its writes has written nothing, so the marker stays unanswered.
+        let id = decide(&engine);
+        assert!(!engine.drain(Duration::from_millis(200)).await, "requeued writes are not drained writes");
+        assert_eq!(store.retry_backlog(), 1);
+        assert!(written.lock().unwrap().is_empty());
+
+        // The database is back: the retry succeeds and only then is the
+        // marker answered.
+        healthy.store(true, Ordering::SeqCst);
+        assert!(engine.drain(Duration::from_secs(10)).await, "drained once the retry went through");
+        assert_eq!(store.retry_backlog(), 0);
+        assert_eq!(*written.lock().unwrap(), vec![id]);
+        assert_eq!(engine.counters().storage_abandoned, 0);
+
+        // Down for good: the write is given up on after its retries. Nothing
+        // is left to wait for, and still nothing was written: not drained.
+        healthy.store(false, Ordering::SeqCst);
+        decide(&engine);
+        assert!(!engine.drain(Duration::from_secs(20)).await, "an abandoned write is not a drained one");
+        assert_eq!(engine.counters().storage_abandoned, 1);
+        assert_eq!(store.retry_backlog(), 0);
+        assert_eq!(written.lock().unwrap().len(), 1);
+    }
 }

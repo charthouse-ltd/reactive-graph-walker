@@ -1813,7 +1813,7 @@ pub fn record_audience_output(sm: &mut SelfModel, audience_id: &str, message: &s
     }
 
     if message.len() > 10
-        && let Ok(emb) = crate::embed::embed_text(message) {
+        && let Ok(emb) = crate::embed::embed_text_yielding(message) {
             audience.last_context_embedding = Some(emb);
         }
 
@@ -1852,7 +1852,7 @@ pub fn record_audience_response(sm: &mut SelfModel, audience_id: &str, response:
 
     if let (Some(last_ctx), Ok(resp_emb)) = (
         &audience.last_context_embedding,
-        crate::embed::embed_text(response),
+        crate::embed::embed_text_yielding(response),
     ) {
         let sim = crate::embed::cosine_similarity(&resp_emb, last_ctx);
         crate::metrics::record_tom_prediction(sim >= 0.4);

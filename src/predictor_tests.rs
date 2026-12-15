@@ -492,8 +492,11 @@ fn snapshot_records_state_prediction_and_shadow_rollout() {
     assert_eq!(shadow["horizon"], ROLLOUT_HORIZON);
     assert_eq!(shadow["evaluations"], 6 + 2 * 3 * 6);
 
-    // Nothing is in the ledger until dispatch has returned.
-    assert_eq!(engine.ledger_len(), 0);
+    // The snapshot is registered before dispatch, so a callback can never
+    // arrive ahead of it; until the command is delivered it is not executed.
+    assert_eq!(engine.ledger_len(), 1);
+    assert_eq!(engine.transition(id).unwrap().status, TransitionStatus::Decided);
+    assert!(!engine.awaiting(id));
     engine.finish(pending, Delivery::Sent);
     assert_eq!(engine.transition(id).unwrap().status, TransitionStatus::Sent);
 
@@ -656,9 +659,15 @@ fn only_executed_commands_become_learning_samples() {
 
     // Approved long after the snapshot: the state it describes is gone.
     let stale = Uuid::new_v4();
-    let mut pending = engine.capture(stale, "search", "alpha", &[a(3)], None, None).unwrap();
-    pending.0.decision_at -= STALE_SECS + 60.0;
+    let pending = engine.capture(stale, "search", "alpha", &[a(3)], None, None).unwrap();
     engine.finish(pending, Delivery::Queued);
+    {
+        // Age the registered snapshot: the ledger's copy is the one that counts.
+        let mut st = engine.lock();
+        let mut aged = st.take(stale).unwrap();
+        aged.decision_at -= STALE_SECS + 60.0;
+        st.insert(aged);
+    }
     assert_eq!(engine.mark_sent(stale).unwrap().status, TransitionStatus::Excluded);
     assert_eq!(engine.resolve(stale, observation, Some(true)), Resolution::NotSent);
 
@@ -1029,14 +1038,14 @@ fn lifecycle_revisions_only_grow_and_stale_tickets_are_refused() {
     assert!(saved.iter().all(|t| t.well_formed()));
 
     // Two callbacks issued in order; the older one is applied last and refused.
-    let older = engine.issue(direct).unwrap();
-    let newer = engine.issue(direct).unwrap();
+    let older = engine.issue(direct, None).unwrap();
+    let newer = engine.issue(direct, None).unwrap();
     assert_eq!((older, newer), (3, 4));
     assert!(matches!(
-        engine.apply(direct, newer, Some(nodes[1].embedding.as_slice()), Some(true)),
+        engine.apply(direct, newer, Some(nodes[1].embedding.as_slice()), Some(true), None),
         Resolution::Resolved { revision: 4, .. }
     ));
-    assert_eq!(engine.apply(direct, older, Some(nodes[2].embedding.as_slice()), Some(false)), Resolution::Superseded);
+    assert_eq!(engine.apply(direct, older, Some(nodes[2].embedding.as_slice()), Some(false), None), Resolution::Superseded);
     let t = engine.transition(direct).unwrap();
     assert_eq!((t.outcome_revision, t.success), (4, Some(true)));
     assert_eq!(t.observed_next, Some(model.latent(b(0)).unwrap().to_vec()));
@@ -1461,4 +1470,344 @@ fn microbench_one_step_and_three_step_latency() {
         assert!(one[1] < 5_000.0, "{kind:?} 1-step p95 {} µs", one[1]);
         assert!(three[1] < 50_000.0, "{kind:?} 3-step p95 {} µs", three[1]);
     }
+}
+
+// ── Sign-off review: reconciliation, dispatch registration, fingerprints,
+//    drainage and graph binding ──
+
+#[tokio::test]
+async fn stale_reconciliation_replay_cannot_overwrite_a_newer_live_correction() {
+    let (model, nodes) = structured();
+    let engine = Arc::new(observing("alpha", &model));
+    let (embedder, open, entered) = gated_embedder(vec![
+        ("original", nodes[1].embedding.clone()),
+        ("corrected", nodes[2].embedding.clone()),
+        ("stale", nodes[1].embedding.clone()),
+    ]);
+    engine.set_embedder(embedder);
+    // What reconciliation read from `rgw_episodes` before the correction was
+    // committed: the old, successful outcome.
+    let stale = VerifiedOutcome::new("stale: it worked", None, Some(true));
+    let correction = VerifiedOutcome::new("corrected: it did not", Some("check first"), Some(false));
+    let ticket_of = |id: Uuid| engine.reconcile_tickets().into_iter().find(|t| t.correlation_id == id).unwrap();
+    let assert_corrected = |id: Uuid, revision: i64, fingerprint: &str| {
+        let t = engine.transition(id).unwrap();
+        assert_eq!((t.success, t.outcome_revision), (Some(false), revision));
+        assert_eq!(t.outcome_fingerprint.as_deref(), Some(fingerprint));
+    };
+
+    // Control: with no callback since the read, the replay is applied. The
+    // guard below is therefore not passing by refusing everything.
+    let quiet = decide(&engine, 3, "search", Delivery::Sent);
+    let ticket = ticket_of(quiet);
+    assert!(matches!(engine.resolve_reconciled(&ticket, stale.clone()).await, Resolution::Resolved { revision: 1, .. }));
+    assert_eq!(engine.transition(quiet).unwrap().outcome_fingerprint.as_deref(), Some(stale.fingerprint.as_str()));
+
+    // 1. The correction is applied between the read and the replay.
+    let applied = decide(&engine, 0, "search", Delivery::Sent);
+    engine.resolve(applied, Some(nodes[1].embedding.as_slice()), Some(true));
+    let ticket = ticket_of(applied);
+    engine.resolve_outcome(applied, correction.clone());
+    eventually("the live correction is applied", || engine.transition(applied).unwrap().outcome_revision == 2).await;
+    assert_eq!(engine.resolve_reconciled(&ticket, stale.clone()).await, Resolution::Superseded);
+    assert_corrected(applied, 2, &correction.fingerprint);
+
+    // 2. The correction has been issued but is still being embedded when the
+    //    replay arrives: nothing is applied yet, and the replay still loses.
+    let embedding = decide(&engine, 1, "search", Delivery::Sent);
+    let ticket = ticket_of(embedding);
+    let slow_correction = VerifiedOutcome::new("original text, corrected verdict", None, Some(false));
+    engine.resolve_outcome(embedding, slow_correction.clone());
+    eventually("the live correction is being embedded", || entered.load(Ordering::SeqCst) == 3).await;
+    assert_eq!(engine.transition(embedding).unwrap().status, TransitionStatus::Sent);
+    assert_eq!(engine.resolve_reconciled(&ticket, stale.clone()).await, Resolution::Superseded);
+    open.send(()).unwrap();
+    eventually("the live correction is applied", || engine.transition(embedding).unwrap().outcome_revision == 1).await;
+    assert_corrected(embedding, 1, &slow_correction.fingerprint);
+
+    // 3. The replay was issued first and is being embedded when the
+    //    correction arrives: whichever finishes first, the correction stays.
+    let racing = decide(&engine, 2, "search", Delivery::Sent);
+    let ticket = ticket_of(racing);
+    let slow_stale = VerifiedOutcome::new("original: it worked", None, Some(true));
+    let replay = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.resolve_reconciled(&ticket, slow_stale).await })
+    };
+    eventually("the replay is being embedded", || entered.load(Ordering::SeqCst) == 4).await;
+    engine.resolve_outcome(racing, correction.clone());
+    open.send(()).unwrap();
+    assert_eq!(replay.await.unwrap(), Resolution::Superseded);
+    eventually("the live correction is applied", || engine.transition(racing).unwrap().outcome_revision == 2).await;
+    assert_corrected(racing, 2, &correction.fingerprint);
+
+    let counters = engine.counters();
+    assert_eq!(counters.reconciliations_superseded, 2, "replays refused before they were issued a revision");
+    assert_eq!(counters.outcomes_superseded, 1, "the replay overtaken while embedding");
+    assert_eq!(engine.diagnostics()["actions"]["search"]["successes"], 1, "only the control succeeded");
+    assert_eq!(engine.resolving(), 0);
+}
+
+#[test]
+fn callback_racing_dispatch_registration_is_neither_unmatched_nor_overwritten_by_sent() {
+    let (model, nodes) = structured();
+    let engine = observing("alpha", &model);
+    let store = Arc::new(Recording(StdMutex::new(Vec::new())));
+    engine.attach_store(store.clone());
+
+    // The diverger captures, then dispatches. From here on the snapshot is in
+    // the ledger, though nothing is stored before dispatch says what happened.
+    let id = Uuid::new_v4();
+    let pending = engine.capture(id, "search", "alpha", &[a(0)], Some([0.1, 0.5, 0.9]), None).expect("captured");
+    assert_eq!(engine.transition(id).unwrap().status, TransitionStatus::Decided);
+    assert!(store.0.lock().unwrap().is_empty());
+
+    // Inside dispatch the gate delivers the command and tells the predictor
+    // (`remember_sent` → `on_sent`) before it exposes the command to callbacks.
+    assert_eq!(engine.mark_sent(id).unwrap().status, TransitionStatus::Sent);
+
+    // The backend answers at once: its callback is accepted by the gate and
+    // reaches the predictor before `dispatch` has returned to the diverger.
+    let early = engine.resolve(id, Some(nodes[1].embedding.as_slice()), Some(true));
+    assert!(matches!(early, Resolution::Resolved { revision: 1, .. }), "{early:?}");
+
+    // Only now does dispatch return. It must not put `sent` over the outcome.
+    let finished = engine.finish(pending, Delivery::Sent);
+    for t in [finished, engine.transition(id).unwrap()] {
+        assert_eq!(t.status, TransitionStatus::Ready);
+        assert_eq!((t.success, t.outcome_revision), (Some(true), 1));
+        assert!(t.observed_next.is_some() && t.prediction_error.is_some());
+        assert!(t.well_formed());
+    }
+    let counters = engine.counters();
+    assert_eq!((counters.outcomes_unmatched, counters.outcomes_not_sent), (0, 0), "the callback was not lost");
+    assert_eq!((counters.sent, counters.outcomes_resolved), (1, 1), "sent is counted once");
+    let saved = store.0.lock().unwrap().clone();
+    let steps: Vec<(TransitionStatus, i64)> = saved.iter().map(|t| (t.status, t.lifecycle_revision)).collect();
+    assert_eq!(steps, vec![(TransitionStatus::Sent, 1), (TransitionStatus::Ready, 2)], "no late `sent` is written");
+
+    // The other deliveries still end where they did.
+    let queued = decide(&engine, 1, "journal", Delivery::Queued);
+    assert_eq!(engine.transition(queued).unwrap().status, TransitionStatus::Decided);
+    assert_eq!(engine.resolve(queued, None, Some(true)), Resolution::NotSent);
+    let dropped = decide(&engine, 2, "explore", Delivery::NotExecuted);
+    assert_eq!(engine.transition(dropped).unwrap().status, TransitionStatus::Excluded);
+    assert_eq!(engine.counters().decisions_captured, 3);
+}
+
+#[tokio::test]
+async fn same_success_outcome_or_lesson_correction_is_detected_by_its_fingerprint() {
+    // Every part of the callback is in the fingerprint, and nothing else is.
+    let base = outcome_fingerprint("found three sources", Some("prefer primary ones"), Some(true));
+    assert_eq!(base, outcome_fingerprint("found three sources", Some("prefer primary ones"), Some(true)));
+    assert_eq!(base.len(), 32);
+    for other in [
+        outcome_fingerprint("found four sources", Some("prefer primary ones"), Some(true)),
+        outcome_fingerprint("found three sources", Some("prefer recent ones"), Some(true)),
+        outcome_fingerprint("found three sources", None, Some(true)),
+        outcome_fingerprint("found three sources", Some(""), Some(true)),
+        outcome_fingerprint("found three sources", Some("prefer primary ones"), Some(false)),
+        outcome_fingerprint("found three sources", Some("prefer primary ones"), None),
+        outcome_fingerprint("found three sourcesprefer", Some(" primary ones"), Some(true)),
+    ] {
+        assert_ne!(base, other);
+    }
+    assert_ne!(outcome_fingerprint("ab", Some("c"), None), outcome_fingerprint("a", Some("bc"), None));
+    assert_ne!(outcome_fingerprint("", None, None), outcome_fingerprint("", Some(""), None));
+
+    let (model, nodes) = structured();
+    let engine = Arc::new(observing("alpha", &model));
+    let store = Arc::new(Recording(StdMutex::new(Vec::new())));
+    engine.attach_store(store.clone());
+    let (first, second) = (nodes[1].embedding.clone(), nodes[2].embedding.clone());
+    engine.set_embedder(Arc::new(move |text: &str| Some(if text.starts_with("found three") { first.clone() } else { second.clone() })));
+    let id = decide(&engine, 0, "search", Delivery::Sent);
+    let original = VerifiedOutcome::new("found three sources", Some("prefer primary ones"), Some(true));
+    engine.resolve_outcome(id, original.clone());
+    eventually("the outcome is applied", || engine.transition(id).unwrap().outcome_revision == 1).await;
+    assert!(engine.drain(std::time::Duration::from_secs(5)).await);
+
+    // The row carries the fingerprint, and a restart gets it back.
+    let stored = store.0.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(stored.outcome_fingerprint.as_deref(), Some(original.fingerprint.as_str()));
+    let restarted = Arc::new(observing("alpha", &model));
+    let embedder_second = nodes[2].embedding.clone();
+    restarted.set_embedder(Arc::new(move |_: &str| Some(embedder_second.clone())));
+    assert_eq!(restarted.restore(vec![stored]), 1);
+    let ticket = restarted.reconcile_tickets().pop().unwrap();
+    assert_eq!(ticket.outcome_fingerprint.as_deref(), Some(original.fingerprint.as_str()));
+
+    // The record still says what the row reflects: nothing is behind.
+    assert_eq!(ticket.outcome_fingerprint.as_deref(), Some(VerifiedOutcome::new("found three sources", Some("prefer primary ones"), Some(true)).fingerprint.as_str()));
+    // A correction of the same second with the same success flag: only the
+    // lesson moved. Neither a clock nor the flag can see it; the fingerprint does.
+    let corrected = VerifiedOutcome::new("found three sources", Some("two of them were mirrors"), Some(true));
+    assert_eq!(corrected.success, original.success);
+    assert_ne!(ticket.outcome_fingerprint.as_deref(), Some(corrected.fingerprint.as_str()));
+    let replayed = restarted.resolve_reconciled(&ticket, corrected.clone()).await;
+    assert!(matches!(replayed, Resolution::Resolved { revision: 2, .. }), "{replayed:?}");
+    let t = restarted.transition(id).unwrap();
+    assert_eq!(t.outcome_fingerprint.as_deref(), Some(corrected.fingerprint.as_str()));
+    assert_eq!(t.observed_next, Some(model.latent(c(0)).unwrap().to_vec()), "the corrected text was embedded");
+    assert_eq!((t.success, restarted.counters().outcomes_repeated), (Some(true), 1));
+}
+
+/// What a fake writer answers to a flush marker.
+#[derive(Clone, Copy)]
+enum Writer {
+    Saturated,
+    Gone,
+    Unresponsive,
+    StillRetrying,
+    Dropped,
+    Written,
+}
+
+/// A store whose writer behaves as told. Counts the markers it was offered,
+/// and remembers the statuses it had been handed when each one arrived.
+struct Flushing {
+    writer: Writer,
+    saved: StdMutex<Vec<TransitionStatus>>,
+    markers: StdMutex<Vec<Vec<TransitionStatus>>>,
+    waiting: StdMutex<Vec<tokio::sync::oneshot::Sender<bool>>>,
+}
+
+impl Flushing {
+    fn new(writer: Writer) -> Arc<Flushing> {
+        Arc::new(Flushing {
+            writer,
+            saved: StdMutex::new(Vec::new()),
+            markers: StdMutex::new(Vec::new()),
+            waiting: StdMutex::new(Vec::new()),
+        })
+    }
+}
+
+impl TransitionStore for Flushing {
+    fn save(&self, transition: &Transition) {
+        self.saved.lock().unwrap().push(transition.status);
+    }
+
+    fn flush(&self) -> Flush {
+        self.markers.lock().unwrap().push(self.saved.lock().unwrap().clone());
+        let (done, wait) = tokio::sync::oneshot::channel();
+        match self.writer {
+            Writer::Saturated => return Flush::Busy,
+            Writer::Gone => return Flush::Closed,
+            Writer::Unresponsive => self.waiting.lock().unwrap().push(done),
+            Writer::StillRetrying => done.send(false).unwrap(),
+            Writer::Dropped => drop(done),
+            Writer::Written => done.send(true).unwrap(),
+        }
+        Flush::Pending(wait)
+    }
+}
+
+#[tokio::test]
+async fn drain_reports_false_for_a_saturated_or_unresponsive_writer() {
+    let (model, _) = structured();
+    let budget = std::time::Duration::from_millis(60);
+    let drained = |writer: Option<Writer>| {
+        let model = model.clone();
+        async move {
+            let engine = observing("alpha", &model);
+            let store = writer.map(Flushing::new);
+            if let Some(store) = &store {
+                engine.attach_store(store.clone());
+            }
+            decide(&engine, 0, "search", Delivery::Sent);
+            let started = std::time::Instant::now();
+            let drained = engine.drain(budget).await;
+            let markers = store.map(|s| s.markers.lock().unwrap().len()).unwrap_or(0);
+            (drained, markers, started.elapsed())
+        }
+    };
+
+    // No storage at all: trivially drained, and nothing was asked.
+    assert!(matches!(drained(None).await, (true, 0, _)));
+    // A writer that took the marker and wrote everything.
+    assert!(matches!(drained(Some(Writer::Written)).await, (true, 1, _)));
+
+    // A full queue never took the marker. That is not success: the engine
+    // keeps asking for room until its budget is spent, then says so.
+    let (ok, markers, took) = drained(Some(Writer::Saturated)).await;
+    assert!(!ok, "a saturated writer must not be reported as drained");
+    assert!(markers > 1, "capacity is awaited within the budget ({markers} attempts)");
+    assert!(took >= budget / 2 && took < budget * 20, "{took:?}");
+    // A writer that took the marker and never answers.
+    let (ok, markers, took) = drained(Some(Writer::Unresponsive)).await;
+    assert!(!ok && markers == 1 && took >= budget / 2, "{ok} {markers} {took:?}");
+    // A writer that is gone, one that dropped the marker, and one that says
+    // writes are still waiting for a retry: all unsuccessful.
+    for writer in [Writer::Gone, Writer::Dropped, Writer::StillRetrying] {
+        let (ok, markers, _) = drained(Some(writer)).await;
+        assert!(!ok && markers == 1, "{ok} {markers}");
+    }
+}
+
+#[tokio::test]
+async fn drain_waits_for_an_in_flight_embedding_before_it_flushes() {
+    let (model, nodes) = structured();
+    let engine = Arc::new(observing("alpha", &model));
+    let store = Flushing::new(Writer::Written);
+    engine.attach_store(store.clone());
+    let (embedder, open, entered) = gated_embedder(vec![("original", nodes[1].embedding.clone())]);
+    engine.set_embedder(embedder);
+    let id = decide(&engine, 0, "search", Delivery::Sent);
+    engine.resolve_text(id, "original: it worked".into(), Some(true));
+    eventually("the embedding is running", || entered.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(engine.resolving(), 1);
+
+    // The embedding does not finish within the budget: not drained, and the
+    // writer was not even asked, because its answer would prove nothing yet.
+    assert!(!engine.drain(std::time::Duration::from_millis(60)).await);
+    assert!(store.markers.lock().unwrap().is_empty(), "no flush before the outcome is applied");
+    assert_eq!(*store.saved.lock().unwrap(), vec![TransitionStatus::Sent]);
+
+    // With budget to spare, drain waits for it, and flushes afterwards.
+    let draining = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.drain(std::time::Duration::from_secs(20)).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!draining.is_finished(), "drain is waiting for the embedding");
+    assert!(store.markers.lock().unwrap().is_empty());
+    open.send(()).unwrap();
+    assert!(draining.await.unwrap(), "drained once the outcome was applied and written");
+    assert_eq!(engine.resolving(), 0);
+    assert_eq!(engine.transition(id).unwrap().status, TransitionStatus::Ready);
+    let markers = store.markers.lock().unwrap().clone();
+    assert_eq!(markers, vec![vec![TransitionStatus::Sent, TransitionStatus::Ready]], "the resolved row was handed over first");
+}
+
+#[test]
+fn history_of_another_graph_is_not_restored_even_under_an_identical_encoder() {
+    // Two personas with the same embedding distribution: the same projection,
+    // value for value, hence the same content revision.
+    let (model, nodes) = structured();
+    let bound = |graph: &str| {
+        let engine = observing("shared", &model);
+        engine.set_graph_key(graph);
+        engine
+    };
+    let one = bound("db/schema/persona:one");
+    let store = Arc::new(Recording(StdMutex::new(Vec::new())));
+    one.attach_store(store.clone());
+    let id = decide(&one, 0, "search", Delivery::Sent);
+    one.resolve(id, Some(nodes[1].embedding.as_slice()), Some(true));
+    let rows = store.0.lock().unwrap().clone();
+    assert!(rows.iter().all(|t| t.graph_key == "db/schema/persona:one"));
+
+    let two = bound("db/schema/persona:two");
+    assert_eq!(two.model().revision(), one.model().revision(), "the encoders are indistinguishable");
+    assert_eq!(two.persona_key(), one.persona_key());
+    assert_eq!(two.restore(rows.clone()), 0, "another persona's history never enters this ledger");
+    assert_eq!(two.ledger_len(), 0);
+    assert_eq!(two.diagnostics()["residuals"]["n"], 0);
+    // An engine that was never bound to a graph does not take them either.
+    assert_eq!(observing("shared", &model).restore(rows.clone()), 0);
+    // The graph they belong to does.
+    let again = bound("db/schema/persona:one");
+    assert_eq!(again.restore(vec![rows.last().cloned().unwrap()]), 1);
+    assert_eq!(again.diagnostics()["residuals"]["n"], 1);
 }
