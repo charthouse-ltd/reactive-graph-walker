@@ -597,7 +597,7 @@ impl PreferenceBandit {
             if scope.chars().count() > MAX_CONTEXT_CHARS || context.chars().count() > MAX_CONTEXT_CHARS || arms.len() > MAX_ARMS_PER_CONTEXT {
                 return Err("a preference context is too long or holds too many arms".into());
             }
-            if !arms.values().all(|arm| arm.utility.is_finite() && (-1.0..=1.0).contains(&arm.utility)) {
+            if !arms.values().all(|arm| arm.pulls > 0 && u64::from(arm.pulls) <= self.feedback && arm.utility.is_finite() && (-1.0..=1.0).contains(&arm.utility)) {
                 return Err("a preference utility is outside -1..=1".into());
             }
         }
@@ -623,11 +623,11 @@ impl PreferenceBandit {
     pub fn select_with(&self, context: &PreferenceContext, approved: &[i64], prior: &dyn Fn(i64) -> f32) -> Option<i64> {
         let arms = self.contexts.get(context);
         let arm = |id: i64| arms.and_then(|a| a.get(&id)).copied().unwrap_or_default();
-        let total: u32 = approved.iter().map(|id| arm(*id).pulls).sum();
+        let total: u64 = approved.iter().map(|id| u64::from(arm(*id).pulls)).sum();
         let bound = |id: i64| {
             let a = arm(id);
             let prior = Some(prior(id)).filter(|p| p.is_finite()).map_or(0.0, |p| p.clamp(-1.0, 1.0));
-            a.utility + prior + EXPLORATION * (((total + 1) as f32).ln() / (a.pulls + 1) as f32).sqrt()
+            a.utility + prior + EXPLORATION * (((total + 1) as f32).ln() / (u64::from(a.pulls) + 1) as f32).sqrt()
         };
         approved.iter().copied().min_by(|a, b| bound(*b).total_cmp(&bound(*a)).then(a.cmp(b)))
     }
@@ -789,7 +789,7 @@ impl VocabularyStore {
         let mut entries = 0usize;
         for (scope, labels) in &self.scopes {
             let scope_chars = scope.chars().count();
-            if scope_chars == 0 || scope_chars > MAX_CONTEXT_CHARS {
+            if scope.contains('\0') || scope_chars == 0 || scope_chars > MAX_CONTEXT_CHARS {
                 return Err("a vocabulary scope is empty or too long".into());
             }
             for (label, entry) in labels {
@@ -858,11 +858,11 @@ impl VocabularyStore {
         correlation_id: Option<Uuid>,
     ) -> Result<(TeachStatus, &VocabEntry), TeachError> {
         let scope_chars = scope.chars().count();
-        if scope_chars == 0 || scope_chars > MAX_CONTEXT_CHARS {
+        if scope.contains('\0') || scope_chars == 0 || scope_chars > MAX_CONTEXT_CHARS {
             return Err(TeachError::InvalidScope { limit: MAX_CONTEXT_CHARS });
         }
         let label = normalize_label(label);
-        if label.is_empty() || label.chars().count() > MAX_VOCAB_LABEL_CHARS {
+        if label.contains('\0') || label.is_empty() || label.chars().count() > MAX_VOCAB_LABEL_CHARS {
             return Err(TeachError::InvalidLabel { limit: MAX_VOCAB_LABEL_CHARS });
         }
         let target = match target {
@@ -1071,6 +1071,7 @@ pub struct LearningStats {
     pub quarantined_teachings: u64,
     /// Renderings the server can still attribute feedback to.
     pub rendered_expressions: usize,
+    pub learning_save_blocked: bool,
     pub llm_calls: u32,
 }
 
@@ -1112,11 +1113,11 @@ impl RenderedExpression {
         if self.correlation_id.is_nil() {
             return Err(LearnError::NilCorrelationId);
         }
-        if self.listener_scope.chars().count() > MAX_CONTEXT_CHARS || self.context.chars().count() > MAX_CONTEXT_CHARS {
+        if self.listener_scope.contains('\0') || self.context.contains('\0') || self.listener_scope.chars().count() > MAX_CONTEXT_CHARS || self.context.chars().count() > MAX_CONTEXT_CHARS {
             return Err(LearnError::InvalidContext { limit: MAX_CONTEXT_CHARS });
         }
         validate_features(&self.action_features, &self.affect)?;
-        if self.state_latent.as_ref().is_some_and(|z| !valid_latent(z)) {
+        if self.state_latent.as_ref().is_some_and(|z| self.projection_revision.is_none() || !valid_latent(z)) {
             return Err(LearnError::InvalidVector { field: "state_latent" });
         }
         Ok(())
@@ -1180,9 +1181,28 @@ impl<'de> Deserialize<'de> for RenderLedger {
         let mut ledger = RenderLedger::default();
         for entry in list {
             entry.check().map_err(serde::de::Error::custom)?;
+            if ledger.entries.contains_key(&entry.correlation_id) {
+                return Err(serde::de::Error::custom("duplicate rendering id"));
+            }
             ledger.insert(entry);
         }
         Ok(ledger)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+struct RenderCredit {
+    verdict: bool,
+    listener_response: bool,
+    internal_state: bool,
+}
+
+impl RenderCredit {
+    fn prediction(&mut self, objective: Objective) -> &mut bool {
+        match objective {
+            Objective::ListenerResponse => &mut self.listener_response,
+            Objective::InternalState => &mut self.internal_state,
+        }
     }
 }
 
@@ -1216,15 +1236,19 @@ pub struct LearningEngine {
     /// or latents of another projection): a retry of one is a duplicate.
     unlearned: Recent<(Uuid, Objective)>,
     rendered: RenderLedger,
+    // General retry windows may expire while this render is still attributable.
+    #[serde(default)]
+    credits: BTreeMap<Uuid, RenderCredit>,
     /// Counts changes since the process started; decides whether a save is due.
     #[serde(skip)]
     generation: u64,
+    #[serde(skip)]
+    pub(crate) save_blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// [`LearningEngine`] as stored, before validation. A field missing from an
-/// older document starts empty.
-#[derive(Deserialize, Default)]
-#[serde(default)]
+/// Version 1 has a complete snapshot. Missing learners must never silently reset.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Stored {
     predictor: ActionOutcomePredictor,
     bandit: PreferenceBandit,
@@ -1242,6 +1266,9 @@ struct Stored {
     diagnostics: Recent<(Uuid, ObservationOrigin, Objective)>,
     unlearned: Recent<(Uuid, Objective)>,
     rendered: RenderLedger,
+    // General retry windows may expire while this render is still attributable.
+    #[serde(default)]
+    credits: BTreeMap<Uuid, RenderCredit>,
 }
 
 impl TryFrom<Stored> for LearningEngine {
@@ -1250,16 +1277,40 @@ impl TryFrom<Stored> for LearningEngine {
     fn try_from(stored: Stored) -> Result<LearningEngine, String> {
         let Stored {
             predictor, bandit, mut vocabulary, observations, duplicates, missing_feedback, quarantined_teachings, self_diagnostics,
-            projection_revision, projection_resets, stale_projection, predictions, preferences, diagnostics, unlearned, rendered,
+            projection_revision, projection_resets, stale_projection, predictions, preferences, diagnostics, unlearned, rendered, mut credits,
         } = stored;
+        if credits.keys().any(|id| !rendered.entries.contains_key(id)) {
+            return Err("credit without a rendering".into());
+        }
+        // Migrate any evidence still in a version-one retry window.
+        for id in &preferences.order {
+            if rendered.entries.contains_key(id) {
+                credits.entry(*id).or_default().verdict = true;
+            }
+        }
+        for &(id, objective) in &predictions.order {
+            if rendered.entries.contains_key(&id) {
+                *credits.entry(id).or_default().prediction(objective) = true;
+            }
+        }
         predictor.heads.iter().try_for_each(Head::check)?;
+        if projection_revision.is_none() && predictor.heads.iter().any(|head| head.totals.scored != 0) {
+            return Err("trained predictor has no projection revision".into());
+        }
+        let counts = [observations.external_listener, observations.explicit_correction, observations.external_sensor,
+            observations.self_rendered, observations.self_heard, observations.internal_replay, duplicates, missing_feedback,
+            quarantined_teachings, projection_resets, stale_projection, bandit.feedback, vocabulary.corrections,
+            self_diagnostics.scored, predictor.heads[0].totals.scored, predictor.heads[1].totals.scored];
+        if counts.iter().any(|&count| count > u64::MAX / 4) {
+            return Err("stored counter exceeds safe range".into());
+        }
         bandit.check()?;
         vocabulary.check()?;
         self_diagnostics.check()?;
         Ok(LearningEngine {
             predictor, bandit, vocabulary, observations, duplicates, missing_feedback, quarantined_teachings, self_diagnostics,
-            projection_revision, projection_resets, stale_projection, predictions, preferences, diagnostics, unlearned, rendered,
-            generation: 0,
+            projection_revision, projection_resets, stale_projection, predictions, preferences, diagnostics, unlearned, rendered, credits,
+            generation: 0, save_blocked: Default::default(),
         })
     }
 }
@@ -1389,7 +1440,7 @@ impl LearningEngine {
         if outcome.source_nodes.len() > MAX_OUTCOME_SOURCE_NODES {
             return Err(LearnError::TooManySourceNodes { limit: MAX_OUTCOME_SOURCE_NODES });
         }
-        if outcome.listener_scope.chars().count() > MAX_CONTEXT_CHARS || outcome.context.chars().count() > MAX_CONTEXT_CHARS {
+        if outcome.listener_scope.contains('\0') || outcome.context.contains('\0') || outcome.listener_scope.chars().count() > MAX_CONTEXT_CHARS || outcome.context.chars().count() > MAX_CONTEXT_CHARS {
             return Err(LearnError::InvalidContext { limit: MAX_CONTEXT_CHARS });
         }
         validate_features(&outcome.action_features, &outcome.affect)?;
@@ -1447,8 +1498,10 @@ impl LearningEngine {
         let prediction_key = (id, outcome.objective);
         // One verdict per rendering: the id alone is the key, so the same
         // expression cannot vote again under another scope string.
-        let feedback = outcome.feedback.filter(|_| !self.preferences.keys.contains(&id));
-        let prediction = transition.filter(|_| !self.predictions.keys.contains(&prediction_key));
+        let mut credit = self.credits.get(&id).copied().unwrap_or_default();
+        let predicted = *credit.prediction(outcome.objective) || self.predictions.keys.contains(&prediction_key);
+        let feedback = outcome.feedback.filter(|_| !credit.verdict && !self.preferences.keys.contains(&id));
+        let prediction = transition.filter(|_| !predicted);
         let authorized = match active {
             Some(current) => revision == current,
             None => self.projection_revision == Some(revision) || self.projection_revision == replace,
@@ -1459,7 +1512,7 @@ impl LearningEngine {
         // (learned, voted, or recorded as carrying nothing usable), it is a
         // retry: counted once as a duplicate and in no other statistic.
         if prediction.is_none() && feedback.is_none()
-            && (self.predictions.keys.contains(&prediction_key) || outcome.feedback.is_some() || self.unlearned.keys.contains(&prediction_key))
+            && (predicted || outcome.feedback.is_some() || self.unlearned.keys.contains(&prediction_key))
         {
             self.duplicates += 1;
             return Ok(receipt);
@@ -1499,6 +1552,11 @@ impl LearningEngine {
         }
         self.generation += 1;
         *self.observations.slot(outcome.origin) += 1;
+        if self.rendered.entries.contains_key(&id) && (receipt.prediction_update_applied || receipt.preference_update_applied) {
+            credit.verdict |= receipt.preference_update_applied;
+            *credit.prediction(outcome.objective) |= receipt.prediction_update_applied;
+            self.credits.insert(id, credit);
+        }
         receipt.disposition = if receipt.prediction_update_applied || receipt.preference_update_applied {
             Disposition::Applied
         } else {
@@ -1544,6 +1602,9 @@ impl LearningEngine {
     /// a listener. Beyond [`MAX_RENDERED_EXPRESSIONS`] the oldest is forgotten.
     pub fn record_rendered(&mut self, rendered: RenderedExpression) -> Result<(), LearnError> {
         rendered.check()?;
+        if self.rendered.order.len() == MAX_RENDERED_EXPRESSIONS && !self.rendered.entries.contains_key(&rendered.correlation_id) {
+            self.credits.remove(self.rendered.order.front().unwrap());
+        }
         self.rendered.insert(rendered);
         self.generation += 1;
         Ok(())
@@ -1580,15 +1641,24 @@ impl LearningEngine {
         filled
     }
 
-    /// Changes since the process started. Two equal readings mean there is
-    /// nothing new to save.
+    /// Stored state could not be verified or safely replaced.
+    pub fn learning_save_blocked(&self) -> bool {
+        self.save_blocked.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Changes since the process started.
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// The whole engine as one versioned JSON document.
     pub fn to_payload(&self) -> Result<String, PersistError> {
-        serde_json::to_string(&PayloadOut { version: LEARNING_PAYLOAD_VERSION, engine: self }).map_err(|e| PersistError::Invalid(e.to_string()))
+        let payload = serde_json::to_string(&PayloadOut { version: LEARNING_PAYLOAD_VERSION, engine: self })
+            .map_err(|e| PersistError::Invalid(e.to_string()))?;
+        if payload.len() > MAX_LEARNING_PAYLOAD_BYTES {
+            return Err(PersistError::TooLarge { bytes: payload.len(), limit: MAX_LEARNING_PAYLOAD_BYTES });
+        }
+        Ok(payload)
     }
 
     /// Rebuild an engine from a stored document, or refuse it whole: too
@@ -1627,6 +1697,7 @@ impl LearningEngine {
             vocabulary_corrections: self.vocabulary.corrections(),
             quarantined_teachings: self.quarantined_teachings,
             rendered_expressions: self.rendered.order.len(),
+            learning_save_blocked: self.learning_save_blocked(),
             llm_calls: 0,
         }
     }
@@ -2243,6 +2314,22 @@ mod tests {
     }
 
     #[test]
+    fn retained_render_cannot_learn_twice_after_retry_eviction_and_restart() {
+        let mut engine = LearningEngine::default();
+        let render = rendering(1, 41, Some([0.1; LATENT_DIM]));
+        let event = render.outcome(ExternalListener, Some(Feedback::Accept), Some([0.2; LATENT_DIM]), Objective::ListenerResponse);
+        engine.record_rendered(render).unwrap();
+        assert_eq!(engine.record(&event).unwrap().disposition, Disposition::Applied);
+        for id in 2..=MAX_RECENT_OUTCOMES as u128 + 1 {
+            engine.preferences.insert(Uuid::from_u128(id));
+            engine.predictions.insert((Uuid::from_u128(id), Objective::ListenerResponse));
+        }
+        let mut restored = LearningEngine::from_payload(&engine.to_payload().unwrap()).unwrap();
+        assert_eq!(restored.record(&event).unwrap().disposition, Disposition::Duplicate);
+        assert_eq!(restored.stats().preference_feedback, 1);
+    }
+
+    #[test]
     fn feedback_is_attributed_from_the_servers_record_of_the_rendering() {
         let mut engine = LearningEngine::default();
         let mut noise = Noise(31);
@@ -2359,8 +2446,8 @@ mod tests {
         assert_eq!(restored.record(&fresh).unwrap().disposition, Disposition::Applied);
         assert_eq!(restored.generation(), 1);
 
-        // An empty document of the right version is an empty engine.
-        let empty = LearningEngine::from_payload(r#"{"version":1,"engine":{}}"#).unwrap();
+        assert!(LearningEngine::from_payload(r#"{"version":1,"engine":{}}"#).is_err());
+        let empty = LearningEngine::default();
         assert_eq!(empty.stats(), LearningEngine::default().stats());
         assert_eq!(LearningEngine::from_payload(&LearningEngine::default().to_payload().unwrap()).unwrap().stats(), empty.stats());
     }
@@ -2386,6 +2473,10 @@ mod tests {
         let oversized = format!("{{\"version\":1,\"engine\":{{}},\"pad\":\"{}\"}}", "x".repeat(MAX_LEARNING_PAYLOAD_BYTES));
         assert!(matches!(LearningEngine::from_payload(&oversized), Err(PersistError::TooLarge { limit: MAX_LEARNING_PAYLOAD_BYTES, .. })));
 
+        invalid(&|d| { d["engine"].as_object_mut().unwrap().remove("bandit"); });
+        invalid(&|d| d["engine"]["observations"]["external_listener"] = u64::MAX.into());
+        invalid(&|d| d["engine"]["rendered"][1] = d["engine"]["rendered"][0].clone());
+        invalid(&|d| d["engine"]["rendered"][0]["projection_revision"] = serde_json::Value::Null);
         // Shape and type errors.
         invalid(&|d| d["engine"]["predictor"] = 5.into());
         invalid(&|d| d["engine"]["bandit"]["contexts"] = serde_json::json!({"household": {}}));

@@ -20,22 +20,20 @@
 //! | Supersession | `A supersedes B`, transitively | `B` is `superseded` |
 //! | Prerequisite | `A requires B`, `B` observed failed or deduced blocked | `A` is `blocked` |
 //! | Blocker | `C blocks A`, `C` observed active | `A` is `blocked` |
-//! | Consequence | `A causes B`, `A` observed active, `B` unknown | `B` is an `expected_hypothesis` |
-//! | Contradiction | `A contradicts B`, no authoritative supersession between the pair | conflict |
+//! | Consequence | `A causes B`, `A` observed active and unblocked, `B` unknown | `B` is an `expected_hypothesis` |
+//! | Contradiction | `A contradicts B`, both observed active and neither superseded | conflict |
 //! | Temporal cycle | `happened_before` edges form a cycle | conflict |
 //! | Supersession cycle | `supersedes` edges form a cycle | conflict |
 //!
 //! A stale node cannot block, fail a prerequisite or cause another fact.
-//! Only a supersession path between the conflicting facts settles their
-//! contradiction. Cycles and their descendants have no retirement authority.
+//! Cycles and their descendants have no retirement authority.
 //! Hypotheses are one hop deep: an expected fact causes nothing further.
 //! `supports` is recorded and may be cited by a caller, but no rule fires on
 //! it: support is not proof.
 //!
 //! Bounds are checked before any work. A graph has at most
 //! [`MAX_REASONING_NODES`] nodes and [`MAX_REASONING_EDGES`] edges, and a
-//! deduction chain is at most [`MAX_DEDUCTION_STEPS`] hops deep. Contradictions can each require
-//! two bounded graph walks to check for a supersession path.
+//! deduction chain is at most [`MAX_DEDUCTION_STEPS`] hops deep.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -472,22 +470,6 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
             pending.extend(&successors[node]);
         }
     }
-    for (from, targets) in successors.iter_mut().enumerate() {
-        targets.retain(|&to| !uncertain[from] && !uncertain[to]);
-    }
-    let settles = |start: usize, target: usize| {
-        let mut visited = vec![false; n];
-        let mut stack = vec![start];
-        while let Some(node) = stack.pop() {
-            if node == target {
-                return true;
-            }
-            if !std::mem::replace(&mut visited[node], true) {
-                stack.extend(&successors[node]);
-            }
-        }
-        false
-    };
     let mut superseded_via: Vec<Option<usize>> = vec![None; n];
     for (edge, e) in graph.edges.iter().enumerate() {
         let (from, to) = (position[&e.from], position[&e.to]);
@@ -566,6 +548,7 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
         let (from, to) = (position[&e.from], position[&e.to]);
         if e.relation == CausalRelation::Causes
             && status(from) == NodeStatus::ObservedActive
+            && blocked_proof[from].is_none()
             && status(to) == NodeStatus::Unknown
             && !superseded(from)
             && !superseded(to)
@@ -580,8 +563,10 @@ pub fn evaluate_graph(graph: &ReasoningGraph) -> DeductionReport {
     for (edge, e) in graph.edges.iter().enumerate() {
         let (from, to) = (position[&e.from], position[&e.to]);
         if e.relation == CausalRelation::Contradicts
-            && !settles(from, to)
-            && !settles(to, from)
+            && status(from) == NodeStatus::ObservedActive
+            && status(to) == NodeStatus::ObservedActive
+            && !superseded(from)
+            && !superseded(to)
             && seen.insert((from.min(to), from.max(to)))
         {
             conflicts.push(conflict(graph, ConflictKind::Contradiction, vec![from, to], vec![node_step(from), node_step(to), edge_step(graph, edge)]));
@@ -1098,6 +1083,26 @@ mod tests {
     }
 
     #[test]
+    fn contradictions_need_two_active_endpoints() {
+        for inactive in [ObservedFailed, Resolved, Unknown] {
+            for pair in [(inactive, ObservedActive), (ObservedActive, inactive), (inactive, inactive)] {
+                let report = evaluate_graph(&graph(&[(1, pair.0), (2, pair.1)], &[(1, Contradicts, 2)]));
+                assert!(report.error.is_none() && report.conflicts.is_empty(), "{pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocked_observed_cause_predicts_nothing() {
+        let report = evaluate_graph(&graph(
+            &[(1, ObservedFailed), (2, ObservedActive), (3, Unknown)],
+            &[(2, Causes, 3), (2, Requires, 1)],
+        ));
+        assert!(report.node(2).unwrap().blocked);
+        assert!(report.proof(3, DerivedFact::ExpectedHypothesis).is_none());
+    }
+
+    #[test]
     fn unsettled_contradictions_and_cycles_become_clarifying_questions() {
         let mut g = graph(
             &[(41, ObservedActive), (87, ObservedActive), (1, Unknown), (2, Unknown), (3, Unknown), (8, Unknown), (9, Unknown)],
@@ -1200,7 +1205,7 @@ mod tests {
             assert_eq!(plan.pruned[0].reason, PruneReason::ForbiddenActive { node: active });
         }
         let report = evaluate_graph(&graph(&nodes, &[(1, Supersedes, 3), (3, Contradicts, 4)]));
-        assert_eq!(report.conflicts[0].nodes, [3, 4]);
+        assert!(report.conflicts.is_empty(), "a third fact retired one endpoint");
     }
 
     #[test]

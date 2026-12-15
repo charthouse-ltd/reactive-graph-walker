@@ -1062,8 +1062,7 @@ async fn bounded<T>(
 
 /// Create the sidecar tables if they are missing. Safe to run on every boot.
 pub async fn ensure_predictor_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(PREDICTOR_DDL).execute(pool).await?;
-    ensure_live_loop_schema(pool).await
+    ensure_sidecar_schema(pool, true).await
 }
 
 // ── Live loop sidecar: durable learning and node metadata ────────
@@ -1096,8 +1095,18 @@ CREATE TABLE IF NOT EXISTS rgw_world_node_meta (
 /// Only the two live-loop tables. This is what a first save creates when the
 /// predictor is off and [`ensure_predictor_schema`] never ran.
 pub async fn ensure_live_loop_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(LIVE_LOOP_DDL).execute(pool).await?;
-    Ok(())
+    ensure_sidecar_schema(pool, false).await
+}
+
+async fn ensure_sidecar_schema(pool: &PgPool, predictor: bool) -> Result<(), sqlx::Error> {
+    // Concurrent CREATE TABLE IF NOT EXISTS can still race in pg_type.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('rgw_world_schema')::bigint)").execute(&mut *tx).await?;
+    if predictor {
+        sqlx::Executor::execute(&mut *tx, PREDICTOR_DDL).await?;
+    }
+    sqlx::Executor::execute(&mut *tx, LIVE_LOOP_DDL).await?;
+    tx.commit().await
 }
 
 async fn table_exists(pool: &PgPool, table: &str) -> Result<bool, sqlx::Error> {
@@ -1115,14 +1124,21 @@ pub async fn load_learning_state(
     persona_key: &str,
     graph_key: &str,
 ) -> Result<Option<crate::learning::LearningEngine>, sqlx::Error> {
+    Ok(load_learning_snapshot(pool, persona_key, graph_key).await?.map(|(engine, _)| engine))
+}
+
+// Read the row version in the same statement as the document it identifies.
+async fn load_learning_snapshot(
+    pool: &PgPool, persona_key: &str, graph_key: &str,
+) -> Result<Option<(crate::learning::LearningEngine, String)>, sqlx::Error> {
     if !table_exists(pool, "rgw_world_learning").await? {
         return Ok(None);
     }
     let limit = crate::learning::MAX_LEARNING_PAYLOAD_BYTES as i64;
     // The size is decided by the server, so an oversized row never crosses the wire.
     let row = sqlx::query(
-        "SELECT s.bytes, CASE WHEN s.bytes <= $3 THEN s.body END AS body \
-         FROM (SELECT octet_length(payload::text)::bigint AS bytes, payload::text AS body \
+        "SELECT s.version, s.bytes, CASE WHEN s.bytes <= $3 THEN s.body END AS body \
+         FROM (SELECT xmin::text AS version, octet_length(payload::text)::bigint AS bytes, payload::text AS body \
                FROM rgw_world_learning WHERE persona_key = $1 AND graph_key = $2) s",
     )
     .bind(persona_key)
@@ -1137,30 +1153,46 @@ pub async fn load_learning_state(
     let Some(body) = body else {
         return Err(refused(crate::learning::PersistError::TooLarge { bytes: bytes.max(0) as usize, limit: limit as usize }));
     };
-    crate::learning::LearningEngine::from_payload(&body).map(Some).map_err(refused)
+    let version = row.try_get("version")?;
+    let engine = crate::learning::LearningEngine::from_payload(&body).map_err(refused)?;
+    Ok(Some((engine, version)))
 }
 
-/// Store an already serialized engine ([`LearningEngine::to_payload`]),
-/// replacing the previous document of this namespace and graph.
-///
-/// [`LearningEngine::to_payload`]: crate::learning::LearningEngine::to_payload
+// A missing snapshot permits only creation. An existing snapshot permits
+// only replacement of that exact row version, never recreation after deletion.
+async fn write_learning_snapshot(
+    pool: &PgPool, persona_key: &str, graph_key: &str, payload: &str, expected: Option<&str>,
+) -> Result<Option<String>, sqlx::Error> {
+    let limit = crate::learning::MAX_LEARNING_PAYLOAD_BYTES;
+    if payload.len() > limit {
+        return Err(sqlx::Error::Encode(Box::new(crate::learning::PersistError::TooLarge { bytes: payload.len(), limit })));
+    }
+    // JSONB expands whitespace and numeric exponents. Check the actual
+    // restart representation before writing, in the same statement.
+    let sql = if expected.is_some() {
+        "UPDATE rgw_world_learning SET payload = $3::text::jsonb, updated_at = NOW()
+         WHERE persona_key = $1 AND graph_key = $2 AND xmin::text = $5
+           AND octet_length(($3::text::jsonb)::text) <= $4 RETURNING xmin::text"
+    } else {
+        "INSERT INTO rgw_world_learning (persona_key, graph_key, payload)
+         SELECT $1, $2, $3::text::jsonb WHERE octet_length(($3::text::jsonb)::text) <= $4
+         ON CONFLICT (persona_key, graph_key) DO NOTHING RETURNING xmin::text"
+    };
+    let mut query = sqlx::query_scalar(sql).bind(persona_key).bind(graph_key).bind(payload).bind(limit as i32);
+    if let Some(version) = expected {
+        query = query.bind(version);
+    }
+    query.fetch_optional(pool).await
+}
+
+/// Initial import only. Replacements require the snapshot held by LearningStore.
 pub async fn save_learning_payload(pool: &PgPool, persona_key: &str, graph_key: &str, payload: &str) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO rgw_world_learning (persona_key, graph_key, payload, updated_at) \
-         VALUES ($1, $2, $3::jsonb, NOW()) \
-         ON CONFLICT (persona_key, graph_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()",
-    )
-    .bind(persona_key)
-    .bind(graph_key)
-    .bind(payload)
-    .execute(pool)
-    .await?;
-    Ok(())
+    crate::learning::LearningEngine::from_payload(payload).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+    write_learning_snapshot(pool, persona_key, graph_key, payload, None).await?
+        .map(|_| ()).ok_or_else(|| sqlx::Error::Protocol("learning row exists or exceeds storage limit".into()))
 }
 
-/// Store the engine. Serialized before anything is awaited; a caller that
-/// holds the engine behind a lock should serialize under the lock and call
-/// [`save_learning_payload`] instead of holding the lock across this.
+/// Initial import of a validated engine.
 pub async fn save_learning_state(
     pool: &PgPool,
     persona_key: &str,
@@ -1182,7 +1214,8 @@ pub struct LearningStore {
     pool: PgPool,
     persona_key: String,
     graph_key: String,
-    writable: bool,
+    blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    version: tokio::sync::Mutex<Option<String>>,
     schema_ready: std::sync::atomic::AtomicBool,
     saved_generation: std::sync::atomic::AtomicU64,
 }
@@ -1191,25 +1224,31 @@ impl LearningStore {
     /// Load the stored engine, or start empty. Never fails the boot: an
     /// unreadable state is reported and the store becomes read-only.
     pub async fn open(pool: PgPool, persona_key: &str, graph_key: &str) -> (LearningStore, crate::learning::LearningEngine) {
-        let loaded = bounded(PREDICTOR_STEP_TIMEOUT, load_learning_state(&pool, persona_key, graph_key)).await;
-        let (engine, writable) = match loaded {
-            Ok(Some(engine)) => {
+        let loaded = if graph_key.is_empty() {
+            Err(sqlx::Error::Protocol("no verified learning graph identity".into()))
+        } else {
+            bounded(PREDICTOR_STEP_TIMEOUT, load_learning_snapshot(&pool, persona_key, graph_key)).await
+        };
+        let (engine, version, writable) = match loaded {
+            Ok(Some((engine, version))) => {
                 tracing::info!(observations = engine.stats().external_observations, vocabulary = engine.stats().vocabulary_entries,
                     rendered = engine.stats().rendered_expressions, "[learning] state restored");
-                (engine, true)
+                (engine, Some(version), true)
             }
-            Ok(None) => (Default::default(), true),
+            Ok(None) => (Default::default(), None, true),
             Err(error) => {
                 tracing::error!(%error, "[learning] stored state could not be loaded; starting empty and NOT saving over it \
                     (repair or delete the rgw_world_learning row, then restart)");
-                (Default::default(), false)
+                (Default::default(), None, false)
             }
         };
+        engine.save_blocked.store(!writable, std::sync::atomic::Ordering::Release);
         let store = LearningStore {
             pool,
             persona_key: persona_key.to_string(),
             graph_key: graph_key.to_string(),
-            writable,
+            blocked: engine.save_blocked.clone(),
+            version: tokio::sync::Mutex::new(version),
             schema_ready: Default::default(),
             saved_generation: std::sync::atomic::AtomicU64::new(engine.generation()),
         };
@@ -1217,14 +1256,16 @@ impl LearningStore {
     }
 
     pub fn writable(&self) -> bool {
-        self.writable
+        !self.blocked.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Save the engine if it changed since the last save. `Ok(true)` when a
     /// document was written. The lock is held only to serialize.
     pub async fn save_if_changed(&self, learning: &std::sync::Mutex<crate::learning::LearningEngine>) -> Result<bool, sqlx::Error> {
         use std::sync::atomic::Ordering;
-        if !self.writable {
+        // Serialize the entire snapshot/write sequence, including shutdown.
+        let mut version = self.version.lock().await;
+        if !self.writable() {
             return Ok(false);
         }
         let (generation, payload) = {
@@ -1232,13 +1273,23 @@ impl LearningStore {
             if engine.generation() == self.saved_generation.load(Ordering::SeqCst) {
                 return Ok(false);
             }
-            (engine.generation(), engine.to_payload().map_err(|e| sqlx::Error::Encode(Box::new(e)))?)
+            (engine.generation(), engine.to_payload().map_err(|e| {
+                self.blocked.store(true, Ordering::Release);
+                sqlx::Error::Encode(Box::new(e))
+            })?)
         };
         if !self.schema_ready.load(Ordering::SeqCst) {
             bounded(PREDICTOR_STEP_TIMEOUT, ensure_live_loop_schema(&self.pool)).await?;
             self.schema_ready.store(true, Ordering::SeqCst);
         }
-        bounded(PREDICTOR_STEP_TIMEOUT, save_learning_payload(&self.pool, &self.persona_key, &self.graph_key, &payload)).await?;
+        let saved = bounded(PREDICTOR_STEP_TIMEOUT, write_learning_snapshot(
+            &self.pool, &self.persona_key, &self.graph_key, &payload, version.as_deref(),
+        )).await?;
+        let Some(next) = saved else {
+            self.blocked.store(true, Ordering::Release);
+            return Err(sqlx::Error::Protocol("learning snapshot changed or exceeds JSONB limit; saves blocked".into()));
+        };
+        *version = Some(next);
         self.saved_generation.store(generation, Ordering::SeqCst);
         Ok(true)
     }
@@ -1288,6 +1339,15 @@ pub struct LoadedReasoningGraph {
     pub truncated: bool,
 }
 
+// These readers also expose nodes without embeddings, so check every owner.
+async fn live_graph_snapshot(pool: &PgPool) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, Option<String>), sqlx::Error> {
+    let scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
+    let mut tx = predictor_graph_snapshot(pool).await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
+    check_graph_owner(&mut tx, &scope, true).await?;
+    Ok((tx, scope.persona))
+}
+
 /// The typed neighbourhood of `seed_node_ids`: every node reachable in at
 /// most `max_hops` steps along a causal edge, in either direction, with the
 /// causal edges among those nodes. At most
@@ -1310,16 +1370,22 @@ pub async fn load_reasoning_graph_for_nodes(
     use crate::reasoning::{CausalEdge, CausalRelation, FactNode, MAX_NODE_LABEL_CHARS, MAX_REASONING_EDGES, MAX_REASONING_NODES, NodeStatus, ReasoningGraph};
     use std::collections::BTreeSet;
 
+    if seed_node_ids.len() > MAX_REASONING_EDGES {
+        return Err(sqlx::Error::Protocol("too many reasoning seeds".into()));
+    }
+    let (mut tx, owner) = live_graph_snapshot(pool).await?;
+    let filter = if owner.is_some() { "persona = $3" } else { "$3::text IS NULL" };
     let mut truncated = false;
     let mut seeds: Vec<i32> = seed_node_ids.to_vec();
     seeds.sort_unstable();
     seeds.dedup();
     // Only nodes that exist: an id nobody stored is not a fact.
     let mut admitted: BTreeSet<i32> =
-        sqlx::query_scalar::<_, i32>("SELECT id FROM memory_vectors WHERE id = ANY($1) ORDER BY id LIMIT $2")
+        sqlx::query_scalar::<_, i32>(&format!("SELECT id::integer FROM memory_vectors WHERE id = ANY($1::integer[]) AND {filter} ORDER BY id LIMIT $2"))
             .bind(&seeds)
             .bind(MAX_REASONING_NODES as i64 + 1)
-            .fetch_all(pool)
+            .bind(owner.as_deref())
+            .fetch_all(&mut *tx)
             .await?
             .into_iter()
             .collect();
@@ -1330,29 +1396,36 @@ pub async fn load_reasoning_graph_for_nodes(
 
     let causal: Vec<String> = CausalRelation::ALL.iter().map(|relation| relation.as_str().to_string()).collect();
     let mut edges: Vec<CausalEdge> = Vec::new();
-    let mut seen_edges: Vec<i32> = Vec::new();
+    let mut seen_edges: Vec<i64> = Vec::new();
     let mut frontier: Vec<i32> = admitted.iter().copied().collect();
     for _ in 0..max_hops.min(MAX_REASONING_HOPS) {
-        if frontier.is_empty() || edges.len() >= MAX_REASONING_EDGES {
+        if frontier.is_empty() {
             break;
         }
         let budget = MAX_REASONING_EDGES - edges.len();
-        let rows = sqlx::query(
-            "SELECT id, source_id, target_id, edge_type FROM memory_edges \
-             WHERE (source_id = ANY($1) OR target_id = ANY($1)) AND source_id <> target_id \
-               AND lower(btrim(edge_type)) = ANY($2) AND id <> ALL($3) \
-             ORDER BY id LIMIT $4",
-        )
+        let filter = if owner.is_some() {
+            "EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id = memory_edges.source_id AND v.persona = $5)
+             AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id = memory_edges.target_id AND v.persona = $5)"
+        } else {
+            "$5::text IS NULL"
+        };
+        let rows = sqlx::query(&format!(
+            "SELECT id::bigint AS id, source_id::integer AS source_id, target_id::integer AS target_id, edge_type FROM memory_edges \
+             WHERE (source_id = ANY($1::integer[]) OR target_id = ANY($1::integer[])) AND source_id <> target_id \
+               AND lower(btrim(edge_type)) = ANY($2) AND id <> ALL($3::bigint[]) \
+             AND {filter} ORDER BY memory_edges.id LIMIT $4",
+        ))
         .bind(&frontier)
         .bind(&causal)
         .bind(&seen_edges)
         .bind(budget as i64 + 1)
-        .fetch_all(pool)
+        .bind(owner.as_deref())
+        .fetch_all(&mut *tx)
         .await?;
         truncated |= rows.len() > budget;
         let mut next = Vec::new();
         for row in rows.iter().take(budget) {
-            let (id, from, to): (i32, i32, i32) = (row.try_get("id")?, row.try_get("source_id")?, row.try_get("target_id")?);
+            let (id, from, to): (i64, i32, i32) = (row.try_get("id")?, row.try_get("source_id")?, row.try_get("target_id")?);
             let edge_type: String = row.try_get("edge_type")?;
             let Some(relation) = CausalRelation::from_edge_type(&edge_type) else { continue };
             let new: Vec<i32> = [from, to].into_iter().filter(|node| !admitted.contains(node)).collect();
@@ -1376,16 +1449,16 @@ pub async fn load_reasoning_graph_for_nodes(
     if !frontier.is_empty() {
         let budget = MAX_REASONING_EDGES - edges.len();
         let rows = sqlx::query(
-            "SELECT source_id, target_id, edge_type FROM memory_edges \
-             WHERE source_id = ANY($1) AND target_id = ANY($1) AND source_id <> target_id \
-               AND lower(btrim(edge_type)) = ANY($2) AND id <> ALL($3) \
+            "SELECT source_id::integer AS source_id, target_id::integer AS target_id, edge_type FROM memory_edges \
+             WHERE source_id = ANY($1::integer[]) AND target_id = ANY($1::integer[]) AND source_id <> target_id \
+               AND lower(btrim(edge_type)) = ANY($2) AND id <> ALL($3::bigint[]) \
              ORDER BY id LIMIT $4",
         )
         .bind(&ids)
         .bind(&causal)
         .bind(&seen_edges)
         .bind(budget as i64 + 1)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
         truncated |= rows.len() > budget;
         for row in rows.iter().take(budget) {
@@ -1397,15 +1470,15 @@ pub async fn load_reasoning_graph_for_nodes(
     }
 
     // Labels and statuses in one read. The metadata table may not exist yet.
-    let node_sql = if table_exists(pool, "rgw_world_node_meta").await? {
-        "SELECT v.id, left(COALESCE(v.document, ''), $3) AS label, m.status \
+    let node_sql = if sqlx::query_scalar::<_, bool>("SELECT to_regclass('rgw_world_node_meta') IS NOT NULL").fetch_one(&mut *tx).await? {
+        "SELECT v.id::integer AS id, left(COALESCE(v.document, ''), $3) AS label, left(m.status, 64) AS status \
          FROM memory_vectors v LEFT JOIN rgw_world_node_meta m ON m.persona_key = $2 AND m.node_id = v.id \
-         WHERE v.id = ANY($1) ORDER BY v.id"
+         WHERE v.id = ANY($1::integer[]) ORDER BY v.id"
     } else {
-        "SELECT v.id, left(COALESCE(v.document, ''), $3) AS label, NULL::text AS status \
-         FROM memory_vectors v WHERE v.id = ANY($1) AND $2::text IS NOT NULL ORDER BY v.id"
+        "SELECT v.id::integer AS id, left(COALESCE(v.document, ''), $3) AS label, NULL::text AS status \
+         FROM memory_vectors v WHERE v.id = ANY($1::integer[]) AND $2::text IS NOT NULL ORDER BY v.id"
     };
-    let rows = sqlx::query(node_sql).bind(&ids).bind(persona_key).bind(MAX_NODE_LABEL_CHARS as i32).fetch_all(pool).await?;
+    let rows = sqlx::query(node_sql).bind(&ids).bind(persona_key).bind(MAX_NODE_LABEL_CHARS as i32).fetch_all(&mut *tx).await?;
     let mut nodes = Vec::with_capacity(rows.len());
     for row in &rows {
         let status: Option<String> = row.try_get("status")?;
@@ -1434,20 +1507,27 @@ pub async fn load_utterance_candidates(
     seed_node_ids: &[i32],
 ) -> Result<Vec<crate::expression::Candidate>, sqlx::Error> {
     use crate::expression::{Candidate, Intent, MAX_CANDIDATES, MAX_UTTERANCE_CHARS, Utterance};
-    if seed_node_ids.is_empty() || !table_exists(pool, "rgw_world_node_meta").await? {
+    if seed_node_ids.len() > MAX_CANDIDATES {
+        return Err(sqlx::Error::Protocol("too many utterance seeds".into()));
+    }
+    let (mut tx, owner) = live_graph_snapshot(pool).await?;
+    let filter = if owner.is_some() { "v.persona = $5" } else { "$5::text IS NULL" };
+    if seed_node_ids.is_empty() || !sqlx::query_scalar::<_, bool>("SELECT to_regclass('rgw_world_node_meta') IS NOT NULL").fetch_one(&mut *tx).await? {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query(
-        "SELECT m.node_id, left(m.utterance_text, $3) AS text, m.approved, m.listener_scope \
+    let rows = sqlx::query(&format!(
+        "SELECT m.node_id, left(m.utterance_text, $3) AS text, m.approved, left(m.listener_scope, $6) AS listener_scope \
          FROM rgw_world_node_meta m JOIN memory_vectors v ON v.id = m.node_id \
          WHERE m.persona_key = $1 AND m.node_id = ANY($2) AND m.utterance_text IS NOT NULL \
-         ORDER BY m.node_id LIMIT $4",
-    )
+         AND {filter} ORDER BY m.node_id LIMIT $4",
+    ))
     .bind(persona_key)
     .bind(seed_node_ids)
     .bind(MAX_UTTERANCE_CHARS as i32 + 1)
     .bind(MAX_CANDIDATES as i64 + 1)
-    .fetch_all(pool)
+    .bind(owner.as_deref())
+    .bind(crate::learning::MAX_CONTEXT_CHARS as i32 + 1)
+    .fetch_all(&mut *tx)
     .await?;
     rows.iter()
         .map(|row| {
@@ -1488,6 +1568,14 @@ pub async fn predictor_graph_owned(
     conn: &mut sqlx::PgConnection,
     scope: &crate::predictor::GraphScope,
 ) -> Result<(), sqlx::Error> {
+    check_graph_owner(conn, scope, false).await
+}
+
+async fn check_graph_owner(
+    conn: &mut sqlx::PgConnection,
+    scope: &crate::predictor::GraphScope,
+    all_nodes: bool,
+) -> Result<(), sqlx::Error> {
     let has_persona: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute \
          WHERE attrelid = 'memory_vectors'::regclass AND attname = 'persona' AND NOT attisdropped)",
@@ -1501,7 +1589,11 @@ pub async fn predictor_graph_owned(
         (Some(_), true) | (None, false) => Ok(()),
         (None, true) => {
             let personas: i64 =
-                sqlx::query_scalar("SELECT count(DISTINCT persona) FROM memory_vectors WHERE embedding IS NOT NULL")
+                sqlx::query_scalar(if all_nodes {
+                    "SELECT count(*) FROM (SELECT DISTINCT persona FROM memory_vectors LIMIT 2) owners"
+                } else {
+                    "SELECT count(DISTINCT persona) FROM memory_vectors WHERE embedding IS NOT NULL"
+                })
                     .fetch_one(&mut *conn)
                     .await?;
             if personas > 1 {

@@ -466,6 +466,7 @@ async fn learning_state_is_saved_lazily_survives_restart_and_fails_closed() -> a
     // Nothing stored, and reading creates nothing.
     assert!(db::load_learning_state(&pool, "one", "graph").await?.is_none());
     let (store, engine) = db::LearningStore::open(pool.clone(), "one", "graph").await;
+    let (competing, _) = db::LearningStore::open(pool.clone(), "one", "graph").await;
     let learning = std::sync::Mutex::new(engine);
     assert!(store.writable());
     assert!(!store.save_if_changed(&learning).await?, "an engine nobody taught is not written");
@@ -511,7 +512,10 @@ async fn learning_state_is_saved_lazily_survives_restart_and_fails_closed() -> a
             })
             .unwrap();
     }
-    assert!(store.save_if_changed(&learning).await?);
+    let (tick, shutdown) = tokio::join!(store.save_if_changed(&learning), store.save_if_changed(&learning));
+    assert_ne!(tick?, shutdown?, "only one save for the same generation");
+    assert!(competing.save_if_changed(&learning).await.is_err());
+    assert!(!competing.writable());
     assert_eq!(count(&pool, table).await?, 1);
     assert!(!store.save_if_changed(&learning).await?);
     assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_learning").await?, 1);
@@ -532,6 +536,9 @@ async fn learning_state_is_saved_lazily_survives_restart_and_fails_closed() -> a
     // It keeps learning, and that is saved over the old document.
     restored.lock().unwrap().record(&outcome(6, Some(Feedback::Stop))).unwrap();
     assert!(reopened.save_if_changed(&restored).await?);
+    learning.lock().unwrap().record(&outcome(8, Some(Feedback::Accept))).unwrap();
+    assert!(store.save_if_changed(&learning).await.is_err(), "stale snapshot must not overwrite a newer row");
+    assert!(learning.lock().unwrap().stats().learning_save_blocked);
     let again = db::load_learning_state(&pool, "one", "graph").await?.unwrap();
     assert_eq!(again.stats().preference_feedback, 6);
     assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_learning").await?, 1);
@@ -543,14 +550,28 @@ async fn learning_state_is_saved_lazily_survives_restart_and_fails_closed() -> a
     assert_eq!(db::load_learning_state(&pool, "two", "graph").await?.unwrap().stats().preference_feedback, 0);
     assert_eq!(db::load_learning_state(&pool, "one", "graph").await?.unwrap().stats().preference_feedback, 6);
 
+    // Even a compact document exactly at the limit can exceed it once
+    // JSONB has inserted spaces. Neither representation may poison restart.
+    let limit = rgw::learning::MAX_LEARNING_PAYLOAD_BYTES;
+    let compact = LearningEngine::default().to_payload().unwrap();
+    let mut padded = format!(r#"{{"pad":"",{}"#, &compact[1..]);
+    padded.insert_str(8, &"x".repeat(limit - padded.len()));
+    assert_eq!(padded.len(), limit);
+    LearningEngine::from_payload(&padded)?;
+    assert!(db::save_learning_payload(&pool, "large", "graph", &padded).await.is_err());
+    padded.push(' ');
+    assert!(matches!(db::save_learning_payload(&pool, "large", "graph", &padded).await, Err(sqlx::Error::Encode(_))));
+    assert!(db::load_learning_state(&pool, "large", "graph").await?.is_none());
+
     // A corrupted document is refused whole. The process starts empty, and
     // never writes over what it could not read.
-    let corrupt = "UPDATE rgw_world_learning SET payload = $1::jsonb WHERE persona_key = 'one'";
+    let corrupt = "UPDATE rgw_world_learning SET payload = $1::text::jsonb WHERE persona_key = 'one'";
     for broken in [r#"{"version":1,"engine":{"predictor":5}}"#, r#"{"version":9,"engine":{}}"#, "[1,2,3]", r#"{"version":1,"engine":{"bandit":{"contexts":[["s","c",{"1":{"pulls":1,"utility":9.0}}]],"feedback":1,"accepted":0}}}"#] {
         sqlx::query(corrupt).bind(broken).execute(&pool).await?;
         assert!(db::load_learning_state(&pool, "one", "graph").await.is_err(), "{broken}");
         let (closed, empty) = db::LearningStore::open(pool.clone(), "one", "graph").await;
         assert!(!closed.writable());
+        assert!(empty.stats().learning_save_blocked);
         assert_eq!(empty.stats().preference_feedback, 0);
         let empty = std::sync::Mutex::new(empty);
         empty.lock().unwrap().teach(ObservationOrigin::ExternalListener, "household", "nova", VocabTarget::Motif(1), None).unwrap();
@@ -641,7 +662,7 @@ async fn reasoning_graph_and_utterances_load_from_host_tables_and_node_meta() ->
     // The deduction over the stored graph: A2 requires the failed A1.
     let report = evaluate_graph(&known.graph);
     assert!(report.node(A2).unwrap().blocked && report.error.is_none());
-    assert!(report.conflicts.iter().any(|c| c.nodes == [B4, LONE]));
+    assert!(report.conflicts.is_empty(), "unknown endpoints cannot contradict");
 
     // Utterance candidates: stored approval and scope, decided by the usual gates.
     let candidates = db::load_utterance_candidates(&pool, "one", &[A3, A2, A1, B1, B2, 9999]).await?;
@@ -932,6 +953,10 @@ async fn two_personas_in_one_graph_schema_do_not_share_training() -> anyhow::Res
     let everything = GraphScope::default();
     let refused = db::predictor_graph(&pool, &everything, MAX_NODES, MAX_EDGES).await;
     assert!(matches!(refused, Err(sqlx::Error::Protocol(_))), "a shared graph needs an owner");
+    if GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref()).persona.is_none() {
+        assert!(db::load_reasoning_graph_for_nodes(&pool, "one", &[HUB, 200], 1).await.is_err());
+        assert!(db::load_utterance_candidates(&pool, "one", &[HUB, 200]).await.is_err());
+    }
     let unowned = Arc::new(Engine::new(JepaMode::Observe, "nobody"));
     db::start_predictor(pool.clone(), unowned.clone(), everything.clone()).await?;
     assert!(!unowned.model().is_fitted(), "no model is fitted across personas");

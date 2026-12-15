@@ -169,8 +169,8 @@ pub async fn serve(
     let learning_graph = match db::predictor_graph_key(&learning_pool, &learning_scope).await {
         Ok(key) => key,
         Err(error) => {
-            tracing::warn!(%error, "[learning] graph identity unavailable; using the scope label alone");
-            learning_scope.label()
+            tracing::warn!(%error, "[learning] graph identity unavailable; learning saves blocked");
+            String::new()
         }
     };
     let (learning_store, restored_learning) = db::LearningStore::open(learning_pool, &jepa_key, &learning_graph).await;
@@ -1150,7 +1150,8 @@ async fn expression_plan(state: &AppState, req: &mut ExpressionRequest) -> Resul
     use crate::learning::{MAX_CONTEXT_CHARS, MAX_RESOLVE_CHARS, VocabTarget};
     // Sizes first, from lengths alone: nothing is loaded, ranked, composed or
     // cloned for a request with too many candidates, relations or provenance ids.
-    if req.listener_scope.chars().count() > MAX_LISTENER_SCOPE_CHARS
+    if req.listener_scope.contains('\0') || req.context.contains('\0')
+        || req.listener_scope.chars().count() > MAX_LISTENER_SCOPE_CHARS
         || req.context.chars().count() > MAX_CONTEXT_CHARS
         || req.cue_text.as_ref().is_some_and(|cue| cue.chars().count() > MAX_RESOLVE_CHARS)
         || req.seed_node_ids.len() > MAX_CANDIDATES
@@ -1286,6 +1287,9 @@ async fn render_expression(
     use crate::expression::{ExpressionStatus, ResourceMetrics, base64, speakable};
     let started = Instant::now();
     let PlannedExpression { plan, learned_utilities, cues, motif } = expression_plan(state, &mut req).await?;
+    if learning(state).learning_save_blocked() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let correlation_id = uuid::Uuid::new_v4();
     let mut response = ExpressionResponse {
         learned_utilities,
@@ -1317,11 +1321,6 @@ async fn render_expression(
         action_features: response.plan.action_features().to_vec(),
         rendered_at: chrono::Utc::now(),
     };
-    if let Err(error) = learning(state).record_rendered(rendered) {
-        // Every field was bounded above, so this is a bug, not a bad request.
-        tracing::error!(%error, "rendering could not be recorded for attribution");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
     // A taught motif is the composer's seed: the same label, the same motif.
     if let Some(motif) = response.motif {
         req.compose.seed = Some(motif as u64);
@@ -1361,6 +1360,15 @@ async fn render_expression(
             }
             Err(error) => response.speech_error = Some(error),
         }
+    }
+    let mut learner = learning(state);
+    if learner.learning_save_blocked() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if let Err(error) = learner.record_rendered(rendered) {
+        // Every field was bounded above, so this is a bug, not a bad request.
+        tracing::error!(%error, "rendering could not be recorded for attribution");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
     response.resources = ResourceMetrics::since(started, midi_bytes, wav_bytes);
     Ok((StatusCode::OK, Json(response)))
@@ -1420,6 +1428,9 @@ enum RequestError {
     /// `reply_text` can only be attributed to an expression this server rendered.
     UnknownCorrelationId,
     MissingExpressionId,
+    AttributionMismatch,
+    ProjectionReplacementForbidden,
+    LearningUnavailable,
 }
 
 impl std::fmt::Display for RequestError {
@@ -1434,6 +1445,9 @@ impl std::fmt::Display for RequestError {
             Self::TooManyLatentNodes { field, limit } => write!(f, "{field} names more than {limit} nodes"),
             Self::ReplyTooLong { limit } => write!(f, "reply_text is longer than {limit} characters"),
             Self::UnknownCorrelationId => write!(f, "reply_text needs the correlation_id of an expression this server rendered"),
+            Self::AttributionMismatch => write!(f, "feedback identifiers do not match the rendering"),
+            Self::ProjectionReplacementForbidden => write!(f, "feedback cannot replace a projection"),
+            Self::LearningUnavailable => write!(f, "learning persistence is blocked"),
             Self::MissingExpressionId => write!(f, "expression_id is required when correlation_id is not one this server rendered"),
         }
     }
@@ -1653,7 +1667,8 @@ const MAX_REPLY_CHARS: usize = 2000;
 /// produce a latent and is not asked to.
 ///
 /// The remaining fields describe an expression the server has no record of
-/// (rendered elsewhere, or in a test) and are ignored for one it has.
+/// (rendered elsewhere, or in a test). For a known rendering any supplied
+/// identity fields must match, and the ledger supplies the action and state.
 #[derive(Deserialize)]
 struct FeedbackRequest {
     correlation_id: uuid::Uuid,
@@ -1666,7 +1681,7 @@ struct FeedbackRequest {
     #[serde(default)]
     expression_id: Option<i64>,
     #[serde(default)]
-    projection_revision: i64,
+    projection_revision: Option<i64>,
     #[serde(default)]
     action_features: Vec<f32>,
     #[serde(default)]
@@ -1683,11 +1698,10 @@ struct FeedbackRequest {
     #[serde(default)]
     affect: [f32; crate::learning::AFFECT_DIM],
     #[serde(default)]
-    listener_scope: String,
+    listener_scope: Option<String>,
     #[serde(default)]
-    context: String,
-    /// Admin-only compare-and-swap when there is no fitted PR 1 projection.
-    /// Not honoured for a server-rendered expression.
+    context: Option<String>,
+    /// Recognized only to reject legacy requests that attempt a reset.
     #[serde(default)]
     previous_projection_revision: Option<i64>,
 }
@@ -1710,16 +1724,34 @@ async fn record_feedback(
 ) -> Result<Json<FeedbackResponse>, ApiError> {
     use crate::learning::{Disposition, ExpressionOutcome, Objective};
     let started = Instant::now();
-    let reply = request.reply_text.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    if request.previous_projection_revision.is_some() {
+        return Err(api_error(StatusCode::FORBIDDEN, RequestError::ProjectionReplacementForbidden));
+    }
+    let reply = request.reply_text.as_deref();
     if reply.is_some_and(|text| text.chars().count() > MAX_REPLY_CHARS) {
         return Err(api_error(StatusCode::BAD_REQUEST, RequestError::ReplyTooLong { limit: MAX_REPLY_CHARS }));
     }
-    // The lock is not held while the reply is embedded.
-    let rendered = learning(state).rendered(request.correlation_id).cloned();
+    let reply = reply.map(str::trim).filter(|text| !text.is_empty());
+    let rendered = {
+        let learner = learning(state);
+        if learner.learning_save_blocked() {
+            return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, RequestError::LearningUnavailable));
+        }
+        learner.rendered(request.correlation_id).cloned()
+    };
     let active = engine.as_ref().and_then(|engine| engine.model().projection().map(|p| p.revision()));
     let mut reply_projected = false;
-    let (outcome, replace) = match &rendered {
+    let outcome = match &rendered {
         Some(rendered) => {
+            if request.expression_id.is_some_and(|id| id != rendered.expression_id)
+                || request.listener_scope.as_ref().is_some_and(|scope| scope != &rendered.listener_scope)
+                || request.context.as_ref().is_some_and(|context| context != &rendered.context)
+                || request.projection_revision.is_some_and(|r| Some(r) != rendered.projection_revision)
+                || (reply.is_none() && request.observed_embedding.is_some()
+                    && (request.projection_revision.is_none() || request.projection_revision != active))
+            {
+                return Err(api_error(StatusCode::CONFLICT, RequestError::AttributionMismatch));
+            }
             let (observed, objective) = match reply {
                 Some(text) => {
                     // Only worth embedding when there is a state to predict
@@ -1738,14 +1770,14 @@ async fn record_feedback(
                     (observed.transpose().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?, request.objective)
                 }
             };
-            (rendered.outcome(request.origin, request.feedback, observed, objective), None)
+            rendered.outcome(request.origin, request.feedback, observed, objective)
         }
         None if reply.is_some() => return Err(api_error(StatusCode::NOT_FOUND, RequestError::UnknownCorrelationId)),
         None => {
             let expression_id = request.expression_id.ok_or_else(|| api_error(StatusCode::BAD_REQUEST, RequestError::MissingExpressionId))?;
-            let outcome = ExpressionOutcome {
+            ExpressionOutcome {
                 correlation_id: request.correlation_id,
-                projection_revision: request.projection_revision,
+                projection_revision: request.projection_revision.unwrap_or_default(),
                 expression_id,
                 action_features: request.action_features,
                 source_nodes: request.source_nodes,
@@ -1756,15 +1788,39 @@ async fn record_feedback(
                 state: request.state,
                 previous_state: request.previous_state,
                 affect: request.affect,
-                listener_scope: request.listener_scope,
-                context: request.context,
-            };
-            (outcome, request.previous_projection_revision)
+                listener_scope: request.listener_scope.unwrap_or_default(),
+                context: request.context.unwrap_or_default(),
+            }
         }
     };
-    let receipt = learning(state)
-        .record_with_projection(&outcome, active, replace)
-        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    // Recheck after asynchronous inference. A refit must never roll back
+    // the learner to the projection observed before the await.
+    let mut learner = learning(state);
+    if learner.learning_save_blocked() {
+        return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, RequestError::LearningUnavailable));
+    }
+    let active = engine.as_ref().and_then(|engine| engine.model().projection().map(|p| p.revision()));
+    if rendered.as_ref() != learner.rendered(outcome.correlation_id)
+        || (rendered.is_some() && outcome.observed_embedding.is_some() && active != Some(outcome.projection_revision))
+    {
+        return Err(api_error(StatusCode::CONFLICT, RequestError::AttributionMismatch));
+    }
+    // Even a caller that knows the new live revision cannot replace
+    // previously learned heads through the unrendered compatibility path.
+    if rendered.is_none() && outcome.state.is_some() && outcome.observed_embedding.is_some()
+        && active == Some(outcome.projection_revision)
+        && learner.stats().projection_revision.is_some_and(|old| old != outcome.projection_revision)
+    {
+        return Err(api_error(StatusCode::CONFLICT, RequestError::AttributionMismatch));
+    }
+    let receipt = learner.record_with_projection(&outcome, active, None)
+        .map_err(|error| {
+            let status = match error {
+                crate::learning::LearnError::CapacityExceeded { .. } => StatusCode::INSUFFICIENT_STORAGE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            api_error(status, error)
+        })?;
     Ok(Json(FeedbackResponse {
         update_applied: receipt.disposition == Disposition::Applied,
         quarantined: receipt.disposition == Disposition::Quarantined,
@@ -1798,7 +1854,11 @@ async fn learning_teach_endpoint(
     if req.label.chars().count() > crate::learning::MAX_RESOLVE_CHARS {
         return Err(api_error(StatusCode::BAD_REQUEST, TeachError::InvalidLabel { limit: crate::learning::MAX_VOCAB_LABEL_CHARS }));
     }
-    let taught = learning(&state).teach(req.origin, &req.listener_scope, &req.label, req.target, req.correlation_id);
+    let mut learner = learning(&state);
+    if learner.learning_save_blocked() {
+        return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, RequestError::LearningUnavailable));
+    }
+    let taught = learner.teach(req.origin, &req.listener_scope, &req.label, req.target, req.correlation_id);
     match taught {
         Ok((status, entry)) => Ok(Json(serde_json::json!({
             "status": status,
@@ -2766,8 +2826,9 @@ mod tests {
             event["correlation_id"] = serde_json::json!(uuid::Uuid::from_u128(id));
             event["previous_projection_revision"] = from.into();
             event["projection_revision"] = to.into();
-            assert_eq!(json(&post(event.clone()).await.2)["prediction_update_applied"], true);
-            assert_eq!(learning(&state).stats().projection_revision, Some(to));
+            assert_eq!(post(event.clone()).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(learning(&state).stats().projection_revision, Some(9));
+            assert_eq!(learning(&state).stats().internal_state.scored, 2);
         }
     }
 
@@ -2782,6 +2843,23 @@ mod tests {
                  "approved": true, "listener_scope": "household", "relevance": 0.5},
             ],
         })
+    }
+
+    #[tokio::test]
+    async fn blocked_learning_refuses_mutations_but_keeps_preview_available() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let state = super::failure_status_tests::state().await;
+        learning(&state).save_blocked.store(true, std::sync::atomic::Ordering::Release);
+        let app = app_router(state.clone());
+        let teach = serde_json::json!({"origin":"external_listener", "listener_scope":"room", "label":"tone",
+            "target":{"kind":"motif", "value":1}});
+        let feedback = serde_json::json!({"origin":"external_listener", "expression_id":41,
+            "correlation_id":uuid::Uuid::new_v4(), "feedback":"accept"});
+        for (route, body) in [("/expression/render", two_utterances()), ("/learning/teach", teach), ("/learning/feedback", feedback)] {
+            assert_eq!(send(&app, "POST", route, body).await.0, StatusCode::SERVICE_UNAVAILABLE, "{route}");
+        }
+        assert_eq!(send(&app, "POST", "/expression/preview", two_utterances()).await.0, StatusCode::OK);
+        assert_eq!(learning(&state).generation(), 0);
     }
 
     #[tokio::test]
@@ -2811,6 +2889,13 @@ mod tests {
             "correlation_id": correlation_id, "origin": "external_listener",
             "feedback": "reject", "reply_text": "No, not that one.",
         });
+        for (field, claim) in [("listener_scope", serde_json::json!("other")), ("context", "other".into()),
+                               ("expression_id", 87.into()), ("projection_revision", 3.into())] {
+            let mut mismatch = report.clone();
+            mismatch[field] = claim;
+            assert_eq!(send(&app, "POST", "/learning/feedback", mismatch).await.0, StatusCode::CONFLICT);
+        }
+        assert_eq!(learning(&state).stats().preference_feedback, 0);
         let (status, _, body) = send(&app, "POST", "/learning/feedback", report.clone()).await;
         let receipt = json(&body);
         assert_eq!(status, StatusCode::OK, "{receipt}");
@@ -2844,12 +2929,13 @@ mod tests {
         assert_eq!(preview(gated).await["utterance"]["id"], 41);
 
         // The rendering voted once. A replay, and the same id dressed up as
-        // another scope, expression and verdict, are duplicates.
+        // another scope, expression and verdict, cannot vote again.
         let mut spoofed = report.clone();
         spoofed["feedback"] = "accept".into();
         spoofed["listener_scope"] = "office".into();
         spoofed["expression_id"] = 87.into();
-        for retry in [report.clone(), spoofed] {
+        assert_eq!(send(&app, "POST", "/learning/feedback", spoofed).await.0, StatusCode::CONFLICT);
+        for retry in [report.clone(), report.clone()] {
             let again = json(&send(&app, "POST", "/learning/feedback", retry).await.2);
             assert_eq!((again["disposition"].as_str(), again["update_applied"].as_bool()), (Some("duplicate"), Some(false)));
         }
@@ -2954,6 +3040,12 @@ mod tests {
         let (_, edges) = crate::predictor::synthetic_graph(8, 20, 64);
         engine.publish(crate::predictor::Model::fit(&other, &edges, None));
         assert_ne!(engine.model().revision(), revision);
+        let legacy = serde_json::from_value(serde_json::json!({
+            "correlation_id": uuid::Uuid::new_v4(), "expression_id": 41, "origin": "external_listener",
+            "projection_revision": engine.model().projection().unwrap().revision(),
+            "state": latent_json(0.0), "observed_embedding": latent_json(1.0)
+        })).unwrap();
+        assert!(matches!(record_feedback(&state, Some(engine.clone()), legacy).await, Err((StatusCode::CONFLICT, _))));
         let late = feedback(engine.clone(), second, "reject").await;
         assert!(late.attributed && !late.reply_projected && !late.receipt.prediction_update_applied && late.receipt.preference_update_applied);
         assert_eq!(learning(&state).stats().listener_response.scored, 1);
