@@ -1531,14 +1531,19 @@ pub struct GraphScope {
 }
 
 impl GraphScope {
-    /// `RGW_JEPA_GRAPH_PERSONA`. Unset or blank means deployment-local.
+    /// `RGW_JEPA_GRAPH_PERSONA`. Unset or blank means deployment-local;
+    /// `":untagged:"` explicitly selects `persona = ''` rows only.
     pub fn from_env_value(v: Option<&str>) -> GraphScope {
-        GraphScope { persona: v.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string) }
+        let persona = v.map(str::trim).filter(|p| !p.is_empty()).map(|p| {
+            if p == ":untagged:" { String::new() } else { p.to_string() }
+        });
+        GraphScope { persona }
     }
 
     /// Stable label of this scope inside a graph identity.
     pub fn label(&self) -> String {
         match &self.persona {
+            Some(p) if p.is_empty() => "persona:untagged".to_string(),
             Some(p) => format!("persona:{p}"),
             None => "all".to_string(),
         }
