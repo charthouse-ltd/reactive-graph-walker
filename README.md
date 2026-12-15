@@ -17,7 +17,7 @@ The default bind address is `127.0.0.1:11435`. Send credentials in `X-RGW-Key`. 
 
 Startup restores the self-model from `rgw_self_model:<persona_id>` (with legacy `rgw_self_model` fallback for `default` or when `RGW_MIGRATE_LEGACY_SELF_MODEL=1`) before starting writers. A database or snapshot decoding error stops startup and leaves the saved rows intact. An absent row starts a fresh model. `GET /self` reports the boot outcome as `restore_status` (`restored` or `fresh_empty`). Startup resets process uptime, drops predictions older than 24 hours, keeps the newest five working-memory slots, and applies `RGW_COGNITIVE_MODE` (default `compliant`). The 60-second saver, graceful shutdown, and `POST /self/save` share a signal-count regression guard and reject non-finite floats before serialization. Each overwrite copies the prior snapshot into `rgw_self_model:<persona_id>:prev` in the same transaction.
 
-Production defaults are **compliant cognition**, **dream loop disabled**, **critic application disabled**, **motor shadow**, **tension observe**, and **latent predictor off**. These prevent autonomous background graph writes. Explicit requests such as walks, edge creation and pruning can still mutate graph dynamics; compliant mode is not a database read-only role. Walk edge deltas are flushed at the end of that walk.
+Production defaults are **compliant cognition**, **dream loop disabled**, **critic application disabled**, **motor shadow**, **tension observe**, and **latent predictor off**. These prevent autonomous background graph writes. Explicit requests such as walks, validated promotion and pruning can still mutate graph dynamics; compliant mode is not a database read-only role. Walk edge deltas are flushed at the end of that walk.
 
 ## HTTP API and scopes
 
@@ -53,12 +53,12 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | POST | `/walk` | admin | Walk and optional critic |
 | POST | `/v1/chat/completions` | admin | Walk plus LLM expression; non-streaming. 503 `{"error":"Service Unavailable"}` without `Retry-After` when no model produced text |
 | POST | `/benchmark` | admin | Runs multiple walks; GET with an admin key returns 405 |
-| POST | `/edge`, `/prune` | admin | Create edges or decay/delete edges |
+| POST | `/edge`, `/prune` | admin | Stage edge proposals or decay stale edges |
 | POST | `/self/mode`, `/self/save` | admin | Change mode or save self-model |
 | POST | `/metacog/config` | admin | Update critic configuration |
 | POST | `/selection/stage`, `/selection/rollback` | admin | Selection controls |
 | POST | `/tools/execute` | admin | Execute a tool; node creation is disabled |
-| POST | `/dream` | admin | Explicit dream cycle; compliant mode suppresses activity |
+| POST | `/dream` | admin | Autonomous sleep downscales stale edges by 5% to a 0.05 floor and ranks up to 64 resolved transitions. Reports `weights_downscaled` and `swr_replay_candidates`. Compliant mode skips both |
 | POST | `/music/generate` | admin | Retired: always 410. MusicGen weights are CC-BY-NC-4.0 and are never downloaded or run |
 | POST | `/music/render` | admin | Local pure-Rust composition and PCM synthesis; returns `audio/wav` |
 | POST | `/expression/preview` | admin | Expression frame, grounded fact packet, selected utterance, prosody and music parameters; no side effects |
@@ -73,7 +73,7 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | POST | `/goals/arbitrate` | admin | Proposes goals from a typed fact graph, decides habit versus deliberate plan, and backward-chains blocked targets to their root causes. A side-effect-free preview unless `commit: true`, which is 409 while goals are disabled. A habit is only ever an approved, legal action taught by the same `listener_scope` |
 | GET | `/sandbox/state` | read | Staged, promoted and rejected speculative nodes and edges of this persona and graph |
 | POST | `/sandbox/stage` | admin | Stages dream, counterfactual or hypothesis entries in the sandbox sidecar (at most 512 nodes, 1024 edges, each with a time to live); 409 while `RGW_SANDBOX_ENABLED` is off |
-| POST | `/sandbox/validate` | admin | Wake-validation: tries each staged entry against a typed fact graph and returns the promoted batch and the rejections with reasons. Never writes `memory_vectors` or `memory_edges`; 409 while disabled |
+| POST | `/sandbox/validate` | admin | Read-only wake preview by default. Only `commit: true` inserts validated edges and records verdicts atomically. Commits reload lived facts, ignore inline graphs and report `promoted_to_memory`. Disabled returns 409 |
 | GET | `/learning/stats` | read | External and self-generated observation counts, prequential prediction error against baselines, preference acceptance, vocabulary size |
 
 Only the existing OpenAI routes have a `/v1` prefix; general `/v1` aliases are not implemented.
@@ -139,11 +139,11 @@ Other failure kinds are `wrong_eta`, `unsupported_claim`, `cliche_loop`, and `op
 
 Autonomous sleep runs via `POST /dream` or an enabled daily schedule at 03:30 in the server's local timezone.
 
-1. NREM downscales stale associative edges by 1.5%, prunes exhausted edges, protects chronological and verified edges, and settles arousal.
+1. NREM downscales stale associative edges by 5% to a 0.05 floor, ranks up to 64 resolved transitions, protects chronological and verified edges, and settles arousal.
 2. REM explores read-only with 24 roots, up to 128 walkers, 600 steps, and 64 lazy loads. Seeded noise and a weak-edge boost encourage exploration. It ranks up to ten candidate bridges using distance, dormancy, tension, and node degree.
-3. Cortical verification checks contradictions, chronology, grounded text, and stored embedding cosine. It can write four `analogous_to` edges at 0.22 and retain two thematic residues for 24 hours. Successful publication feedback using an outcome of the form `published:<id>` consumes the residues supplied with the walk.
+3. Cortical verification checks contradictions, chronology, grounded text, and stored embedding cosine. It can propose four `analogous_to` edges at 0.22 and retain two thematic residues for 24 hours. Successful publication feedback using an outcome of the form `published:<id>` consumes the residues supplied with the walk.
 
-With `RGW_SANDBOX_ENABLED=true`, both manual and scheduled sleep skip graph maintenance and permanent bridge writes. Long-range shortcuts from persona-scoped REM paths are staged as `dream_insight` candidates for wake validation. Staging failures never fall back to memory writes.
+With `RGW_SANDBOX_ENABLED=true`, manual and scheduled sleep stage verified bridges and long-range `dream_insight` shortcuts from persona-scoped REM paths for wake validation. Disabling staging discards proposals. Staging failures never fall back to memory writes.
 
 Walker context labels lived episodes, archival flashbacks, reading notes, and metaphors. Excluded sources and disallowed personas are filtered before graph traversal. Each `RGW_PERSONA_ID` stores its snapshot at `rgw_self_model:<persona_id>` and the previous snapshot at `rgw_self_model:<persona_id>:prev`. The default persona can bootstrap from the legacy unscoped row. Compliant walks use deterministic traversal with frozen consolidation, and Compliant sleep is disabled. A seed or `RGW_DETERMINISTIC=1` also disables automatic Wake reinforcement so repeated traversal can use the same graph snapshot.
 
@@ -182,9 +182,13 @@ A pre-release audit resolved the following correctness, security, and concurrenc
 | `RGW_SEED_MODE` | `query` | `fixed`, `shadow`, `query` |
 | `RGW_JEPA_MODE` | `off` | `off` or `observe`; unknown values are `off`. See "Latent predictor" |
 | `RGW_JEPA_PERSONA_KEY` | `RGW_PERSONA_ID` | Namespace of the predictor's stored snapshots and projection |
-| `RGW_GOALS_ENABLED` | `false` | Lets `POST /goals/arbitrate` with `commit: true` update the in-memory goal queue. Off: previews only. Goals never dispatch an action by themselves |
-| `RGW_SANDBOX_ENABLED` | `false` | Enables the speculative sandbox (`rgw_world_sandbox_nodes`, `rgw_world_sandbox_edges`, created on first write). On: dreams stage their shortcuts there for wake-validation and write no memory edge. Off: no sandbox table is created or written |
-| `RGW_JEPA_GRAPH_PERSONA` | unset | Train only on `memory_vectors` rows with this `persona`. Required when the graph tables hold more than one. Use `:untagged:` for empty persona tags |
+| `RGW_MEMORY_DECAY_ENABLED` | `false` | Multiply walker scores by age, access and importance based salience, bounded to 0.02–1. Missing metadata leaves scores unchanged |
+| `RGW_LATERAL_INHIBITION_ENABLED` | `false` | Dampen inhibitory edges under walker competition |
+| `RGW_SURPRISE_PLASTICITY_ENABLED` | `false` | Scale spontaneous reinforcement by surprise and eligibility. Otherwise the Hebbian delta is 0.02 |
+| `RGW_GOALS_ENABLED` | `false` | Allows explicit arbitration commits and spontaneous autonomous walks to update the shared goal queue. Silent thought reads one local neighborhood with a 100 ms timeout and never dispatches actions. Missing prediction error always requires deliberation |
+| `RGW_SANDBOX_ENABLED` | `true` | Enables the speculative sandbox (`rgw_world_sandbox_nodes`, `rgw_world_sandbox_edges`, created on first write). Dreams, `/edge` and `edge_create` stage every relation. Explicit `0`, `false` or `off` disables staging and promotion without allowing direct writes. Edge proposals use weight as coherence unless supplied separately. Live validation requires coherence ≥ 0.6 and any reported prediction error ≤ 0.5 |
+| `RGW_ENABLE_AUTO_PRUNE` | off | Opt-in soft decay of stale node importance in the dream loop |
+| `RGW_JEPA_GRAPH_PERSONA` | unset | Train only on `memory_vectors` rows with this `persona`. Required when the graph tables hold more than one. Use `:untagged:` for empty persona tags. Blank or unset does not select untagged rows in a mixed graph |
 | `RGW_EVAL` | off | `1` enables per-request evaluation arms |
 | `RGW_DETERMINISTIC` | off | `1` enables deterministic walker execution |
 | `RGW_NARRATIVE_EXCLUDE_SOURCE_TYPES` | built-in private-source exclusions | Comma-separated source types excluded from graph reads |

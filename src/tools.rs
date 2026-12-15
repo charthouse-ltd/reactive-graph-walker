@@ -136,7 +136,7 @@ pub fn available_tools() -> Vec<Tool> {
         },
         Tool {
             name: "edge_create".into(),
-            description: "Create a connection between two nodes.".into(),
+            description: "Stage a proposed connection in the sandbox for wake-validation.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -144,7 +144,9 @@ pub fn available_tools() -> Vec<Tool> {
                     "target_id": {"type": "integer"},
                     "edge_type": {"type": "string"},
                     "weight": {"type": "number"},
-                    "emotional_charge": {"type": "number"}
+                    "emotional_charge": {"type": "number"},
+                    "coherence": {"type": "number"},
+                    "prediction_error": {"type": "number"}
                 },
                 "required": ["source_id", "target_id", "edge_type"]
             }),
@@ -710,36 +712,24 @@ async fn memory_store(_params: serde_json::Value, _pool: &sqlx::PgPool) -> ToolR
     }
 }
 
-/// Create an edge between nodes
+/// Stage a proposed edge for wake validation.
 async fn edge_create(params: serde_json::Value, pool: &sqlx::PgPool) -> ToolResult {
-    let node_id = |key: &str| params[key].as_i64().and_then(|id| i32::try_from(id).ok()).filter(|id| *id > 0);
-    let (Some(source), Some(target)) = (node_id("source_id"), node_id("target_id")) else {
-        return ToolResult {
-            tool: "edge_create".into(),
-            success: false,
-            content: "Invalid edge endpoints".into(),
-            metadata: serde_json::json!({}),
-        };
+    let failure = |message: &str| ToolResult {
+        tool: "edge_create".into(), success: false, content: message.into(),
+        metadata: serde_json::json!({"host_writes": 0}),
     };
-    let edge_type = params["edge_type"].as_str().unwrap_or("related");
-    let weight = params["weight"].as_f64().filter(|n| n.is_finite())
-        .map_or(0.5, |n| n.clamp(0.01, 1.0) as f32);
-    let emotional_charge = params["emotional_charge"].as_f64().filter(|n| n.is_finite())
-        .map_or(0.0, |n| n.clamp(-1.0, 1.0) as f32);
-
-    match crate::db::create_edge(pool, source, target, edge_type, weight, emotional_charge).await {
-        Ok(edge_id) => ToolResult {
-            tool: "edge_create".into(),
-            success: true,
-            content: format!("Edge {} → {} (type: {}, id: {})", source, target, edge_type, edge_id),
-            metadata: serde_json::json!({"edge_id": edge_id}),
+    let Ok(request) = serde_json::from_value::<crate::api::CreateEdgeRequest>(params) else {
+        return failure("Invalid edge proposal. No edge staged.");
+    };
+    match request.stage(pool).await {
+        Ok(metadata) => ToolResult {
+            tool: "edge_create".into(), success: true,
+            content: if metadata["awaiting_wake_validation"] == true {
+                "Edge staged in sandbox awaiting wake-validation.".into()
+            } else { format!("Existing sandbox verdict: {}", metadata["status"]) },
+            metadata,
         },
-        Err(_) => ToolResult {
-            tool: "edge_create".into(),
-            success: false,
-            content: "Edge creation failed".into(),
-            metadata: serde_json::json!({}),
-        },
+        Err(_) => failure("Sandbox unavailable or proposal refused. No edge written."),
     }
 }
 

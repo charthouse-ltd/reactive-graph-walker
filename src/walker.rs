@@ -134,6 +134,17 @@ pub fn lateral_inhibition_penalty(edge_type: &str, competitor_energy: f32) -> f3
     MAX_LATERAL_INHIBITION * competitor_energy / (1.0 + competitor_energy)
 }
 
+pub(crate) fn retrieval_multiplier(age: f64, accesses: i32, importance: f32) -> f32 {
+    if !age.is_finite() || !importance.is_finite() { return 1.0; }
+    crate::reasoning::salience_weight(age, accesses.max(0) as u32, importance)
+        .clamp(crate::reasoning::SALIENCE_FLOOR, 1.0)
+}
+
+fn inhibited_score(score: f32, edge_type: &str, competition: f32, enabled: bool) -> f32 {
+    if enabled { score * (1.0 - lateral_inhibition_penalty(edge_type, competition)) } else { score }
+}
+
+
 /// Which walk a request gets (decided once per walk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalkKind {
@@ -459,10 +470,17 @@ pub(crate) fn walk_single_scoped(
                 // Lateral inhibition: an inhibitory edge toward a node other
                 // walkers already occupy is damped (0 for every other edge).
                 let competitor_energy = collective_ref.and_then(|c| c.visited_nodes.get(&next_id)).copied().unwrap_or(0) as f32;
-                let score = score * (1.0 - lateral_inhibition_penalty(&e.edge_type, competitor_energy));
+                let score = inhibited_score(score, &e.edge_type, competitor_energy, cache.inhibition);
                 (e, if score.is_finite() { score.clamp(f32::EPSILON, 1e30) } else { f32::EPSILON })
             }).collect()
         };
+
+        for (edge, score) in &mut scored {
+            let next = if edge.source_id == current_id { edge.target_id } else { edge.source_id };
+            if let Some(weight) = cache.salience(next) {
+                *score = (*score * weight).max(f32::EPSILON);
+            }
+        }
 
         // Stage 1 rule: divide each score by the number of candidates of the same edge type.
         if plan.is_some() {
@@ -2536,6 +2554,26 @@ mod tests {
     }
 
     #[test]
+    fn memory_decay_is_bounded_and_opt_in() {
+        assert!(!crate::core::opt_in(None));
+        assert_eq!(retrieval_multiplier(0.0, 0, 1.0), 1.0);
+        let old = retrieval_multiplier(864000.0, 0, 1.0);
+        assert!(old > 0.0 && old < retrieval_multiplier(864000.0, 5, 1.0));
+        assert!(retrieval_multiplier(1e20, -1, 0.0) > 0.0);
+        assert_eq!(retrieval_multiplier(f64::NAN, 1, f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn live_inhibition_requires_opt_in() {
+        let score = |flag| inhibited_score(0.8, "blocks", 2.0, crate::core::opt_in(flag));
+        for off in [None, Some("false"), Some("0"), Some("other")] {
+            assert_eq!(score(off), 0.8);
+        }
+        assert!(score(Some("true")) < 0.8);
+        assert_eq!(score(Some("1")), score(Some(" ON ")));
+    }
+
+    #[test]
     fn lateral_inhibition_damps_only_inhibitory_edges_under_competition() {
         for edge_type in ["contradicts", "blocks", " Contradicts ", "BLOCKS"] {
             assert_eq!(lateral_inhibition_penalty(edge_type, 0.0), 0.0, "nobody to compete with");
@@ -2558,7 +2596,7 @@ mod tests {
         // Both targets are equally crowded, so whatever else the collective
         // does to a visited node it does to both: only the inhibition differs.
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused").unwrap();
-        let cache = EdgeCache::new(pool);
+        let mut cache = EdgeCache::new(pool);
         // cache_new_edge only updates neighborhoods that have been loaded.
         cache.cache_test_node(db::GraphNode {
             id: 1, domain: "fixture".into(), source_type: "manual".into(), occurred_at: String::new(),
@@ -2570,7 +2608,8 @@ mod tests {
             });
         }
         let knowledge = std::collections::HashSet::new();
-        let draws = |crowd: u32| {
+        let mut draws = |crowd: u32, enabled| {
+            cache.inhibition = crate::core::opt_in(enabled);
             let mut to_conflict = 0;
             for seed in 0..400u64 {
                 let mut collective = WalkerCollective::new();
@@ -2581,12 +2620,14 @@ mod tests {
                 let collective = Arc::new(Mutex::new(collective));
                 let mut model = SelfModel::new();
                 model.mode = core::CognitiveMode::Autonomous;
-                let result = walk_single(&cache, 1, WalkerBias::Random, &EmotionalState::default(), 1, &mut model, &collective, None, &knowledge, None, Some(seed));
+                let result = walk_single(&cache, 1, WalkerBias::Analytical, &EmotionalState::default(), 1, &mut model, &collective, None, &knowledge, None, Some(seed));
                 to_conflict += (result.path.get(1) == Some(&2)) as usize;
             }
             to_conflict
         };
-        let (alone, crowded) = (draws(0), draws(50));
+        let (alone, crowded) = (draws(0, Some("true")), draws(50, Some("true")));
+        assert_eq!(draws(50, None), draws(50, Some("off")));
+        assert!(crowded < draws(50, None));
         assert!(alone > 0 && crowded > 0, "damped, not silenced: {alone} {crowded}");
         assert!(crowded * 10 < alone * 9, "competition draws walkers off the inhibitory edge: {alone} alone, {crowded} crowded");
     }

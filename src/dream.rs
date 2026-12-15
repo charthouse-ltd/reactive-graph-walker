@@ -1,4 +1,4 @@
-//! Circadian consolidation, with read-only REM traversal between two write passes.
+//! Circadian consolidation with read-only REM traversal and staged proposals.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub struct DreamConfig {
     pub noise_magnitude: f32,
     /// Minimum coherence for a dream connection to be kept
     pub coherence_threshold: f32,
-    /// Maximum new edges created per dream session
+    /// Maximum proposals per dream selection pass
     pub max_new_edges: usize,
 }
 
@@ -43,6 +43,8 @@ impl Default for DreamConfig {
 /// Result of a dream session
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct DreamReport {
+    pub weights_downscaled: i64,
+    pub swr_replay_candidates: usize,
     pub walks_completed: usize,
     pub connections_found: usize,
     pub connections_kept: usize,
@@ -68,7 +70,8 @@ pub async fn dream(
     motor_gate: &crate::motor::MotorGate,
     config: DreamConfig,
 ) -> DreamReport {
-    dream_with_sandbox(pool, self_model, motor_gate, config, false).await
+    let sandbox = crate::sandbox::enabled_from_env_value(std::env::var("RGW_SANDBOX_ENABLED").ok().as_deref());
+    dream_with_sandbox(pool, self_model, motor_gate, config, sandbox).await
 }
 
 pub async fn dream_with_sandbox(
@@ -78,9 +81,20 @@ pub async fn dream_with_sandbox(
     config: DreamConfig,
     sandbox: bool,
 ) -> DreamReport {
-    let sandbox = sandbox || crate::sandbox::enabled_from_env_value(std::env::var("RGW_SANDBOX_ENABLED").ok().as_deref());
     let start = Instant::now();
     let _cycle = motor_gate.sleep_cycle.lock().await;
+    if self_model.lock().await.mode != core::CognitiveMode::Autonomous {
+        return DreamReport::default();
+    }
+    let weights_downscaled = match db::prune_edges(pool, SWS_DOWNSCALE_RATE, MIN_WEIGHT_FLOOR).await {
+        Ok((count, _)) => count,
+        Err(error) => {
+            tracing::warn!(%error, "sleep downscaling skipped");
+            0
+        }
+    };
+    let swr_replay_candidates = sleep_replay_count(pool).await;
+
     let mut report = match consolidate(pool, self_model, motor_gate, config, sandbox).await {
         Ok(report) => report,
         Err(error) => {
@@ -88,6 +102,8 @@ pub async fn dream_with_sandbox(
             DreamReport::default()
         }
     };
+    report.weights_downscaled = weights_downscaled;
+    report.swr_replay_candidates = swr_replay_candidates;
     report.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     report
 }
@@ -141,9 +157,6 @@ async fn consolidate(
     if self_model.lock().await.mode != core::CognitiveMode::Autonomous {
         return Ok(DreamReport::default());
     }
-    if !sandbox {
-        db::sleep_homeostasis(pool).await?;
-    }
     let (base, wake_mood_shift) = {
         let mut sm = self_model.lock().await;
         if sm.mode == core::CognitiveMode::Compliant {
@@ -178,13 +191,15 @@ async fn consolidate(
     let seed = if crate::seeding::deterministic_env() { 0 } else { rand::random() };
     let mut session = branching::traverse(&cache, &roots, config.steps, &base, phase, seed, None).await?;
 
-    if sandbox {
+    let mut report = if sandbox {
         // A shortcut depends on the entire path, including intermediate nodes.
         let ids: Vec<_> = session.trails.iter().flat_map(|t| t.result.path.iter().copied()).collect();
         let owned = db::dream_nodes(pool, &ids).await?;
         session.trails.retain(|t| t.result.path.iter().all(|id| owned.contains(id)));
-        return stage_rem_shortcuts(pool, self_model, &session, &cache, &config, roots.len()).await;
-    }
+        stage_rem_shortcuts(pool, self_model, &session, &cache, &config, roots.len()).await?
+    } else {
+        DreamReport { walks_completed: session.trails.len(), ..Default::default() }
+    };
 
     let now = chrono::Utc::now();
     let replayed_nodes: HashSet<_> = session.trails.iter().flat_map(|trail| trail.result.path.iter().copied()).collect();
@@ -223,9 +238,7 @@ async fn consolidate(
             }
         }
     }
-    let mut report = DreamReport {
-        walks_completed: session.trails.len(), connections_found: pairs.len(), ..Default::default()
-    };
+    report.connections_found += pairs.len();
     let mut candidates: Vec<_> = pairs.into_values().collect();
     candidates.sort_by(|a, b| b.salience.total_cmp(&a.salience).then((a.a, a.b).cmp(&(b.a, b.b))));
     candidates.truncate(10);
@@ -241,11 +254,11 @@ async fn consolidate(
             description: format!("Metaphorical link between {} and {}", candidate.from_domain, candidate.to_domain),
             coherence: cosine, novelty: candidate.salience / (1.0 + candidate.salience),
         });
-        verified.push(candidate);
+        verified.push((candidate, cosine));
     }
     report.connections_kept = report.insights.len();
 
-    let ids: Vec<_> = verified.iter().take(2).flat_map(|c| [c.a, c.b]).collect();
+    let ids: Vec<_> = verified.iter().take(2).flat_map(|(c, _)| [c.a, c.b]).collect();
     let texts = if ids.is_empty() { HashMap::new() } else { db::node_texts(pool, &ids).await? };
     let anchor = |id| {
         texts.get(&id).map(|t| {
@@ -253,14 +266,26 @@ async fn consolidate(
             format!("{}{}", t.header(now), crate::walker::neutralise(label))
         })
     };
-    let verified_pairs: Vec<_> = verified.iter().map(|c| (c.a, c.b)).collect();
     if self_model.lock().await.mode != core::CognitiveMode::Autonomous {
         return Ok(report);
     }
-    report.edges_created = db::persist_dream_bridges(pool, &verified_pairs, config.max_new_edges.min(4)).await?;
+    if sandbox && !verified.is_empty() && config.max_new_edges > 0 {
+        let scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
+        let key = db::predictor_graph_key(pool, &scope).await?;
+        db::update_sandbox(pool, &crate::api::persona_key(), &key, |graph| {
+            for &(pair, coherence) in verified.iter().take(config.max_new_edges.min(4)) {
+                graph.stage_weighted_edge(crate::sandbox::EdgeCandidate {
+                    origin: crate::sandbox::SandboxOrigin::Dream,
+                    source_node: pair.a, target_node: pair.b, relation: "analogous_to".into(),
+                    coherence, prediction_error: None, ttl_secs: None,
+                }, core::now(), 0.22, 0.0)?;
+            }
+            Ok::<_, crate::sandbox::SandboxError>(())
+        }).await?.map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    }
 
     let now = core::now();
-    let residues: Vec<_> = verified.into_iter().take(2).filter_map(|c| Some(DreamResidue {
+    let residues: Vec<_> = verified.into_iter().take(2).filter_map(|(c, _)| Some(DreamResidue {
         node_ids: vec![c.a, c.b],
         anchor_a: anchor(c.a)?, anchor_b: anchor(c.b)?, bridge_tension: c.salience,
         wake_mood_shift, expires_at: now + 86_400.0,
@@ -331,6 +356,24 @@ async fn stage_rem_shortcuts(
         walks_completed: session.trails.len(), connections_found: connections.len(),
         connections_kept: kept.len(), insights, ..Default::default()
     })
+}
+
+async fn sleep_replay_count(pool: &PgPool) -> usize {
+    let Some(engine) = crate::predictor::engine() else { return 0 };
+    let Some(key) = engine.graph_key() else { return 0 };
+    let model = engine.model();
+    if !model.is_fitted() { return 0; }
+    let rows = match db::recent_world_transitions(
+        pool, engine.persona_key(), key, model.revision(), MAX_SWR_REPLAY as i64,
+    ).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "sleep replay skipped");
+            return 0;
+        }
+    };
+    let candidates: Vec<_> = rows.iter().map(ReplayCandidate::from_transition).collect();
+    prioritize_swr_replay(&candidates, MAX_SWR_REPLAY).len()
 }
 
 /// Prefer domains with consolidated evidence, then recent verified attempts.
@@ -809,6 +852,7 @@ pub fn start_dream_loop(
                 continue;
             }
             last_dream_date = Some(date);
+            let energy = self_model.lock().await.energy;
             let report = dream_with_sandbox(&pool, &self_model, &motor_gate, DreamConfig::default(), brain.sandbox_enabled()).await;
             let mut sm = self_model.lock().await;
             if sm.mode == core::CognitiveMode::Autonomous {
@@ -816,6 +860,13 @@ pub fn start_dream_loop(
                 crate::metacog::select_biases(&mut sm);
                 crate::metacog::trial_pending_rules(&mut sm);
                 crate::metacog::check_rule_regression(&mut sm);
+            }
+            drop(sm);
+            if energy < 0.3 && core::opt_in(std::env::var("RGW_ENABLE_AUTO_PRUNE").ok().as_deref())
+                && self_model.lock().await.mode == core::CognitiveMode::Autonomous
+                && let Err(error) = db::prune_nodes(&pool, 0.1, 7).await
+            {
+                tracing::warn!(%error, "sleep node decay skipped");
             }
         }
     });
@@ -1144,6 +1195,8 @@ mod tests {
         // everything); only selection_history grows by one.
         let mut sm = crate::core::SelfModel::new();
         let report = DreamReport {
+            weights_downscaled: 0,
+            swr_replay_candidates: 0,
             walks_completed: 3,
             connections_found: 2,
             connections_kept: 1,

@@ -32,6 +32,9 @@ pub struct EdgeCache {
     scope: crate::db::GraphScope,
     lazy_remaining: tokio::sync::Mutex<usize>,
 
+    pub(crate) inhibition: bool,
+    salience: Option<Arc<DashMap<i32, f32>>>,
+
     /// DB pool for cache misses
     pool: PgPool,
 
@@ -50,6 +53,25 @@ pub struct CacheStats {
 }
 
 impl EdgeCache {
+    pub fn salience(&self, id: i32) -> Option<f32> {
+        self.salience.as_ref()?.get(&id).map(|value| *value)
+    }
+
+    async fn preload_salience(&self, ids: &[i32]) {
+        let Some(cache) = &self.salience else { return };
+        let ids: Vec<_> = ids.iter().copied().filter(|id| !cache.contains_key(id)).collect();
+        if ids.is_empty() { return; }
+        let rows = sqlx::query_as::<_, (i32, f64, i32, f32)>(
+            "SELECT id, stored_at::float8, access_count, importance::real FROM memory_vectors WHERE id = ANY($1)"
+        ).bind(ids).fetch_all(&self.pool).await;
+        if let Ok(rows) = rows {
+            let now = crate::core::now();
+            for (id, stored, accesses, importance) in rows {
+                cache.insert(id, crate::walker::retrieval_multiplier(now - stored, accesses, importance));
+            }
+        }
+    }
+
     /// Create a new edge cache backed by the given DB pool.
     pub fn new(pool: PgPool) -> Self {
         Self::with_lazy_budget(pool, 0)
@@ -63,6 +85,9 @@ impl EdgeCache {
             nodes: DashMap::new(),
             scope: crate::db::GraphScope::from_env(),
             lazy_remaining: tokio::sync::Mutex::new(max_lazy_loads),
+            inhibition: crate::core::opt_in(std::env::var("RGW_LATERAL_INHIBITION_ENABLED").ok().as_deref()),
+            salience: crate::core::opt_in(std::env::var("RGW_MEMORY_DECAY_ENABLED").ok().as_deref())
+                .then(|| Arc::new(DashMap::new())),
             pool,
             hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -135,7 +160,12 @@ impl EdgeCache {
         metadata.extend(edges.values().flatten().flat_map(|edge| [edge.source_id, edge.target_id]));
         let metadata: Vec<_> = metadata.into_iter().filter(|id| !self.nodes.contains_key(id)).collect();
         if !metadata.is_empty() {
-            for node in crate::db::graph_nodes(&self.pool, &metadata, &self.scope).await? {
+            let nodes = crate::db::graph_nodes(&self.pool, &metadata, &self.scope).await?;
+            if self.salience.is_some() {
+                let visible: Vec<_> = nodes.iter().map(|node| node.id).collect();
+                self.preload_salience(&visible).await;
+            }
+            for node in nodes {
                 self.nodes.insert(node.id, node);
             }
         }
@@ -233,6 +263,8 @@ impl EdgeCache {
 
     /// Invalidate a node's cache entry (called when edges change externally).
     pub fn invalidate_node(&self, node_id: i32) {
+        if let Some(cache) = &self.salience { cache.remove(&node_id); }
+        self.nodes.remove(&node_id);
         self.edges.remove(&node_id);
         self.loaded_nodes.remove(&node_id);
     }
@@ -251,6 +283,7 @@ impl EdgeCache {
     /// Clear the entire cache.
     pub fn clear(&self) {
         self.nodes.clear();
+        if let Some(cache) = &self.salience { cache.clear(); }
         self.edges.clear();
         self.loaded_nodes.clear();
         self.pending_write.clear();

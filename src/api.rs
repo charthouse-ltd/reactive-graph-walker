@@ -40,14 +40,13 @@ pub struct AppState {
     /// to a graph node or edge. `serve` restores it from, and saves it to,
     /// the `rgw_world_learning` sidecar table.
     pub learning: Arc<std::sync::Mutex<crate::learning::LearningEngine>>,
-    /// Intrinsic goals and the two opt-in switches of the goal and sandbox
-    /// routes. `Default` is everything off and an empty queue.
+    /// Shared goal queue and feature switches. Sandbox staging defaults on.
+    /// Automatic goal updates require explicit opt-in.
     pub brain: Arc<BrainState>,
 }
 
 /// The goal queue (in memory, bounded, never persisted) and whether the
 /// goal queue and the sandbox may be changed at all.
-#[derive(Default)]
 pub struct BrainState {
     pub goals: std::sync::Mutex<crate::goals::GoalArbiter>,
     /// `RGW_GOALS_ENABLED`. Off: `/goals/arbitrate` previews only.
@@ -55,6 +54,12 @@ pub struct BrainState {
     /// `RGW_SANDBOX_ENABLED`. Off: nothing is staged or validated, and no
     /// sandbox table is created.
     pub sandbox_enabled: std::sync::atomic::AtomicBool,
+}
+
+impl Default for BrainState {
+    fn default() -> Self {
+        Self { goals: Default::default(), goals_enabled: false.into(), sandbox_enabled: true.into() }
+    }
 }
 
 impl BrainState {
@@ -67,7 +72,7 @@ impl BrainState {
         }
     }
 
-    fn goals_enabled(&self) -> bool {
+    pub(crate) fn goals_enabled(&self) -> bool {
         self.goals_enabled.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -220,7 +225,7 @@ pub async fn serve(
         e.attach_energy_view(diverger.energy_view());
     }
 
-    let brain = Arc::new(BrainState::from_env());
+    let brain = diverger.brain();
     // Dreaming requires explicit operator opt-in.
     if dream_enabled {
         crate::dream::start_dream_loop(pool.clone(), self_model.clone(), motor_gate.clone(), brain.clone());
@@ -264,7 +269,7 @@ pub async fn serve(
         brain,
     });
     tracing::info!(goals_enabled = state.brain.goals_enabled(), sandbox_enabled = state.brain.sandbox_enabled(),
-        "Intrinsic goals and sandbox (both off unless enabled; neither writes memory tables)");
+        "Intrinsic goals and sandbox configuration");
 
     // RGW_API_KEY is validated in main() before startup (refuse to start without
     // it); require_auth additionally rejects every request if it is missing.
@@ -977,13 +982,9 @@ async fn execute_tool_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ToolExecRequest>,
 ) -> (StatusCode, Json<crate::tools::ToolResult>) {
-    if state.brain.sandbox_enabled() && req.tool == "edge_create"
-        && (req.params["edge_type"].as_str().is_none_or(crate::sandbox::speculative_relation)
-            || req.params.as_object().is_none_or(|params| params.keys().any(|key|
-                !matches!(key.as_str(), "source_id" | "target_id" | "edge_type" | "weight"))))
-    {
+    if !state.brain.sandbox_enabled() && req.tool == "edge_create" {
         return (StatusCode::CONFLICT, Json(crate::tools::ToolResult {
-            tool: req.tool, success: false, content: "Use /sandbox/stage for speculative edges".into(),
+            tool: req.tool, success: false, content: "Sandbox disabled. No edge staged.".into(),
             metadata: serde_json::json!({"disabled": true}),
         }));
     }
@@ -1268,7 +1269,7 @@ const MAX_LISTENER_SCOPE_CHARS: usize = 128;
 
 /// The sidecar namespace of this instance (`RGW_JEPA_PERSONA_KEY`).
 pub(crate) fn persona_key() -> String {
-    std::env::var("RGW_JEPA_PERSONA_KEY").ok().filter(|k| !k.trim().is_empty()).unwrap_or_else(crate::persona_id)
+    crate::sandbox::persona_key_from_env()
 }
 
 /// An expression as decided, with what learning contributed to the decision.
@@ -1827,7 +1828,7 @@ struct ArbitrateRequest {
     /// (learning progress) makes a region worth exploring.
     #[serde(default)]
     learning_progress: Vec<crate::goals::LearningProgress>,
-    /// Recent prediction error (surprise) in `0..=1`; 0 when absent.
+    /// Recent prediction error (surprise) in `0..=1`. Missing surprise requires deliberation.
     #[serde(default)]
     prediction_error: Option<f32>,
     /// What could be done. A habit is only ever one of these, and only one
@@ -1904,8 +1905,7 @@ async fn goals_arbitrate_endpoint(
         friction,
         now_secs: crate::core::now(),
     };
-    let prediction_error = req.prediction_error.unwrap_or(0.0);
-    let signals = GateSignals::from_observation(&obs, prediction_error);
+    let signals = GateSignals::from_observation(&obs, req.prediction_error);
     let habit = crate::goals::habit_candidate(
         learning(&state).bandit(),
         &crate::learning::preference_context(&req.listener_scope, &req.context),
@@ -2065,25 +2065,19 @@ struct ValidateRequest {
     observed_nodes: Option<Vec<i32>>,
     #[serde(default)]
     gate: Option<crate::sandbox::PromotionGate>,
-    /// Report what validation would decide and change nothing.
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    commit: bool,
 }
 
-/// POST /sandbox/validate — wake-validation. Every staged entry is tried
-/// against the lived graph of the request: one that would introduce a
-/// contradiction or a cycle, or misses the coherence and prediction-error
-/// gate, is rejected; the rest are promoted; what has expired is dropped.
-/// Needs `RGW_SANDBOX_ENABLED` (409 without it).
-///
-/// Promotion is a status in the sandbox tables and a `promotion` batch in
-/// the response. It writes no memory node or edge. Reserved speculative
-/// labels are also rejected by the permanent edge routes while enabled.
+/// Admin only. Inline graphs are previews. A commit always reloads lived
+/// facts inside the transaction, regardless of the supplied preview.
 async fn sandbox_validate_endpoint(
     State(state): State<Arc<AppState>>,
     Json(mut req): Json<ValidateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    use crate::sandbox::{MAX_SANDBOX_NODES, PromotionGate};
+    use crate::sandbox::MAX_SANDBOX_NODES;
     let started = Instant::now();
     let refuse = |error: RequestError| api_error(StatusCode::BAD_REQUEST, error);
     let observed_limit = crate::reasoning::MAX_REASONING_NODES + MAX_SANDBOX_NODES;
@@ -2094,32 +2088,27 @@ async fn sandbox_validate_endpoint(
     if !(0.0..=1.0).contains(&gate.min_coherence) || !gate.max_prediction_error.is_finite() || gate.max_prediction_error < 0.0 {
         return Err(api_error(StatusCode::BAD_REQUEST, crate::sandbox::SandboxError::InvalidCoherence));
     }
-    let (graph, _, truncated) = request_graph(&state, std::mem::take(&mut req.source)).await?;
-    if truncated {
-        return Err(refuse(RequestError::GraphTruncated));
-    }
     if !state.brain.sandbox_enabled() {
         return Err(api_error(StatusCode::CONFLICT, RequestError::SandboxDisabled));
     }
-    let report = crate::reasoning::deduce(&graph);
+    let commit = req.commit && !req.dry_run;
     let observed = req.observed_nodes.as_deref();
-    let now_secs = crate::core::now();
     let (persona_key, graph_key) = sandbox_namespace(&state).await?;
-    let judge = |sandbox: &mut crate::sandbox::SandboxGraph| {
-        let promotion = sandbox.validate_and_promote(&graph, &report, observed, &PromotionGate { ..gate }, now_secs);
-        (promotion, sandbox.counts())
-    };
-    let (promotion, counts) = if req.dry_run {
+    let (promotion, counts) = if !commit && (req.source.graph.is_some() || req.source.seed_node_ids.is_some()
+        || !req.source.nodes.is_empty() || !req.source.edges.is_empty()) {
+        let (graph, _, truncated) = request_graph(&state, std::mem::take(&mut req.source)).await?;
+        if truncated {
+            return Err(refuse(RequestError::GraphTruncated));
+        }
         let mut copy = db::load_sandbox(&state.pool, &persona_key, &graph_key).await.map_err(sandbox_unavailable)?;
-        judge(&mut copy)
+        let batch = copy.validate_and_promote(&graph, &crate::reasoning::deduce(&graph), observed, &gate, crate::core::now());
+        (batch, copy.counts())
     } else {
-        db::update_sandbox(&state.pool, &persona_key, &graph_key, judge).await.map_err(sandbox_unavailable)?
+        db::wake_edges(&state.pool, &persona_key, &graph_key, observed, &gate, commit).await.map_err(sandbox_unavailable)?
     };
     Ok(Json(serde_json::json!({
-        "promotion": promotion,
-        "counts": counts,
-        "dry_run": req.dry_run,
-        "host_writes": 0,
+        "promotion": promotion, "counts": counts, "dry_run": !commit,
+        "promoted_to_memory": promotion.host_writes, "host_writes": promotion.host_writes,
         "resources": crate::expression::ResourceMetrics::since(started, 0, 0),
     })))
 }
@@ -2532,60 +2521,51 @@ async fn diverger_notify(
     Ok((status, Json(serde_json::json!({"queued": queued, "dropped": !queued}))))
 }
 
-/// POST /edge — create a new edge (node genesis / graph expansion)
+/// POST /edge stages every relation pending wake-validation.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateEdgeRequest {
+pub(crate) struct CreateEdgeRequest {
     source_id: i32,
     target_id: i32,
     edge_type: String,
     #[serde(default = "default_weight")]
-    weight: f64,
+    weight: f32,
     #[serde(default)]
-    emotional_charge: f64,
+    emotional_charge: f32,
+    coherence: Option<f32>,
+    prediction_error: Option<f32>,
 }
-fn default_weight() -> f64 { 0.5 }
+
+impl CreateEdgeRequest {
+    pub(crate) async fn stage(self, pool: &sqlx::PgPool) -> Result<serde_json::Value, sqlx::Error> {
+        let (id, status) = db::stage_proposed_edge(pool, self.source_id, self.target_id, &self.edge_type,
+            self.weight, self.emotional_charge, self.coherence.unwrap_or(self.weight), self.prediction_error).await?;
+        Ok(serde_json::json!({
+            "status": status, "sandbox_edge_id": id, "host_writes": 0,
+            "awaiting_wake_validation": status == crate::sandbox::SandboxStatus::Staged,
+        }))
+    }
+}
+fn default_weight() -> f32 { 0.5 }
 
 async fn create_edge_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateEdgeRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    if !(req.weight.is_finite() && req.emotional_charge.is_finite()) {
-        return Err(StatusCode::BAD_REQUEST);
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.brain.sandbox_enabled() {
+        return Err(api_error(StatusCode::CONFLICT, RequestError::SandboxDisabled));
     }
-    let weight = req.weight.clamp(0.01, 1.0) as f32;
-    if state.brain.sandbox_enabled() && crate::sandbox::speculative_relation(&req.edge_type) {
-        return Err(StatusCode::CONFLICT);
-    }
-    match db::create_edge(
-        &state.pool,
-        req.source_id,
-        req.target_id,
-        &req.edge_type,
-        weight,
-        req.emotional_charge.clamp(-1.0, 1.0) as f32,
-    ).await {
-        Ok(edge_id) => {
-            // Notify the Diverger about the new edge
-            state.diverger.notify_edge_change(EdgeChange {
-                edge_id,
-                source_id: req.source_id,
-                target_id: req.target_id,
-                delta: weight,
-                edge_type: req.edge_type,
-            });
-            Ok(Json(serde_json::json!({"status": "ok", "edge_id": edge_id})))
+    req.stage(&state.pool).await.map(Json).map_err(|error| {
+        if let sqlx::Error::Decode(inner) = &error
+            && let Some(reason) = inner.downcast_ref::<crate::sandbox::SandboxError>()
+        {
+            return api_error(StatusCode::BAD_REQUEST, *reason);
         }
-        Err(sqlx::Error::RowNotFound) => Err(StatusCode::NOT_FOUND),
-        Err(sqlx::Error::Protocol(_)) => Err(StatusCode::BAD_REQUEST),
-        Err(e) => {
-            tracing::error!("[edge] Creation failed: {}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+        sandbox_unavailable(error)
+    })
 }
 
-/// POST /prune — synaptic pruning: decay + delete neglected edges
+/// POST /prune — soft decay of neglected edges
 async fn prune(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, StatusCode> {
     let (decayed, deleted) = db::prune_edges(&state.pool, 0.02, 0.01).await
         .map_err(|e| { tracing::error!(%e, "pruning failed"); StatusCode::INTERNAL_SERVER_ERROR })?;
@@ -3499,9 +3479,10 @@ mod tests {
             }
         }
 
-        // The defaults: both switches off, an empty queue.
+        // Only staging is enabled by default.
         let defaults = BrainState::from_env();
-        assert!(!defaults.goals_enabled() && !defaults.sandbox_enabled());
+        assert!(!defaults.goals_enabled() && defaults.sandbox_enabled());
+        state.brain.sandbox_enabled.store(false, std::sync::atomic::Ordering::Release);
         let (status, _, body) = send(&app, "GET", "/goals/state", serde_json::json!({})).await;
         let body = json(&body);
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -3520,6 +3501,11 @@ mod tests {
         assert_eq!((status, json(&body)["reason"]["kind"].as_str()), (StatusCode::CONFLICT, Some("sandbox_disabled")));
         let (status, _, body) = send(&app, "POST", "/sandbox/validate", blocker_and_contradiction()).await;
         assert_eq!((status, json(&body)["reason"]["kind"].as_str()), (StatusCode::CONFLICT, Some("sandbox_disabled")));
+
+        let ordinary = serde_json::json!({"source_id":1,"target_id":2,"edge_type":"related"});
+        assert_eq!(send(&app, "POST", "/edge", ordinary.clone()).await.0, StatusCode::CONFLICT);
+        let tool = serde_json::json!({"tool":"edge_create", "params":ordinary});
+        assert_eq!(send(&app, "POST", "/tools/execute", tool).await.0, StatusCode::CONFLICT);
 
         // Malformed staging is refused before the switch or the database is consulted.
         let stage = |edge: serde_json::Value| send(&app, "POST", "/sandbox/stage", serde_json::json!({"edges": [edge]}));
@@ -3544,14 +3530,15 @@ mod tests {
         // Enabled, with the database gone: unavailable, said plainly, and nothing falls back to anywhere else.
         state.brain.sandbox_enabled.store(true, std::sync::atomic::Ordering::Release);
         let edge = serde_json::json!({"source_id": 1, "target_id": 2, "edge_type": " Dream_Insight "});
-        for (path, body) in [
-            ("/edge", edge.clone()),
-            ("/tools/execute", serde_json::json!({"tool":"edge_create", "params":edge})),
-            ("/tools/execute", serde_json::json!({"tool":"edge_create", "params":{"edge_type":"similar", "origin":"hypothesis"}})),
-            ("/diverger/notify", serde_json::json!({"edge_id":1,"source_id":1,"target_id":2,"delta":0.2,"edge_type":"hypothesis"})),
-        ] {
-            assert_eq!(send(&app, "POST", path, body).await.0, StatusCode::CONFLICT);
+        for relation in ["related", " Dream_Insight "] {
+            let mut proposal = edge.clone();
+            proposal["edge_type"] = relation.into();
+            assert_eq!(send(&app, "POST", "/edge", proposal.clone()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+            let tool = serde_json::json!({"tool":"edge_create", "params":proposal});
+            assert_eq!(send(&app, "POST", "/tools/execute", tool).await.0, StatusCode::BAD_GATEWAY);
         }
+        let notify = serde_json::json!({"edge_id":1,"source_id":1,"target_id":2,"delta":0.2,"edge_type":"hypothesis"});
+        assert_eq!(send(&app, "POST", "/diverger/notify", notify).await.0, StatusCode::CONFLICT);
         for (method, path, body) in [("GET", "/sandbox/state", serde_json::json!({})), ("POST", "/sandbox/stage", dream), ("POST", "/sandbox/validate", blocker_and_contradiction())] {
             let (status, _, body) = send(&app, method, path, body).await;
             let text = String::from_utf8_lossy(&body).to_string();
@@ -3578,9 +3565,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         // A blocked goal and a contradiction: no habit goes ahead, and every reason is given.
         assert_eq!(body["arbitration"], serde_json::json!({"decision": "deliberate_plan", "reasons": [
-            {"reason": "conflict", "count": 1}, {"reason": "goal_blocked"}, {"reason": "no_habit"},
+            {"reason": "conflict", "count": 1}, {"reason": "goal_blocked"}, {"reason": "unknown_surprise"}, {"reason": "no_habit"},
         ]}));
-        assert_eq!(body["signals"], serde_json::json!({"conflict_count": 1, "goal_blocked": true, "prediction_error": 0.0}));
+        assert_eq!(body["signals"], serde_json::json!({"conflict_count": 1, "goal_blocked": true, "prediction_error": null}));
         // Backward chaining: the room needs the talk, the talk needs the projector, the projector failed.
         assert_eq!(body["sub_goals"], serde_json::json!([{"node": 1, "kind": "restore_prerequisite", "unblocks": 2, "depth": 2, "edge": 0}]));
         assert_eq!((body["chains"][0]["goal"].as_i64(), body["chains"][0]["goal_blocked"].as_bool()), (Some(3), Some(true)));
@@ -3675,6 +3662,17 @@ mod tests {
         let habit = arbitrate(serde_json::json!({})).await;
         assert_eq!((habit["decision"].as_str(), habit["habit"]["action_id"].as_str(), habit["habit"]["expression_id"].as_i64()), (Some("habit"), Some("say-friday"), Some(41)));
         assert_eq!((habit["habit"]["evidence"].as_u64(), habit["habit"]["utility"].as_f64()), (Some(6), Some(1.0)));
+
+        let omitted = serde_json::json!({
+            "listener_scope": "household", "context": "evening",
+            "actions": [{"action_id": "say-friday", "approved": true, "expression_id": 41}],
+        });
+        let (status, _, body) = send(&app, "POST", "/goals/arbitrate", omitted).await;
+        assert_eq!(status, StatusCode::OK);
+        let held = &json(&body)["arbitration"];
+        assert_eq!(held["decision"], "deliberate_plan");
+        assert_eq!(reasons(held), ["unknown_surprise"]);
+        assert_eq!(reasons(&arbitrate(serde_json::json!({"prediction_error": null})).await), ["unknown_surprise"]);
 
         // Another listener's scope, or another situation, has no such habit.
         for scope in [serde_json::json!({"listener_scope": "office"}), serde_json::json!({"context": "morning"})] {
@@ -5404,7 +5402,7 @@ fn app_router_with_persistence(state: Arc<AppState>, persistence: SelfModelPersi
         .route("/learning/resolve", post(learning_resolve_endpoint))
         .route("/learning/stats", get(learning_engine_stats))
         // Intrinsic goals (in memory, preview by default) and the sandbox of
-        // staged hypotheses (sidecar tables only; never a memory table)
+        // staged hypotheses (explicit admin commit for validated edges)
         .route("/goals/state", get(goals_state_endpoint))
         .route("/goals/arbitrate", post(goals_arbitrate_endpoint))
         .route("/sandbox/state", get(sandbox_state_endpoint))

@@ -362,6 +362,13 @@ pub(crate) async fn traverse(
                     model.active_audience_id.as_deref(),
                 )
             };
+            if cache.inhibition {
+                let competition = collective.visited_nodes.get(&node).copied().unwrap_or(0) as f32;
+                score *= 1.0 - crate::walker::lateral_inhibition_penalty(&edge.edge_type, competition);
+            }
+            if let Some(weight) = cache.salience(node) {
+                score *= weight;
+            }
             score *= collective.beacon_multiplier(node, scout.root_lineage_id);
             if collective.vetoed_edges.contains(&edge.id)
                 && !collective.vetoed_nodes.contains(&node)

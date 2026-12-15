@@ -59,7 +59,7 @@ const MAX_QUESTION_GOALS: usize = 3;
 /// `RGW_GOALS_ENABLED`: off unless set to `1`, `true` or `on`. Off means the
 /// goal queue is never changed; previews still work.
 pub fn enabled_from_env_value(value: Option<&str>) -> bool {
-    crate::sandbox::enabled_from_env_value(value)
+    crate::core::opt_in(value)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -528,18 +528,18 @@ pub struct GateSignals {
     /// A wanted node is blocked.
     pub goal_blocked: bool,
     /// Recent prediction error (surprise), `0..=1`.
-    pub prediction_error: f32,
+    pub prediction_error: Option<f32>,
 }
 
 impl GateSignals {
     /// The signals an observation carries, with the given surprise.
-    pub fn from_observation(obs: &Observation, prediction_error: f32) -> GateSignals {
+    pub fn from_observation(obs: &Observation, prediction_error: impl Into<Option<f32>>) -> GateSignals {
         let report = obs.report.filter(|report| report.error.is_none());
         GateSignals {
             conflict_count: report.map_or(0, |report| report.conflicts.len()),
             goal_blocked: obs.targets.iter().any(|target| report.and_then(|r| r.node(*target)).is_none_or(|state|
                 state.blocked || state.superseded || state.status == crate::reasoning::NodeStatus::ObservedFailed)),
-            prediction_error,
+            prediction_error: prediction_error.into(),
         }
     }
 }
@@ -564,6 +564,7 @@ impl Default for GateThresholds {
 pub enum EscalationReason {
     Conflict { count: usize },
     GoalBlocked,
+    UnknownSurprise,
     Surprise { prediction_error: f32, threshold: f32 },
     /// There is no approved, legal action with feedback from this listener.
     NoHabit,
@@ -596,9 +597,13 @@ pub fn arbitrate(signals: &GateSignals, habit: Option<Habit>, thresholds: &GateT
     if signals.goal_blocked {
         reasons.push(EscalationReason::GoalBlocked);
     }
-    if !(0.0..=GateThresholds::default().max_prediction_error).contains(&thresholds.max_prediction_error)
-        || !(0.0..=thresholds.max_prediction_error).contains(&signals.prediction_error) {
-        reasons.push(EscalationReason::Surprise { prediction_error: signals.prediction_error, threshold: thresholds.max_prediction_error });
+    match signals.prediction_error {
+        None => reasons.push(EscalationReason::UnknownSurprise),
+        Some(error) if !(0.0..=GateThresholds::default().max_prediction_error).contains(&thresholds.max_prediction_error)
+            || !(0.0..=thresholds.max_prediction_error).contains(&error) => {
+            reasons.push(EscalationReason::Surprise { prediction_error: error, threshold: thresholds.max_prediction_error });
+        }
+        Some(_) => {}
     }
     match &habit {
         None => reasons.push(EscalationReason::NoHabit),
@@ -865,7 +870,7 @@ mod tests {
     #[test]
     fn the_gate_releases_a_habit_only_when_everything_is_calm() {
         let habit = |confidence: f32| Habit { action_id: "greet".into(), expression_id: 1, utility: 0.9, evidence: 20, confidence };
-        let calm = GateSignals { conflict_count: 0, goal_blocked: false, prediction_error: 0.1 };
+        let calm = GateSignals { conflict_count: 0, goal_blocked: false, prediction_error: Some(0.1) };
         let thresholds = GateThresholds::default();
         assert_eq!(arbitrate(&calm, Some(habit(0.8)), &thresholds), ArbitrationDecision::Habit { habit: habit(0.8) });
 
@@ -873,22 +878,23 @@ mod tests {
             ArbitrationDecision::DeliberatePlan { reasons } => reasons,
             ArbitrationDecision::Habit { .. } => panic!("escalation expected"),
         };
+        assert_eq!(reasons(GateSignals { prediction_error: None, ..calm }, Some(habit(1.0))), [EscalationReason::UnknownSurprise]);
         assert_eq!(reasons(GateSignals { conflict_count: 2, ..calm }, Some(habit(0.8))), [EscalationReason::Conflict { count: 2 }]);
         assert_eq!(reasons(GateSignals { goal_blocked: true, ..calm }, Some(habit(0.8))), [EscalationReason::GoalBlocked]);
-        assert_eq!(reasons(GateSignals { prediction_error: 0.31, ..calm }, Some(habit(0.8))), [EscalationReason::Surprise { prediction_error: 0.31, threshold: 0.3 }]);
+        assert_eq!(reasons(GateSignals { prediction_error: Some(0.31), ..calm }, Some(habit(0.8))), [EscalationReason::Surprise { prediction_error: 0.31, threshold: 0.3 }]);
         assert_eq!(reasons(calm, None), [EscalationReason::NoHabit]);
         assert_eq!(reasons(calm, Some(habit(0.49))), [EscalationReason::LowHabitConfidence { confidence: 0.49, threshold: 0.5 }]);
-        assert_eq!(reasons(GateSignals { conflict_count: 1, goal_blocked: true, prediction_error: 0.9 }, None).len(), 4, "every reason is listed");
+        assert_eq!(reasons(GateSignals { conflict_count: 1, goal_blocked: true, prediction_error: Some(0.9) }, None).len(), 4, "every reason is listed");
         for bad in [f32::NEG_INFINITY, -0.1, f32::INFINITY, f32::NAN] {
-            assert!(!arbitrate(&GateSignals { prediction_error: bad, ..calm }, Some(habit(0.8)), &thresholds).is_habit());
+            assert!(!arbitrate(&GateSignals { prediction_error: Some(bad), ..calm }, Some(habit(0.8)), &thresholds).is_habit());
             assert!(!arbitrate(&calm, Some(habit(bad)), &thresholds).is_habit());
         }
-        assert!(!arbitrate(&GateSignals { prediction_error: 0.9, ..calm }, Some(habit(0.8)),
+        assert!(!arbitrate(&GateSignals { prediction_error: Some(0.9), ..calm }, Some(habit(0.8)),
             &GateThresholds { max_prediction_error: 1.0, ..thresholds }).is_habit());
         // Not-a-number never passes a threshold.
-        assert!(!arbitrate(&GateSignals { prediction_error: f32::NAN, ..calm }, Some(habit(0.8)), &thresholds).is_habit());
+        assert!(!arbitrate(&GateSignals { prediction_error: Some(f32::NAN), ..calm }, Some(habit(0.8)), &thresholds).is_habit());
         assert!(!arbitrate(&calm, Some(habit(f32::NAN)), &thresholds).is_habit());
-        assert!(arbitrate(&GateSignals { prediction_error: 0.3, ..calm }, Some(habit(0.5)), &thresholds).is_habit(), "thresholds are inclusive");
+        assert!(arbitrate(&GateSignals { prediction_error: Some(0.3), ..calm }, Some(habit(0.5)), &thresholds).is_habit(), "thresholds are inclusive");
     }
 
     #[test]
@@ -900,10 +906,10 @@ mod tests {
         );
         let report = deduce(&g);
         let obs = Observation { graph: Some(&g), report: Some(&report), targets: &[1, 5, 1], ..Observation::idle(0.0) };
-        assert_eq!(GateSignals::from_observation(&obs, 0.2), GateSignals { conflict_count: 1, goal_blocked: true, prediction_error: 0.2 });
+        assert_eq!(GateSignals::from_observation(&obs, 0.2), GateSignals { conflict_count: 1, goal_blocked: true, prediction_error: Some(0.2) });
         let free = Observation { targets: &[5], ..obs };
         assert!(!GateSignals::from_observation(&free, 0.0).goal_blocked);
-        assert_eq!(GateSignals::from_observation(&Observation::idle(0.0), 0.0), GateSignals { conflict_count: 0, goal_blocked: false, prediction_error: 0.0 });
+        assert_eq!(GateSignals::from_observation(&Observation::idle(0.0), 0.0), GateSignals { conflict_count: 0, goal_blocked: false, prediction_error: Some(0.0) });
 
         let chains = unblocking_chains(&obs);
         assert_eq!(chains.len(), 1, "one chain per blocked target, each target once");

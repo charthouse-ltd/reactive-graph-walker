@@ -9,8 +9,8 @@
 //! The write boundary is structural. This module holds no database handle
 //! and cannot reach one: it is plain data and pure functions. Persistence is
 //! two RGW-owned sidecar tables (`rgw_world_sandbox_nodes`,
-//! `rgw_world_sandbox_edges`, see `db.rs`), and nothing here or there writes
-//! `memory_vectors` or `memory_edges`.
+//! `rgw_world_sandbox_edges`, see `db.rs`), and only explicit admin
+//! promotion can persist validated edges to memory.
 //!
 //! Staged entries leave in one of three ways:
 //!
@@ -49,15 +49,15 @@ pub fn speculative_relation(relation: &str) -> bool {
         "dream" | "hypothesis" | "hypothetical" | "counterfactual" | "speculative")
 }
 
-/// `RGW_SANDBOX_ENABLED`: off unless set to `1`, `true` or `on`. Off means
+/// `RGW_SANDBOX_ENABLED`: on unless explicitly disabled. Off means
 /// nothing is staged and no sidecar table is created.
 pub fn enabled_from_env_value(value: Option<&str>) -> bool {
-    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on"))
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "off"))
 }
 
 /// The namespace sandbox rows are stored under, shared with the predictor.
 pub fn persona_key_from_env() -> String {
-    std::env::var("RGW_JEPA_PERSONA_KEY").ok().filter(|k| !k.trim().is_empty()).unwrap_or_else(|| "default".to_string())
+    std::env::var("RGW_JEPA_PERSONA_KEY").ok().filter(|k| !k.trim().is_empty()).unwrap_or_else(crate::persona_id)
 }
 
 /// Where a speculative entry came from.
@@ -152,6 +152,8 @@ pub struct SandboxEdge {
     /// An edge type. One of the seven causal names is validated as that
     /// relation; anything else is associative.
     pub relation: String,
+    pub weight: f32,
+    pub emotional_charge: f32,
     pub coherence: f32,
     pub prediction_error: Option<f32>,
     pub created_at_secs: f64,
@@ -205,6 +207,7 @@ pub enum SandboxError {
     Full { entry: EntryKind, limit: usize },
     /// Coherence must be finite and within `0..=1`.
     InvalidCoherence,
+    InvalidEdgeWeight,
     /// A prediction error must be finite and not negative.
     InvalidPredictionError,
     /// A time to live must be finite, positive and at most [`MAX_SANDBOX_TTL_SECS`].
@@ -222,6 +225,7 @@ impl std::fmt::Display for SandboxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Full { entry, limit } => write!(f, "the sandbox already holds {limit} live staged {entry:?} entries"),
+            Self::InvalidEdgeWeight => write!(f, "weight must be within 0..=1 and emotional_charge must be finite"),
             Self::InvalidCoherence => write!(f, "coherence must be within 0..=1"),
             Self::InvalidPredictionError => write!(f, "prediction_error must be finite and not negative"),
             Self::InvalidTtl => write!(f, "ttl_secs must be positive and at most {MAX_SANDBOX_TTL_SECS}"),
@@ -298,7 +302,7 @@ pub struct PromotionBatch {
     pub deferred: usize,
     /// The deduction report was refused or truncated: nothing was judged.
     pub refused: bool,
-    /// Writes to `memory_vectors` or `memory_edges`. Always 0.
+    /// Inserted memory edges. Zero for previews and pure validation.
     pub host_writes: u32,
     pub llm_calls: u32,
 }
@@ -419,6 +423,9 @@ impl SandboxGraph {
         for edge in &mut edges {
             valid_scores(edge.coherence, edge.prediction_error)?;
             valid_relation(&edge.relation)?;
+            if !(0.0..=1.0).contains(&edge.weight) || !edge.emotional_charge.is_finite() {
+                return Err(SandboxError::InvalidEdgeWeight);
+            }
             if edge.source_node == edge.target_node {
                 return Err(SandboxError::SelfEdge);
             }
@@ -505,7 +512,15 @@ impl SandboxGraph {
     /// Stage a speculative edge. Deduplicated like [`Self::stage_node`], by
     /// `(origin, source_node, target_node, relation)`.
     pub fn stage_edge(&mut self, candidate: EdgeCandidate, now_secs: f64) -> Result<i64, SandboxError> {
+        let weight = candidate.coherence.min(0.5);
+        self.stage_weighted_edge(candidate, now_secs, weight, 0.0)
+    }
+
+    pub(crate) fn stage_weighted_edge(&mut self, candidate: EdgeCandidate, now_secs: f64, weight: f32, emotional_charge: f32) -> Result<i64, SandboxError> {
         valid_scores(candidate.coherence, candidate.prediction_error)?;
+        if !(0.0..=1.0).contains(&weight) || !emotional_charge.is_finite() {
+            return Err(SandboxError::InvalidEdgeWeight);
+        }
         valid_relation(&candidate.relation)?;
         if candidate.source_node == candidate.target_node {
             return Err(SandboxError::SelfEdge);
@@ -538,6 +553,8 @@ impl SandboxGraph {
             source_node: candidate.source_node,
             target_node: candidate.target_node,
             relation: candidate.relation,
+            weight,
+            emotional_charge,
             coherence: candidate.coherence,
             prediction_error: candidate.prediction_error,
             created_at_secs: now_secs,
@@ -557,6 +574,26 @@ impl SandboxGraph {
         self.nodes.retain(|node| node.expires_at_secs > now_secs);
         self.edges.retain(|edge| edge.expires_at_secs > now_secs);
         before - self.nodes.len() - self.edges.len()
+    }
+
+    /// Only lived facts may authorize a permanent edge. Sandbox assumptions
+    /// must neither supply missing endpoints nor override observed statuses.
+    pub(crate) fn validate_lived_edges(&mut self, graph: &ReasoningGraph, observed: Option<&[i32]>, gate: &PromotionGate, now: f64) -> PromotionBatch {
+        let report = deduce(graph);
+        if !report.conflicts.is_empty() {
+            return PromotionBatch { refused: true, ..Default::default() };
+        }
+        // A caller can tighten the live gate, never relax it.
+        let defaults = PromotionGate::default();
+        let gate = PromotionGate {
+            min_coherence: gate.min_coherence.max(defaults.min_coherence),
+            max_prediction_error: gate.max_prediction_error.min(defaults.max_prediction_error),
+        };
+        let nodes = std::mem::take(&mut self.nodes);
+        let batch = self.validate_and_promote(graph, &report, observed, &gate, now);
+        self.nodes = nodes;
+        self.prune_expired(now);
+        batch
     }
 
     /// Wake-validation. Judge every staged entry against what is actually
@@ -951,6 +988,23 @@ mod tests {
     }
 
     #[test]
+    fn lived_gate_refuses_active_conflicts_and_never_uses_hypothetical_endpoints() {
+        let mut sandbox = SandboxGraph::new();
+        sandbox.stage_node(node(3, ObservedActive), 0.0).unwrap();
+        sandbox.stage_edge(edge(SandboxOrigin::Dream, 1, "related", 3, 0.9), 0.0).unwrap();
+        let facts = [(1, ObservedActive), (2, ObservedActive)];
+        for edges in [vec![(1, Contradicts, 2)], vec![(1, HappenedBefore, 2), (2, HappenedBefore, 1)],
+                      vec![(1, Supersedes, 2), (2, Supersedes, 1)]] {
+            let batch = sandbox.validate_lived_edges(&graph(&facts, &edges), None, &PromotionGate::default(), 1.0);
+            assert!(batch.refused && batch.edges.is_empty());
+            assert_eq!(sandbox.counts().staged, 2);
+        }
+        let batch = sandbox.validate_lived_edges(&graph(&facts, &[]), None, &PromotionGate::default(), 1.0);
+        assert!(matches!(batch.rejected[0].reason, RejectionReason::UnknownNode { node: 3 }));
+        assert_eq!(sandbox.counts().promoted, 0);
+    }
+
+    #[test]
     fn wake_validation_promotes_what_holds_and_rejects_what_conflicts() {
         // Lived: 1 and 2 actively contradict; 3 happened before 4; 5 supersedes 6.
         let g = graph(
@@ -1084,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_state_fails_closed_and_the_flag_defaults_to_off() {
+    fn stored_state_fails_closed_and_the_flag_defaults_to_on() {
         let mut sandbox = SandboxGraph::new();
         sandbox.stage_node(node(5, Unknown), 0.0).unwrap();
         sandbox.stage_edge(edge(SandboxOrigin::Dream, 1, "similar", 2, 0.9), 0.0).unwrap();
@@ -1105,10 +1159,11 @@ mod tests {
         looped[0].target_node = looped[0].source_node;
         assert_eq!(SandboxGraph::from_parts(nodes, looped), Err(SandboxError::SelfEdge));
 
-        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("yes"), Some("enabled")] {
+        assert!(enabled_from_env_value(None));
+        for off in [Some("0"), Some("false"), Some(" OFF ")] {
             assert!(!enabled_from_env_value(off), "{off:?}");
         }
-        for on in ["1", "true", "TRUE", " on "] {
+        for on in ["", "unknown", "1", "true", "TRUE", " on "] {
             assert!(enabled_from_env_value(Some(on)), "{on:?}");
         }
         for origin in [SandboxOrigin::Dream, SandboxOrigin::Counterfactual, SandboxOrigin::Hypothesis] {

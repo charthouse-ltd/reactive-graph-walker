@@ -2256,3 +2256,8 @@ mod affect_tests {
         assert_eq!(sm.active_goal_strength, 0.0);
     }
 }
+
+/// Explicit opt-in for features that change live behavior.
+pub(crate) fn opt_in(value: Option<&str>) -> bool {
+    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on"))
+}

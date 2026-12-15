@@ -122,6 +122,7 @@ impl EnergyView {
 pub const EDGE_QUEUE_CAPACITY: usize = 4096;
 
 pub struct Diverger {
+    brain: Arc<crate::api::BrainState>,
     /// Database pool for graph access
     pool: PgPool,
 
@@ -304,7 +305,40 @@ pub struct DivergerStats {
     pub hottest_nodes: Vec<(i32, f32)>,  // top 10 by energy
 }
 
+// A spontaneous tick has no action candidates or motor handle. Queue observation
+// backward-chains from the blocked seed to the failed prerequisites.
+fn spontaneous_thought_tick(
+    brain: &crate::api::BrainState,
+    model: &tokio::sync::Mutex<crate::core::SelfModel>,
+    graph: &crate::reasoning::ReasoningGraph,
+    target: i32,
+) {
+    use crate::goals::{self, ArbitrationDecision, GateSignals, Observation};
+    if !brain.goals_enabled() { return; }
+    let report = crate::reasoning::deduce(graph);
+    if report.error.is_some() || report.truncated || report.node(target).is_none() { return; }
+    let Ok(state) = model.try_lock() else { return };
+    if state.mode != crate::core::CognitiveMode::Autonomous { return; }
+    let questions = state.open_questions.clone();
+    let obs = Observation {
+        graph: Some(graph), report: Some(&report), targets: &[target],
+        energy: state.energy, friction: goals::friction_of(&state.wounds),
+        open_questions: &questions, ..Observation::idle(crate::core::now())
+    };
+    drop(state);
+    let signals = GateSignals::from_observation(&obs, None);
+    if let ArbitrationDecision::DeliberatePlan { .. } = goals::arbitrate(&signals, None, &Default::default())
+        && let Ok(mut queue) = brain.goals.try_lock()
+    {
+        queue.observe(&obs, &Default::default());
+    }
+}
+
 impl Diverger {
+    pub(crate) fn brain(&self) -> Arc<crate::api::BrainState> {
+        self.brain.clone()
+    }
+
     /// Create a new Diverger engine with shared self-model.
     pub fn new(pool: PgPool, self_model: std::sync::Arc<tokio::sync::Mutex<crate::core::SelfModel>>, motor_url: &str) -> Self {
         Self::with_energy_limit(pool, self_model, motor_url, crate::admission::Limits::default().energy_nodes)
@@ -325,6 +359,7 @@ impl Diverger {
 
         let config = DivergerConfig { max_energy_nodes, ..Default::default() };
         let diverger = Self {
+            brain: Arc::new(crate::api::BrainState::from_env()),
             pool,
             nodes: Arc::new(RwLock::new(HashMap::new())),
             emotion: Arc::new(RwLock::new(EmotionalState::default())),
@@ -378,6 +413,9 @@ impl Diverger {
         let feedback_tx_outer = self.edge_tx.downgrade();
         let motor_gate_outer = self.motor_gate.clone();
         let max_cascade_depth = config.max_cascade_depth;
+        let brain = self.brain();
+        let thought_slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let plasticity = crate::core::opt_in(std::env::var("RGW_SURPRISE_PLASTICITY_ENABLED").ok().as_deref());
 
         alive.store(true, Ordering::SeqCst);
 
@@ -601,6 +639,23 @@ impl Diverger {
                     cascade_count.fetch_add(1, Ordering::Relaxed);
                     walks_this_minute += 1;
 
+                    // Never queue a backlog or delay the walk for a graph read.
+                    if brain.goals_enabled() && let Ok(slot) = thought_slot.clone().try_acquire_owned() {
+                        let (pool, brain, model) = (pool.clone(), brain.clone(), self_model.clone());
+                        tokio::spawn(async move {
+                            let loaded = tokio::time::timeout(
+                                std::time::Duration::from_millis(100),
+                                crate::db::load_reasoning_graph_for_nodes(&pool, &crate::api::persona_key(), &[node_id], 1),
+                            ).await;
+                            if let Ok(Ok(local)) = loaded && !local.truncated {
+                                tokio::task::spawn_blocking(move || {
+                                    let _slot = slot;
+                                    spontaneous_thought_tick(&brain, &model, &local.graph, node_id);
+                                });
+                            }
+                        });
+                    }
+
                     let sm_walk = self_model.clone();
                     let motor_url = motor_url_outer.clone();
                     let motor_gate = motor_gate_outer.clone();
@@ -671,7 +726,7 @@ impl Diverger {
                             // scaled by how much of the walk was a surprise.
                             if !result.edges_traversed.is_empty() {
                                 let surprise = result.surprises as f32 / result.hops().max(1) as f32;
-                                let delta = crate::walker::three_factor_plasticity_delta(0.02, surprise, walked.plasticity_gate);
+                                let delta = reinforcement_delta(plasticity, surprise, walked.plasticity_gate);
                                 cache.strengthen_edges(&result.edges_traversed, delta);
                                 if let Err(error) = cache.flush().await {
                                     tracing::warn!(%error, "spontaneous reinforcement failed");
@@ -910,8 +965,54 @@ impl Diverger {
     }
 }
 
+fn reinforcement_delta(enabled: bool, surprise: f32, eligibility: f32) -> f32 {
+    const HEBBIAN_DELTA: f32 = 0.02;
+    if enabled {
+        crate::walker::three_factor_plasticity_delta(HEBBIAN_DELTA, surprise, eligibility)
+    } else {
+        HEBBIAN_DELTA
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spontaneous_thought_queues_a_blocked_goal_only_when_enabled() {
+        use crate::reasoning::{CausalEdge, CausalRelation, FactNode, NodeStatus, ReasoningGraph};
+        let brain = crate::api::BrainState::default();
+        let mut state = crate::core::SelfModel::new();
+        state.mode = crate::core::CognitiveMode::Autonomous;
+        let model = tokio::sync::Mutex::new(state);
+        let graph = ReasoningGraph {
+            nodes: vec![FactNode::new(1, "dependency", NodeStatus::ObservedFailed), FactNode::new(2, "target", NodeStatus::Unknown)],
+            edges: vec![CausalEdge { from: 2, relation: CausalRelation::Requires, to: 1 }],
+        };
+        let tick = || super::spontaneous_thought_tick(&brain, &model, &graph, 2);
+        tick();
+        assert!(brain.goals.lock().unwrap().top().is_none());
+        brain.goals_enabled.store(crate::goals::enabled_from_env_value(Some("true")), std::sync::atomic::Ordering::Release);
+        let busy = brain.goals.lock().unwrap();
+        tick();
+        assert!(busy.top().is_none());
+        drop(busy);
+        tick();
+        tick();
+        let queue = brain.goals.lock().unwrap();
+        assert_eq!(queue.goals().iter().filter(|goal| goal.proposal.kind ==
+            crate::goals::GoalKind::Unblock { target: 2, root_cause: 1 }).count(), 1);
+    }
+
+    #[test]
+    fn surprise_scaling_requires_opt_in() {
+        let delta = |flag, surprise| super::reinforcement_delta(crate::core::opt_in(flag), surprise, 1.0);
+        for off in [None, Some("off"), Some("false"), Some("0")] {
+            assert_eq!(delta(off, 0.0), 0.02);
+            assert_eq!(delta(off, 1.0), 0.02);
+        }
+        assert!(delta(Some("true"), 1.0) > 0.02);
+        assert!(delta(Some("1"), 0.0) < 0.02);
+    }
+
     #[test]
     fn energy_map_evicts_decayed_or_weakest_nodes_at_capacity() {
         let mut nodes = std::collections::HashMap::new();

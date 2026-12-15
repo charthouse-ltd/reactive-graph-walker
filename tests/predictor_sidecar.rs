@@ -368,7 +368,54 @@ async fn observed_decision_is_resolved_by_a_verified_callback() -> anyhow::Resul
 
     live_loop_through_the_router(&state, &pool, &engine).await?;
 
+    let mut model = SelfModel::new();
+    model.mode = rgw::core::CognitiveMode::Autonomous;
+    let report = rgw::dream::dream(&pool, &Arc::new(tokio::sync::Mutex::new(model)), &gate,
+        rgw::dream::DreamConfig { n_walks: 0, ..Default::default() }).await;
+    assert!(report.swr_replay_candidates > 0);
+    assert_eq!(report.edges_created, 0);
+    wake_through_router(&state, &pool).await?;
     server.abort();
+    Ok(())
+}
+
+async fn wake_through_router(state: &Arc<AppState>, pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    let before = memory_rows(pool).await?;
+    let proposal = json!({"source_id":A1,"target_id":A3,"edge_type":"association","weight":0.8,"emotional_charge":0.2});
+    let (status, staged) = post(state, "/edge", proposal.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{staged}");
+    assert_eq!(staged["awaiting_wake_validation"], true);
+    let mut weak = proposal.clone();
+    weak["edge_type"] = json!("weak");
+    weak["coherence"] = json!(0.1);
+    let (status, tool) = post(state, "/tools/execute", json!({"tool":"edge_create","params":weak})).await?;
+    assert_eq!(status, StatusCode::OK, "{tool}");
+    assert_eq!(tool["metadata"]["status"], "staged");
+    let key = db::predictor_graph_key(pool, &GraphScope::default()).await?;
+    db::update_sandbox(pool, "default", &key, |sandbox| {
+        sandbox.stage_edge(EdgeCandidate { origin: SandboxOrigin::Dream, source_node: A1, target_node: A3,
+            relation: DREAM_SHORTCUT_RELATION.into(), coherence: 0.9, prediction_error: None, ttl_secs: Some(1.0) }, 1.0)
+    }).await??;
+    let route = "/sandbox/validate";
+    let (status, preview) = post(state, route, json!({})).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["promoted_to_memory"], 0);
+    assert_eq!(preview["promotion"]["expired"], 1);
+    assert_eq!(db::load_sandbox(pool, "default", &key).await?.counts().staged, 3);
+    assert_eq!(memory_rows(pool).await?, before);
+    let commit = json!({"commit":true,"gate":{"min_coherence":0.0,"max_prediction_error":99.0}});
+    let (status, result) = post(state, route, commit.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["promoted_to_memory"], 1, "{result}");
+    assert_eq!(result["counts"]["promoted"], 1);
+    assert_eq!(result["counts"]["rejected"], 1);
+    assert_eq!(count(pool, "SELECT count(*) FROM rgw_world_sandbox_edges WHERE status='promoted' AND relation='association'").await?, 1);
+    assert_eq!(count(pool, "SELECT count(*) FROM memory_edges WHERE edge_type='association' AND abs(weight-0.8)<0.001 AND abs(emotional_charge-0.2)<0.001").await?, 1);
+    assert_eq!(count(pool, "SELECT count(*) FROM memory_edges WHERE edge_type IN ('weak','dream_insight')").await?, 0);
+    let after = memory_rows(pool).await?;
+    assert_eq!(post(state, route, commit).await?.1["promoted_to_memory"], 0);
+    assert_eq!(memory_rows(pool).await?, after);
     Ok(())
 }
 
@@ -1832,5 +1879,65 @@ async fn wake_validation_promotes_into_a_batch_and_never_into_the_memory_tables(
     // changed, and no dreamt edge exists in the permanent graph.
     assert_eq!(memory_rows(&pool).await?, memory);
     assert_eq!(count(&pool, "SELECT count(*) FROM memory_edges WHERE edge_type = 'dream_insight'").await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_rows_decay_without_deleting_lived_memory() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_soft_decay").await?;
+    let edges = count(&pool, "SELECT count(*) FROM memory_edges").await?;
+    let nodes = count(&pool, "SELECT count(*) FROM memory_vectors").await?;
+    sqlx::query("UPDATE memory_edges SET weight=0.08, last_traversed=NOW()-INTERVAL '2 days'").execute(&pool).await?;
+    sqlx::query("UPDATE memory_vectors SET importance=0.8, updated_at=NOW()-INTERVAL '8 days'").execute(&pool).await?;
+    assert!(edges > 0 && nodes > 0);
+    let model = Arc::new(tokio::sync::Mutex::new(SelfModel::new()));
+    let gate = MotorGate::new(MotorMode::Off);
+    let config = || rgw::dream::DreamConfig { n_walks: 0, ..Default::default() };
+    model.lock().await.mode = rgw::core::CognitiveMode::Compliant;
+    let before = memory_rows(&pool).await?;
+    let frozen = rgw::dream::dream(&pool, &model, &gate, config()).await;
+    assert_eq!((frozen.weights_downscaled, frozen.swr_replay_candidates), (0, 0));
+    assert_eq!(memory_rows(&pool).await?, before);
+    model.lock().await.mode = rgw::core::CognitiveMode::Autonomous;
+    let report = rgw::dream::dream(&pool, &model, &gate, config()).await;
+    assert_eq!(report.weights_downscaled, edges);
+    assert_eq!(count(&pool, "SELECT count(*) FROM memory_edges WHERE abs(weight-0.076)<0.00001").await?, edges);
+    assert_eq!(db::prune_edges(&pool, 0.5, 0.01).await?, (edges, 0));
+    assert_eq!(db::prune_edges(&pool, 0.5, 0.01).await?, (0, 0));
+    assert_eq!(db::prune_nodes(&pool, 0.1, 7).await?, nodes);
+    assert_eq!(count(&pool, "SELECT count(*) FROM memory_edges WHERE abs(weight-0.05)<0.00001").await?, edges);
+    assert_eq!(count(&pool, "SELECT count(*) FROM memory_vectors WHERE abs(importance-0.76)<0.00001").await?, nodes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wake_commit_rechecks_the_graph_and_serializes_retries() -> anyhow::Result<()> {
+    let pool = common::fixture::fixture_pool("jepa_wake_retry").await?;
+    let key = db::predictor_graph_key(&pool, &GraphScope::default()).await?;
+    let gate = PromotionGate::default();
+    db::update_sandbox(&pool, "default", &key, |sandbox| {
+        for (relation, target) in [("happened_before", A2), ("supersedes", A3), ("association", A3), ("missing", 99999)] {
+            sandbox.stage_edge(staged_edge(SandboxOrigin::Hypothesis, A1, relation, target, None), rgw::core::now())?;
+        }
+        Ok::<_, SandboxError>(())
+    }).await??;
+    let (preview, _) = db::wake_edges(&pool, "default", &key, None, &gate, false).await?;
+    assert_eq!((preview.edges.len(), preview.host_writes), (3, 0));
+    insert_edge(&pool, A2, A1, "happened_before").await?;
+    insert_edge(&pool, A3, A1, "supersedes").await?;
+    let commit = || db::wake_edges(&pool, "default", &key, None, &gate, true);
+    // Fail the verdict write after the host insert. Both must roll back.
+    sqlx::query("ALTER TABLE rgw_world_sandbox_edges ADD CONSTRAINT refuse_promoted CHECK (status <> 'promoted')")
+        .execute(&pool).await?;
+    assert!(commit().await.is_err());
+    assert_eq!(count(&pool, "SELECT count(*) FROM memory_edges WHERE edge_type='association'").await?, 0);
+    assert_eq!(db::load_sandbox(&pool, "default", &key).await?.counts().staged, 4);
+    sqlx::query("ALTER TABLE rgw_world_sandbox_edges DROP CONSTRAINT refuse_promoted").execute(&pool).await?;
+    let ((first, _), (second, _)) = tokio::try_join!(commit(), commit())?;
+    assert_eq!(first.host_writes + second.host_writes, 1);
+    let counts = db::load_sandbox(&pool, "default", &key).await?.counts();
+    assert_eq!((counts.promoted, counts.rejected), (1, 3));
+    assert_eq!(count(&pool, "SELECT count(*) FROM memory_edges WHERE edge_type='association'").await?, 1);
+    assert_eq!(count(&pool, "SELECT count(*) FROM memory_edges WHERE edge_type IN ('supersedes','happened_before')").await?, 2);
     Ok(())
 }

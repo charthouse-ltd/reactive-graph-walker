@@ -523,11 +523,27 @@ pub async fn degree_at_percentile(pool: &PgPool, pct: f64) -> Result<i64, sqlx::
     .await
 }
 
-/// Create a new edge between two nodes. Returns the edge ID.
-/// This is how the graph GROWS — new connections form from:
-/// - Walker discovering cross-domain similarity
-/// - Memory compression reinforcing patterns
-/// - Web content linking to existing knowledge
+/// Stage an untrusted proposal. Weight is independent of evidence, which
+/// must meet the wake gate before the proposal can be committed.
+pub async fn stage_proposed_edge(pool: &PgPool, source: i32, target: i32, relation: &str, weight: f32, charge: f32, coherence: f32, error: Option<f32>) -> Result<(i64, crate::sandbox::SandboxStatus), sqlx::Error> {
+    use crate::sandbox::{self, EdgeCandidate, SandboxOrigin};
+    if !sandbox::enabled_from_env_value(std::env::var("RGW_SANDBOX_ENABLED").ok().as_deref()) {
+        return Err(sqlx::Error::Protocol("sandbox disabled".into()));
+    }
+    let scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
+    let key = predictor_graph_key(pool, &scope).await?;
+    let candidate = EdgeCandidate {
+        origin: SandboxOrigin::Hypothesis, source_node: source, target_node: target,
+        relation: relation.trim().to_owned(), coherence, prediction_error: error, ttl_secs: None,
+    };
+    update_sandbox(pool, &sandbox::persona_key_from_env(), &key, |graph| {
+        let id = graph.stage_weighted_edge(candidate, crate::core::now(), weight, charge)?;
+        Ok((id, graph.edges().iter().find(|e| e.id == id).unwrap().status))
+    }).await?.map_err(sandbox_refused)
+}
+
+/// Trusted host ingestion only. Returns the edge ID.
+/// Requests, tools and dreams must stage candidates instead.
 pub async fn create_edge(
     pool: &PgPool,
     source_id: i32,
@@ -536,9 +552,7 @@ pub async fn create_edge(
     weight: f32,
     emotional_charge: f32,
 ) -> Result<i32, sqlx::Error> {
-    if crate::sandbox::enabled_from_env_value(std::env::var("RGW_SANDBOX_ENABLED").ok().as_deref())
-        && crate::sandbox::speculative_relation(edge_type)
-    {
+    if crate::sandbox::speculative_relation(edge_type) {
         return Err(sqlx::Error::Protocol("speculative edges require sandbox staging".into()));
     }
     if !(weight.is_finite() && emotional_charge.is_finite()) {
@@ -582,37 +596,42 @@ pub async fn create_edge(
     row.try_get("id")
 }
 
-/// Synaptic pruning: decay edges that haven't been traversed recently.
-/// Edges lose weight over time. Dead edges (weight ≤ 0.01) are deleted.
-/// This prevents the graph from becoming a dense hairball.
-pub async fn prune_edges(pool: &PgPool, decay_per_day: f32, min_weight: f32) -> Result<(i64, i64), sqlx::Error> {
-    let scope = GraphScope::from_env();
-    let source = scope.predicate("s", 3);
-    let target = scope.predicate("t", 3);
-    let endpoints = format!("e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}
-        AND e.edge_type NOT IN ('happened_before', 'co_occurred', 'verified_bridge')");
+/// Decay runs in the same ownership snapshot as the update. A deployment
+/// with multiple owners must explicitly select the graph to maintain.
+async fn decay_snapshot(pool: &PgPool) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, Option<String>, bool), sqlx::Error> {
+    let scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
     let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
+    sqlx::query("SET LOCAL lock_timeout = '1s'").execute(&mut *tx).await?;
+    let has_persona = check_graph_owner(&mut tx, &scope, true).await?;
+    Ok((tx, scope.persona, has_persona))
+}
+
+/// Returns (weights reduced, rows deleted). The latter is always zero.
+pub async fn prune_edges(pool: &PgPool, decay_per_day: f32, min_weight: f32) -> Result<(i64, i64), sqlx::Error> {
+    if !decay_per_day.is_finite() || decay_per_day <= 0.0 {
+        return Ok((0, 0));
+    }
+    let (mut tx, owner, has_persona) = decay_snapshot(pool).await?;
+    let scope = GraphScope::from_env();
+    let source = scope.visibility("s", 4, has_persona);
+    let target = scope.visibility("t", 4, has_persona);
+    let filter = if owner.is_some() { "s.persona = $3 AND t.persona = $3" } else { "$3::text IS NULL" };
     let decayed = sqlx::query(&format!(
-        "UPDATE memory_edges e SET weight = GREATEST($1, e.weight - $2)
+        "UPDATE memory_edges e SET weight = GREATEST($1::float8, e.weight * $2::float8)
          FROM memory_vectors s, memory_vectors t
-         WHERE {endpoints} AND e.last_traversed < timezone('UTC', now()) - INTERVAL '1 day' AND e.weight > $1"
-    )).bind(min_weight).bind(decay_per_day)
-        .bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
-        .execute(&mut *tx).await?.rows_affected() as i64;
-
-    let source = scope.predicate("s", 2);
-    let target = scope.predicate("t", 2);
-    let deleted = sqlx::query(&format!(
-        "DELETE FROM memory_edges e USING memory_vectors s, memory_vectors t
-         WHERE e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}
+         WHERE e.source_id = s.id AND e.target_id = t.id AND {source} AND {target} AND {filter}
            AND e.edge_type NOT IN ('happened_before', 'co_occurred', 'verified_bridge')
-           AND e.weight <= $1"
-    )).bind(min_weight)
-        .bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
-        .execute(&mut *tx).await?.rows_affected() as i64;
+           AND e.last_traversed < timezone('UTC', now()) - INTERVAL '1 day' AND e.weight > $1"
+    ))
+    .bind(min_weight.max(crate::dream::MIN_WEIGHT_FLOOR) as f64)
+    .bind(1.0 - decay_per_day.min(1.0) as f64)
+    .bind(owner)
+    .bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
+    .execute(&mut *tx).await?.rows_affected() as i64;
     tx.commit().await?;
-
-    Ok((decayed, deleted))
+    Ok((decayed, 0))
 }
 
 /// The host owns memory node content. Retained for source compatibility, but disabled.
@@ -711,9 +730,24 @@ pub async fn bump_node(
     Ok(())
 }
 
-/// Node content and retention are owned by the host.
-pub async fn prune_nodes(_pool: &PgPool, _min_importance: f32, _days_untouched: i32) -> Result<i64, sqlx::Error> {
-    Err(sqlx::Error::Protocol("memory node pruning is disabled; the host owns node content".into()))
+/// Reduce retrieval importance without changing content, timestamps or references.
+pub async fn prune_nodes(pool: &PgPool, min_importance: f32, days_untouched: i32) -> Result<i64, sqlx::Error> {
+    let (mut tx, owner, has_persona) = decay_snapshot(pool).await?;
+    let scope = GraphScope::from_env();
+    let visible = scope.visibility("v", 4, has_persona);
+    let filter = if owner.is_some() { "persona = $3" } else { "$3::text IS NULL" };
+    let decayed = sqlx::query(&format!(
+        "UPDATE memory_vectors v SET importance = GREATEST(0.05, importance * 0.95)
+         WHERE importance > 0.05 AND {visible} AND {filter} AND ((importance < $1::float8 AND access_count < 3)
+            OR (updated_at < NOW() - make_interval(days => $2) AND importance < 2.0))"
+    ))
+    .bind(min_importance as f64)
+    .bind(days_untouched.max(0))
+    .bind(owner)
+    .bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
+    .execute(&mut *tx).await?.rows_affected() as i64;
+    tx.commit().await?;
+    Ok(decayed)
 }
 
 /// Save self-model state to database (persistence across restarts)
@@ -1420,29 +1454,6 @@ pub(crate) async fn reinforce_wake_consensus(pool: &PgPool, ids: &[i32]) -> Resu
     tx.commit().await
 }
 
-pub(crate) async fn sleep_homeostasis(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let scope = GraphScope::from_env();
-    let source = scope.predicate("s", 1);
-    let target = scope.predicate("t", 1);
-    let mut tx = begin_graph_write(pool).await?;
-    let endpoints = format!("e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}");
-    let associative = "e.edge_type IN ('similar','reminds_of','dream_insight','analogous_to')
-                       AND COALESCE(e.last_traversed, e.created_at) < timezone('UTC', now()) - interval '7 days'";
-    sqlx::query(&format!(
-        "UPDATE memory_edges e SET weight = CASE
-           WHEN e.edge_type IN ('happened_before','co_occurred') THEN 0.25
-           ELSE e.weight * 0.985 END
-         FROM memory_vectors s, memory_vectors t WHERE {endpoints}
-         AND ((e.edge_type IN ('happened_before','co_occurred') AND e.weight < 0.25)
-              OR ({associative}))"
-    )).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).execute(&mut *tx).await?;
-    sqlx::query(&format!(
-        "DELETE FROM memory_edges e USING memory_vectors s, memory_vectors t
-         WHERE {endpoints} AND ({associative}) AND e.weight <= 0.05"
-    )).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).execute(&mut *tx).await?;
-    tx.commit().await
-}
-
 pub(crate) async fn dream_verification(pool: &PgPool, a: i32, b: i32) -> Result<Option<f32>, sqlx::Error> {
     let scope = GraphScope::from_env();
     let source = scope.predicate("s", 3);
@@ -1484,34 +1495,6 @@ pub(crate) async fn dream_verification(pool: &PgPool, a: i32, b: i32) -> Result<
         return Ok(None);
     }
     row.try_get("cosine")
-}
-
-pub(crate) async fn persist_dream_bridges(pool: &PgPool, pairs: &[(i32, i32)], limit: usize) -> Result<usize, sqlx::Error> {
-    if limit == 0 || pairs.is_empty() {
-        return Ok(0);
-    }
-    let scope = GraphScope::from_env();
-    let source = scope.predicate("s", 3);
-    let target = scope.predicate("t", 3);
-    let mut tx = begin_graph_write(pool).await?;
-    let mut inserted = 0;
-    for &(a, b) in pairs {
-        if inserted == limit {
-            break;
-        }
-        inserted += sqlx::query(&format!(
-            "INSERT INTO memory_edges (source_id,target_id,edge_type,weight,emotional_charge,traversal_count,last_traversed,created_at)
-             SELECT s.id,t.id,'analogous_to',0.22,0,0,timezone('UTC', now()),timezone('UTC', now())
-             FROM memory_vectors s, memory_vectors t
-             WHERE s.id = $1 AND t.id = $2 AND {source} AND {target}
-               AND NOT EXISTS (SELECT 1 FROM memory_edges WHERE edge_type IN ('contradicts','verified_bridge','analogous_to')
-                   AND ((source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1)))
-             ON CONFLICT DO NOTHING"
-        )).bind(a).bind(b).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
-            .execute(&mut *tx).await?.rows_affected() as usize;
-    }
-    tx.commit().await?;
-    Ok(inserted)
 }
 
 pub(crate) async fn wake_feedback_exists(pool: &PgPool, id: uuid::Uuid) -> Result<bool, sqlx::Error> {
@@ -1868,8 +1851,8 @@ async fn table_exists(pool: &PgPool, table: &str) -> Result<bool, sqlx::Error> {
 // ── Sandbox sidecar: staged dreams, counterfactuals and hypotheses ──
 // Two more RGW-owned tables, one row per staged entry, isolated by
 // (persona_key, graph_key). They exist so that speculation has somewhere to
-// be written that is not memory: nothing in this section reads or writes
-// `memory_vectors` or `memory_edges`. The tables are created by the first
+// be staged separately. Only a wake commit inserts lived edges.
+// The tables are created by the first
 // write and by nothing else; a read of a database that never staged anything
 // creates nothing.
 
@@ -1906,6 +1889,8 @@ CREATE TABLE IF NOT EXISTS rgw_world_sandbox_edges (
     status           TEXT NOT NULL DEFAULT 'staged',
     PRIMARY KEY (persona_key, graph_key, id)
 );
+ALTER TABLE rgw_world_sandbox_edges ADD COLUMN IF NOT EXISTS weight REAL NOT NULL DEFAULT 0.5,
+    ADD COLUMN IF NOT EXISTS emotional_charge REAL NOT NULL DEFAULT 0;
 ";
 
 /// Create the two sandbox tables if they are missing. Called by the first
@@ -1981,8 +1966,10 @@ async fn read_sandbox(conn: &mut sqlx::PgConnection, persona_key: &str, graph_ke
         });
     }
     let rows = sqlx::query(
-        "SELECT id, origin, epoch, source_node, target_node, relation, coherence, prediction_error, created_at_secs, expires_at_secs, status \
-         FROM rgw_world_sandbox_edges WHERE persona_key = $1 AND graph_key = $2 ORDER BY id LIMIT $3",
+        "SELECT id, origin, epoch, source_node, target_node, relation,
+                COALESCE((to_jsonb(e)->>'weight')::real, 0.5)::real AS weight,
+                COALESCE((to_jsonb(e)->>'emotional_charge')::real, 0)::real AS emotional_charge, coherence, prediction_error, created_at_secs, expires_at_secs, status \
+         FROM rgw_world_sandbox_edges e WHERE persona_key = $1 AND graph_key = $2 ORDER BY id LIMIT $3",
     )
     .bind(persona_key)
     .bind(graph_key)
@@ -1998,6 +1985,8 @@ async fn read_sandbox(conn: &mut sqlx::PgConnection, persona_key: &str, graph_ke
             source_node: row.try_get("source_node")?,
             target_node: row.try_get("target_node")?,
             relation: row.try_get("relation")?,
+            weight: row.try_get("weight")?,
+            emotional_charge: row.try_get("emotional_charge")?,
             coherence: row.try_get("coherence")?,
             prediction_error: row.try_get("prediction_error")?,
             created_at_secs: row.try_get("created_at_secs")?,
@@ -2030,10 +2019,7 @@ pub async fn load_sandbox(pool: &PgPool, persona_key: &str, graph_key: &str) -> 
 /// transaction under a lock on `(persona_key, graph_key)`: two writers never
 /// interleave, and a reader never sees half a change.
 ///
-/// This is the only writer of the sandbox tables. It writes those two tables
-/// and no other: staging, rejecting, promoting and pruning are all changes of
-/// sandbox rows. A promoted row is still only a sandbox row.
-///
+/// Staging changes sidecar rows only.
 /// Creates the tables on first use. When `change` leaves the sandbox as it
 /// was, nothing is written.
 pub async fn update_sandbox<T>(
@@ -2044,51 +2030,130 @@ pub async fn update_sandbox<T>(
 ) -> Result<T, sqlx::Error> {
     ensure_sandbox_schema(pool).await?;
     let mut tx = pool.begin().await?;
+    lock_sandbox(&mut tx, persona_key, graph_key).await?;
+    let mut sandbox = read_sandbox(&mut tx, persona_key, graph_key).await?;
+    let before = sandbox.clone();
+    let out = change(&mut sandbox);
+    if sandbox != before {
+        store_sandbox(&mut tx, persona_key, graph_key, &sandbox).await?;
+    }
+    tx.commit().await?;
+    Ok(out)
+}
+
+async fn lock_sandbox(tx: &mut sqlx::PgConnection, persona_key: &str, graph_key: &str) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('rgw_world_sandbox/' || $1 || '/' || $2)::bigint)")
         .bind(persona_key)
         .bind(graph_key)
         .execute(&mut *tx)
         .await?;
-    let mut sandbox = read_sandbox(&mut tx, persona_key, graph_key).await?;
-    let before = sandbox.clone();
-    let out = change(&mut sandbox);
-    if sandbox != before {
-        let encode = |error: serde_json::Error| sqlx::Error::Encode(Box::new(error));
-        let nodes = serde_json::to_string(sandbox.nodes()).map_err(encode)?;
-        let edges = serde_json::to_string(sandbox.edges()).map_err(encode)?;
-        for table in ["rgw_world_sandbox_nodes", "rgw_world_sandbox_edges"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE persona_key = $1 AND graph_key = $2")).bind(persona_key).bind(graph_key).execute(&mut *tx).await?;
+    Ok(())
+}
+
+async fn store_sandbox(tx: &mut sqlx::PgConnection, persona_key: &str, graph_key: &str, sandbox: &crate::sandbox::SandboxGraph) -> Result<(), sqlx::Error> {
+    let encode = |error: serde_json::Error| sqlx::Error::Encode(Box::new(error));
+    let nodes = serde_json::to_string(sandbox.nodes()).map_err(encode)?;
+    let edges = serde_json::to_string(sandbox.edges()).map_err(encode)?;
+    for table in ["rgw_world_sandbox_nodes", "rgw_world_sandbox_edges"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE persona_key = $1 AND graph_key = $2")).bind(persona_key).bind(graph_key).execute(&mut *tx).await?;
+    }
+    // The rows travel as one JSON document each; the column list is fixed here.
+    sqlx::query(
+        "INSERT INTO rgw_world_sandbox_nodes (persona_key, graph_key, id, origin, epoch, node_id, label, assumed_status, \
+            coherence, prediction_error, created_at_secs, expires_at_secs, status, slot) \
+         SELECT $1, $2, r.id, r.origin, r.epoch, r.node, r.label, r.assumed_status, \
+            r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status, row_number() OVER (ORDER BY r.id)::integer \
+         FROM jsonb_to_recordset($3::text::jsonb) AS r(id BIGINT, origin TEXT, epoch TEXT, node INT, label TEXT, assumed_status TEXT, \
+            coherence REAL, prediction_error REAL, created_at_secs DOUBLE PRECISION, expires_at_secs DOUBLE PRECISION, status TEXT)",
+    )
+    .bind(persona_key)
+    .bind(graph_key)
+    .bind(&nodes)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO rgw_world_sandbox_edges (persona_key, graph_key, id, origin, epoch, source_node, target_node, relation, weight, emotional_charge, \
+            coherence, prediction_error, created_at_secs, expires_at_secs, status, slot) \
+         SELECT $1, $2, r.id, r.origin, r.epoch, r.source_node, r.target_node, r.relation, r.weight, r.emotional_charge, \
+            r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status, row_number() OVER (ORDER BY r.id)::integer \
+         FROM jsonb_to_recordset($3::text::jsonb) AS r(id BIGINT, origin TEXT, epoch TEXT, source_node INT, target_node INT, relation TEXT, weight REAL, emotional_charge REAL, \
+            coherence REAL, prediction_error REAL, created_at_secs DOUBLE PRECISION, expires_at_secs DOUBLE PRECISION, status TEXT)",
+    )
+    .bind(persona_key)
+    .bind(graph_key)
+    .bind(&edges)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// A commit serializes with staging and freezes lived edges, endpoints and
+/// observed statuses until both the inserts and verdicts are durable.
+pub async fn wake_edges(
+    pool: &PgPool, persona: &str, key: &str, observed: Option<&[i32]>,
+    gate: &crate::sandbox::PromotionGate, commit: bool,
+) -> Result<(crate::sandbox::PromotionBatch, crate::sandbox::SandboxCounts), sqlx::Error> {
+    use crate::reasoning::{CausalRelation, MAX_REASONING_EDGES};
+    use crate::sandbox::{PromotionBatch, SandboxStatus};
+    if commit {
+        ensure_sandbox_schema(pool).await?;
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
+    if commit {
+        lock_sandbox(&mut tx, persona, key).await?;
+        sqlx::query("LOCK TABLE memory_vectors IN SHARE MODE").execute(&mut *tx).await?;
+        sqlx::query("LOCK TABLE memory_edges IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
+        if sqlx::query_scalar::<_, bool>("SELECT to_regclass('rgw_world_node_meta') IS NOT NULL").fetch_one(&mut *tx).await? {
+            sqlx::query("LOCK TABLE rgw_world_node_meta IN SHARE MODE").execute(&mut *tx).await?;
         }
-        // The rows travel as one JSON document each; the column list is fixed here.
-        sqlx::query(
-            "INSERT INTO rgw_world_sandbox_nodes (persona_key, graph_key, id, origin, epoch, node_id, label, assumed_status, \
-                coherence, prediction_error, created_at_secs, expires_at_secs, status, slot) \
-             SELECT $1, $2, r.id, r.origin, r.epoch, r.node, r.label, r.assumed_status, \
-                r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status, row_number() OVER (ORDER BY r.id)::integer \
-             FROM jsonb_to_recordset($3::text::jsonb) AS r(id BIGINT, origin TEXT, epoch TEXT, node INT, label TEXT, assumed_status TEXT, \
-                coherence REAL, prediction_error REAL, created_at_secs DOUBLE PRECISION, expires_at_secs DOUBLE PRECISION, status TEXT)",
-        )
-        .bind(persona_key)
-        .bind(graph_key)
-        .bind(&nodes)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO rgw_world_sandbox_edges (persona_key, graph_key, id, origin, epoch, source_node, target_node, relation, \
-                coherence, prediction_error, created_at_secs, expires_at_secs, status, slot) \
-             SELECT $1, $2, r.id, r.origin, r.epoch, r.source_node, r.target_node, r.relation, \
-                r.coherence, r.prediction_error, r.created_at_secs, r.expires_at_secs, r.status, row_number() OVER (ORDER BY r.id)::integer \
-             FROM jsonb_to_recordset($3::text::jsonb) AS r(id BIGINT, origin TEXT, epoch TEXT, source_node INT, target_node INT, relation TEXT, \
-                coherence REAL, prediction_error REAL, created_at_secs DOUBLE PRECISION, expires_at_secs DOUBLE PRECISION, status TEXT)",
-        )
-        .bind(persona_key)
-        .bind(graph_key)
-        .bind(&edges)
-        .execute(&mut *tx)
-        .await?;
+    } else {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
+        if sqlx::query_scalar::<_, bool>("SELECT to_regclass('rgw_world_sandbox_edges') IS NULL AND to_regclass('rgw_world_sandbox_nodes') IS NULL").fetch_one(&mut *tx).await? {
+            return Ok(Default::default());
+        }
+    }
+    let mut sandbox = read_sandbox(&mut tx, persona, key).await?;
+    let before = sandbox.clone();
+    let scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
+    let has_persona = check_graph_owner(&mut tx, &scope, true).await?;
+    // Include every causal component. A hop-limited walk could miss the
+    // far end of a cycle. Refuse an oversized graph instead of sampling.
+    let filter = if scope.persona.is_some() {
+        "AND EXISTS (SELECT 1 FROM memory_vectors WHERE id = e.source_id AND persona = $3)
+         AND EXISTS (SELECT 1 FROM memory_vectors WHERE id = e.target_id AND persona = $3)"
+    } else { "AND $3::text IS NULL" };
+    let causal: Vec<_> = CausalRelation::ALL.iter().map(|r| r.as_str()).collect();
+    let rows: Vec<(i32, i32)> = sqlx::query_as(&format!(
+        "SELECT source_id, target_id FROM memory_edges e WHERE lower(btrim(edge_type)) = ANY($1) {filter} LIMIT $2"
+    )).bind(causal).bind(MAX_REASONING_EDGES as i64 + 1).bind(&scope.persona).fetch_all(&mut *tx).await?;
+    let mut seeds: Vec<_> = rows.iter().flat_map(|&(a, b)| [a, b]).collect();
+    seeds.extend(sandbox.edges().iter().filter(|e| e.status == SandboxStatus::Staged && e.expires_at_secs > crate::core::now())
+        .flat_map(|e| [e.source_node, e.target_node]));
+    seeds.sort_unstable();
+    seeds.dedup();
+    let refused = PromotionBatch { refused: true, ..Default::default() };
+    if rows.len() > MAX_REASONING_EDGES || seeds.len() > MAX_REASONING_EDGES {
+        return Ok((refused, sandbox.counts()));
+    }
+    let lived = read_reasoning_graph(&mut tx, scope.persona, has_persona, persona, &seeds, 0).await?;
+    if lived.truncated || lived.graph.edges.len() != rows.len() {
+        return Ok((refused, sandbox.counts()));
+    }
+    let mut batch = sandbox.validate_lived_edges(&lived.graph, observed, gate, crate::core::now());
+    if commit && !batch.refused && before != sandbox {
+        for edge in &batch.edges {
+            batch.host_writes += sqlx::query(
+                "INSERT INTO memory_edges (source_id, target_id, edge_type, weight, emotional_charge, traversal_count, last_traversed, created_at)
+                 VALUES ($1, $2, $3, $4, $5, 0, NOW(), NOW())
+                 ON CONFLICT (source_id, target_id, edge_type) DO NOTHING"
+            ).bind(edge.source_node).bind(edge.target_node).bind(&edge.relation)
+                .bind(edge.weight).bind(edge.emotional_charge).execute(&mut *tx).await?.rows_affected() as u32;
+        }
+        store_sandbox(&mut tx, persona, key, &sandbox).await?;
     }
     tx.commit().await?;
-    Ok(out)
+    Ok((batch, sandbox.counts()))
 }
 
 /// The stored learning engine of this namespace and graph. `Ok(None)` when
@@ -2361,13 +2426,17 @@ pub async fn load_reasoning_graph_for_nodes(
     seed_node_ids: &[i32],
     max_hops: u32,
 ) -> Result<LoadedReasoningGraph, sqlx::Error> {
+    let (mut tx, owner, has_persona) = live_graph_snapshot(pool).await?;
+    read_reasoning_graph(&mut tx, owner, has_persona, persona_key, seed_node_ids, max_hops).await
+}
+
+async fn read_reasoning_graph(tx: &mut sqlx::PgConnection, owner: Option<String>, has_persona: bool, persona_key: &str, seed_node_ids: &[i32], max_hops: u32) -> Result<LoadedReasoningGraph, sqlx::Error> {
     use crate::reasoning::{CausalEdge, CausalRelation, FactNode, MAX_NODE_LABEL_CHARS, MAX_REASONING_EDGES, MAX_REASONING_NODES, NodeStatus, ReasoningGraph};
     use std::collections::BTreeSet;
 
     if seed_node_ids.len() > MAX_REASONING_EDGES {
         return Err(sqlx::Error::Protocol("too many reasoning seeds".into()));
     }
-    let (mut tx, owner, has_persona) = live_graph_snapshot(pool).await?;
     let visibility = GraphScope::from_env();
     let visible = visibility.visibility("v", 4, has_persona);
     let filter = if owner.is_some() { "v.persona = $3" } else { "$3::text IS NULL" };
