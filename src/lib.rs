@@ -27,3 +27,5 @@ pub mod seeding;
 pub mod evalkit;
 pub mod predictor;
 pub mod expression;
+pub mod reasoning;
+pub mod learning;

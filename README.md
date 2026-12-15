@@ -63,6 +63,12 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | POST | `/expression/preview` | admin | Expression frame, grounded fact packet, selected utterance, prosody and music parameters; no side effects |
 | POST | `/expression/render` | admin | Renders an approved expression under a correlation ID; 403 for unapproved or out-of-scope content |
 | POST | `/speak` | admin | Local TTS through `RGW_TTS_ENGINE`; 503 while disabled (the default) |
+| POST | `/reasoning/evaluate` | admin | Deduction over a caller-supplied typed fact graph, with proof chains; 400 beyond 256 nodes or 1024 edges; no side effects |
+| POST | `/reasoning/plan` | admin | Deduces, prunes illegal actions with their proofs, ranks legal action sequences toward a goal latent; no side effects |
+| POST | `/learning/feedback` | admin | Records an attributed expression outcome; scores the prediction before updating; self-generated origins are quarantined |
+| POST | `/learning/teach` | admin | Teaches a scoped label; 403 unless the origin is a listener or an explicit correction; 409 when a meaning would be replaced without one |
+| POST | `/learning/resolve` | admin | Looks up a taught label, or a phrase mentioning one, in a listener scope; 404 when nothing matches; no side effects |
+| GET | `/learning/stats` | read | External and self-generated observation counts, prequential prediction error against baselines, preference acceptance, vocabulary size |
 
 Only the existing OpenAI routes have a `/v1` prefix; general `/v1` aliases are not implemented.
 
@@ -163,7 +169,9 @@ The learning receipt is committed before reflection, while self-state retains it
 | `RGW_REASONER_COMPLEXITY` | `0.85` | Reasoner routing threshold |
 | `RGW_TTS_ENGINE` | `disabled` | `apple` (macOS `say`), `wav_tone` (deterministic tone contour for offline tests) or `disabled` |
 | `RGW_TTS_VOICE` | system default | Voice name for the `apple` engine |
-| `RGW_STT_ENGINE` | `disabled` | Reserved; no speech-to-text backend is implemented |
+| `RGW_STT_ENGINE` | `disabled` | `whisper_cpp` (the whisper.cpp CLI, MIT) or `disabled` |
+| `RGW_WHISPER_BIN` | unset | Absolute path of the whisper.cpp CLI; `whisper_cpp` fails closed without it |
+| `RGW_WHISPER_MODEL` | unset | Absolute path of a local whisper.cpp model file; never downloaded |
 | `RGW_SPEECH_SAMPLE_RATE` | `24000` | Speech WAV sample rate, clamped to 8000..48000 |
 | `RUST_LOG` | `info` | Logging filter |
 
@@ -252,13 +260,44 @@ Expression is deterministic and local. No LLM, no generative audio model and no 
 
 Rendering returns a `correlation_id` and, on request, base64 MIDI or WAV (`"audio": "midi"|"wav"`) and spoken audio (`"speak": true`). Neither endpoint writes to the database, learns, or changes affect. Both report `resources` (`compute_us`, `midi_bytes`, `wav_bytes`, `llm_calls`, the last always 0). `compute_us` is wall-clock microseconds elapsed in the handler, including any waiting and the TTS backend; it is not CPU time and excludes serializing the response.
 
-**TTS.** `POST /speak` accepts `text` (up to 2000 characters) and optional `prosody` (`rate_wpm`, `pitch_shift`, `pause_ms`, `intensity`) and returns `audio/wav`. The `apple` engine applies rate and voice only; `say` and its voices are Apple system components under Apple's terms. The `wav_tone` engine is a tone contour for tests, not intelligible speech. There is no speech-to-text.
+**TTS.** `POST /speak` accepts `text` (up to 2000 characters) and optional `prosody` (`rate_wpm`, `pitch_shift`, `pause_ms`, `intensity`) and returns `audio/wav`. The `apple` engine applies rate and voice only; `say` and its voices are Apple system components under Apple's terms. The `wav_tone` engine is a tone contour for tests, not intelligible speech.
+
+**STT.** `speech::listen` transcribes WAV audio (up to five minutes at 16 kHz) with the whisper.cpp command-line tool when `RGW_STT_ENGINE=whisper_cpp` and both `RGW_WHISPER_BIN` and `RGW_WHISPER_MODEL` name existing files by absolute path. The tool is run directly (no shell) in a private temporary directory that is removed on success, failure, timeout and cancellation, with a 60 s limit and at most 8 KiB of transcript read back. Neither the binary nor a model is bundled or downloaded, and no HTTP route exposes transcription yet. The tests use a stub script; the real tool has not been exercised by them.
 
 ```bash
 cargo run --locked --example expression_demo
 ```
 
 The demo runs a five-step trajectory offline and writes `/tmp/rgw_expression_demo.mid` and `/tmp/rgw_expression_demo.wav`.
+
+## Reasoning and learning without a language model
+
+Both are local, deterministic and bounded, and neither reads or writes the database. With `RGW_JEPA_MODE=off` (the default) nothing here changes: the routes work on what the request carries.
+
+**Deduction.** `POST /reasoning/evaluate` takes `nodes` (`id`, `label`, `status`: `observed_active`, `observed_failed`, `resolved`, `unknown`) and `edges` (`from`, `relation`, `to`; relations `requires`, `causes`, `blocks`, `supersedes`, `contradicts`, `supports`, `happened_before`). At most 256 nodes and 1024 edges; self-edges, duplicate ids and edges to missing nodes are refused with 400 before evaluation. The report lists, per deduced fact, the proof chain of nodes and edges it rests on:
+
+- a node is `blocked` when something it requires was observed failed or is itself blocked, or when an observed-active node blocks it;
+- a node is an `expected_hypothesis` when an observed-active node causes it and it is still unknown. It stays unobserved, and a hypothesis causes nothing further;
+- a node is `superseded` when another supersedes it, transitively. A superseded node is stale: it blocks, fails and causes nothing;
+- a contradiction neither side of which is superseded, and any cycle of `happened_before` or `supersedes`, is a conflict with intent `clarify` and a question built from the labels verbatim.
+
+`supports` is accepted and fires no rule. Chains are at most 64 hops deep; a longer one is cut and the report says `truncated`. A conflict's question is not approved speech: it becomes an utterance only once the caller approves it for a listener scope, as with any other utterance.
+
+**Planning.** `POST /reasoning/plan` takes the same graph plus `state` and `goal` (32 numbers each) and up to 64 `actions` (`action_id`, `delta`, `requires`, `forbidden`, `approved`, optional `utility`). Legality is decided first, from the deduction alone: an unapproved action, one requiring a failed or blocked node, one forbidden by an observed-active node, or one naming a node the graph lacks is pruned and returned with its reason and proof. The rest are searched with a beam (width up to 8, sequences of up to 3 distinct actions, `horizon` and `beam_width` to narrow) and ranked by reduction of the L2 distance to the goal plus `utility_weight` (default 0.25) times the summed utilities, each clamped to -1..=1. Ties go to the shorter sequence, then to the lower `action_id`s. `best` is absent when no legal sequence scores above doing nothing; `assumptions` lists prerequisites the plan relies on whose status is unknown or superseded. Nothing is executed.
+
+**Learning.** `POST /learning/feedback` records what followed an expression: `correlation_id`, `origin`, `expression_id`, `action_features` (up to 8), optional `state`, `previous_state` and `observed_embedding` (32 numbers each), `objective` (`listener_response` or `internal_state`), optional `feedback` (`accept`, `reject`, `correct`, `repeat`, `slower`, `faster`, `calmer`, `continue`, `stop`), `listener_scope` and `context`. Three learners are kept apart:
+
+- an action-conditioned linear predictor per objective, updated online with a normalised, norm-clipped ridge step. It is scored before it is updated, against persistence and the per-expression mean displacement, and those prequential scores are what `/learning/stats` reports;
+- a per-context preference estimate over expressions, moved only by explicit feedback. Absent feedback is counted as missing evidence and changes nothing. Preference never touches a graph edge or a factual memory;
+- a vocabulary of labels taught per listener scope (`/learning/teach`, `/learning/resolve`), each with its origin and revision history. A meaning is replaced only by an `explicit_correction`.
+
+The origin decides what may be learned. `external_listener`, `explicit_correction` and `external_sensor` update prediction and preference; only the first two may teach vocabulary. `self_rendered`, `self_heard` and `internal_replay` are answered with 200 and `quarantined`: they are counted, may be scored read-only as a diagnostic, and change no weight, preference, word or external metric. Outcomes of an older projection revision are not scored; a newer revision resets the predictor. All of this state is in memory, bounded (64 preference contexts of 64 expressions, 1024 labels, 256 tracked expressions) and lost on restart. It is not yet connected to the predictor sidecar's transition ledger, and the predictor's output drives no decision in the server.
+
+```bash
+cargo run --release --locked --example reasoning_learning_demo
+```
+
+The demo prints proof chains and a pruned plan, teaches and resolves vocabulary, shows that 3000 self-generated outcomes leave external learning bit-for-bit unchanged, and runs four arms (affect only; plus trajectory rules; plus learned preference; plus the action-conditioned predictor) prequentially over one recorded sequence. Its listener is synthetic and built with a state-dependent taste, so the arm comparison demonstrates the mechanism and the evaluation protocol, not an effect on real listeners.
 
 ## License
 

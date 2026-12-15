@@ -23,6 +23,7 @@ fn state(pool: sqlx::PgPool, ollama_url: &str) -> Arc<AppState> {
         expression_model: "test-model".into(),
         julian_url: String::new(),
         provider: None,
+        learning: Default::default(),
     })
 }
 

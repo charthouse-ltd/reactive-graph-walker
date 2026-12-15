@@ -34,6 +34,8 @@ mod tension;
 mod seeding;
 mod predictor;
 mod expression;
+mod reasoning;
+mod learning;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;

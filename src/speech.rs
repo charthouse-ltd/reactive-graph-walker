@@ -9,7 +9,12 @@
 //!   - `wav_tone`: a deterministic pure-Rust prosody contour (one tone per
 //!     word). Not intelligible speech; for headless and offline testing.
 //!
-//! There is no working STT yet: `whisper` reports that it is unimplemented.
+//! STT is local as well, selected by `RGW_STT_ENGINE`:
+//!   - `disabled` (default): fails closed
+//!   - `whisper_cpp`: the whisper.cpp command-line tool (MIT), given as an
+//!     absolute path in `RGW_WHISPER_BIN`, with a local model file in
+//!     `RGW_WHISPER_MODEL`. Nothing is downloaded; without both it fails closed.
+//!   - `whisper`: reserved, reports that it is unimplemented.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,9 +28,15 @@ const DEFAULT_SAMPLE_RATE: u32 = 24_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeechConfig {
     pub tts_engine: String,      // "apple", "wav_tone", "disabled"
-    pub stt_engine: String,      // "whisper", "disabled"
+    pub stt_engine: String,      // "whisper_cpp", "disabled"
     pub voice_id: String,        // Voice to use; empty selects the backend's default
     pub sample_rate: u32,        // Audio sample rate
+    /// Absolute path of the whisper.cpp CLI; empty leaves `whisper_cpp` closed.
+    #[serde(default)]
+    pub whisper_bin: String,
+    /// Absolute path of a local whisper.cpp model file.
+    #[serde(default)]
+    pub whisper_model: String,
 }
 
 impl Default for SpeechConfig {
@@ -35,13 +46,16 @@ impl Default for SpeechConfig {
             stt_engine: "disabled".into(),
             voice_id: String::new(),
             sample_rate: DEFAULT_SAMPLE_RATE,
+            whisper_bin: String::new(),
+            whisper_model: String::new(),
         }
     }
 }
 
 impl SpeechConfig {
-    /// `RGW_TTS_ENGINE`, `RGW_TTS_VOICE`, `RGW_STT_ENGINE` and
-    /// `RGW_SPEECH_SAMPLE_RATE`. Anything unset stays at the disabled default.
+    /// `RGW_TTS_ENGINE`, `RGW_TTS_VOICE`, `RGW_STT_ENGINE`, `RGW_WHISPER_BIN`,
+    /// `RGW_WHISPER_MODEL` and `RGW_SPEECH_SAMPLE_RATE`. Anything unset stays
+    /// at the disabled default.
     pub fn from_env() -> Self {
         Self::parse(|name| std::env::var(name).ok())
     }
@@ -57,6 +71,8 @@ impl SpeechConfig {
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(DEFAULT_SAMPLE_RATE)
                 .clamp(crate::music::MIN_SAMPLE_RATE, crate::music::MAX_SAMPLE_RATE),
+            whisper_bin: value("RGW_WHISPER_BIN").unwrap_or_default(),
+            whisper_model: value("RGW_WHISPER_MODEL").unwrap_or_default(),
         }
     }
 }
@@ -77,9 +93,13 @@ pub async fn speak(text: &str, config: &SpeechConfig, prosody: Option<&ProsodyCo
     }
 }
 
-/// Speech-to-text: convert audio bytes to text.
+/// Speech-to-text: convert WAV bytes to text. A transcript says what was
+/// heard, not who said it: attributing it to a listener (and not to the
+/// system's own playback) is the caller's job, through an
+/// `ObservationOrigin`, before anything is learned from it.
 pub async fn listen(audio: &[u8], config: &SpeechConfig) -> Result<String, String> {
     match config.stt_engine.as_str() {
+        "whisper_cpp" => listen_whisper_cpp(audio, config, STT_TIMEOUT).await,
         "whisper" => listen_whisper(audio).await,
         "disabled" => Err("STT disabled".into()),
         other => Err(format!("Unknown STT engine: {}", other)),
@@ -192,7 +212,90 @@ fn speak_tone(text: &str, config: &SpeechConfig, prosody: &ProsodyControls) -> V
     crate::music::render_wav(&contour, config.sample_rate)
 }
 
-/// Whisper STT (placeholder — needs whisper.cpp integration)
+/// Longest a transcription may run.
+const STT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Largest audio accepted for transcription: five minutes of 16 kHz 16-bit mono.
+pub const MAX_STT_AUDIO_BYTES: usize = 2 * 16_000 * 300 + 4096;
+/// Largest transcript read back from the backend.
+pub const MAX_STT_TEXT_BYTES: u64 = 8 * 1024;
+
+/// An operator-supplied path the STT backend may use: absolute (so it can
+/// never be read as a flag or looked up on `PATH`) and an existing file.
+fn local_file(path: &str, name: &str) -> Result<std::path::PathBuf, String> {
+    if path.is_empty() {
+        return Err(format!("{name} is not set"));
+    }
+    let path = std::path::PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(format!("{name} must be an absolute path"));
+    }
+    if !path.is_file() {
+        return Err(format!("{name} does not name a file"));
+    }
+    Ok(path)
+}
+
+/// Arguments for the whisper.cpp CLI: model, input file, no timestamps and
+/// nothing printed but the transcript. Every value is a path chosen by the
+/// operator or by this process; nothing from a request becomes an argument.
+fn whisper_cpp_args(model: &std::path::Path, input: &std::path::Path) -> Vec<std::ffi::OsString> {
+    vec!["-m".into(), model.into(), "-f".into(), input.into(), "-nt".into(), "-np".into()]
+}
+
+/// Run a backend that prints text, within `timeout`, reading at most
+/// [`MAX_STT_TEXT_BYTES`] of it. The process is killed when the time is up,
+/// when it prints more than that, or when the caller goes away.
+async fn text_output(mut command: tokio::process::Command, timeout: std::time::Duration) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+    let name = command.as_std().get_program().to_string_lossy().into_owned();
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|e| format!("{name} command failed: {e}"))?;
+    let stdout = child.stdout.take().ok_or_else(|| format!("{name} command has no output"))?;
+    let run = async {
+        let mut text = Vec::new();
+        stdout.take(MAX_STT_TEXT_BYTES + 1).read_to_end(&mut text).await.map_err(|e| format!("Failed to read transcript: {e}"))?;
+        if text.len() as u64 > MAX_STT_TEXT_BYTES {
+            return Err(format!("transcript exceeds the {MAX_STT_TEXT_BYTES} byte limit"));
+        }
+        match child.wait().await {
+            Err(e) => Err(format!("{name} command failed: {e}")),
+            Ok(status) if !status.success() => Err(format!("{name} command returned non-zero")),
+            Ok(_) => Ok(String::from_utf8_lossy(&text).trim().to_string()),
+        }
+    };
+    // Dropping `run` on timeout or on an oversized transcript drops the
+    // child, and kill_on_drop ends the process.
+    match tokio::time::timeout(timeout, run).await {
+        Err(_) => Err(format!("{name} command timed out after {} s", timeout.as_secs())),
+        Ok(result) => result,
+    }
+}
+
+/// whisper.cpp through its command-line tool. The audio is written to a
+/// private temporary directory that is removed however the call ends; the
+/// tool is run directly, never through a shell.
+async fn listen_whisper_cpp(audio: &[u8], config: &SpeechConfig, timeout: std::time::Duration) -> Result<String, String> {
+    if audio.is_empty() || audio.len() > MAX_STT_AUDIO_BYTES {
+        return Err(format!("audio must be 1..={MAX_STT_AUDIO_BYTES} bytes"));
+    }
+    if audio.len() < crate::music::WAV_HEADER_BYTES || &audio[0..4] != b"RIFF" || &audio[8..12] != b"WAVE" {
+        return Err("audio must be a WAV file".into());
+    }
+    let bin = local_file(&config.whisper_bin, "RGW_WHISPER_BIN")?;
+    let model = local_file(&config.whisper_model, "RGW_WHISPER_MODEL")?;
+    let dir = audio_temp_dir()?;
+    let input = dir.0.join("input.wav");
+    tokio::fs::write(&input, audio).await.map_err(|e| format!("Failed to write audio: {e}"))?;
+    let mut command = tokio::process::Command::new(bin);
+    command.args(whisper_cpp_args(&model, &input)).current_dir(&dir.0);
+    text_output(command, timeout).await
+}
+
+/// Whisper STT (placeholder — use the `whisper_cpp` engine)
 async fn listen_whisper(_audio: &[u8]) -> Result<String, String> {
     Err("Whisper STT not yet implemented — needs whisper.cpp integration".into())
 }
@@ -288,6 +391,126 @@ mod tests {
         };
         assert!(tokio::time::timeout(std::time::Duration::from_millis(300), cancelled).await.is_err());
         assert!(!path.exists(), "removed on cancellation");
+    }
+
+    /// A stand-in for the whisper.cpp CLI: a shell script in a directory of
+    /// its own, removed with it.
+    #[cfg(unix)]
+    fn whisper_stub(script: &str) -> (AudioTempDir, SpeechConfig) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = audio_temp_dir().unwrap();
+        let (bin, model) = (dir.0.join("whisper-cli"), dir.0.join("ggml-stub.bin"));
+        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&model, b"stub").unwrap();
+        let stub = SpeechConfig {
+            stt_engine: "whisper_cpp".into(),
+            whisper_bin: bin.to_string_lossy().into_owned(),
+            whisper_model: model.to_string_lossy().into_owned(),
+            ..SpeechConfig::default()
+        };
+        (dir, stub)
+    }
+
+    fn silent_wav() -> Vec<u8> {
+        crate::music::render_wav(&Composition::new(120), 8000)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whisper_cpp_transcribes_through_a_stub_and_always_cleans_up() {
+        // The stub records its arguments and working directory beside
+        // itself, checks that its input is the WAV it was given, and prints
+        // a transcript padded with whitespace.
+        let (dir, stub) = whisper_stub(
+            r#"here=$(dirname "$0")
+printf '%s\n' "$@" > "$here/args"
+pwd -P > "$here/cwd"
+head -c 4 "$4" | grep -q RIFF || exit 9
+printf '  Play aurora.\n\n'"#,
+        );
+        let audio = silent_wav();
+        assert_eq!(listen(&audio, &stub).await.as_deref(), Ok("Play aurora."));
+
+        let args = std::fs::read_to_string(dir.0.join("args")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(args.len(), 6, "{args:?}");
+        assert_eq!((args[0], args[1], args[2], args[4], args[5]), ("-m", stub.whisper_model.as_str(), "-f", "-nt", "-np"));
+        let input = std::path::Path::new(args[3]);
+        assert!(input.is_absolute() && input.ends_with("input.wav"));
+        let run_dir = input.parent().unwrap();
+        assert_ne!(run_dir, dir.0, "the audio gets a private directory of its own");
+        assert!(!run_dir.exists() && !input.exists(), "removed after success");
+
+        // Failure and timeout: an error, and the directory is gone again.
+        let cwd = |dir: &AudioTempDir| std::path::PathBuf::from(std::fs::read_to_string(dir.0.join("cwd")).unwrap().trim());
+        let (dir, failing) = whisper_stub("pwd -P > \"$(dirname \"$0\")/cwd\"\necho partial\nexit 3");
+        assert!(listen(&audio, &failing).await.unwrap_err().contains("non-zero"));
+        assert!(!cwd(&dir).exists(), "removed after failure");
+        let (dir, hanging) = whisper_stub("pwd -P > \"$(dirname \"$0\")/cwd\"\nsleep 30");
+        let started = std::time::Instant::now();
+        let timed_out = listen_whisper_cpp(&audio, &hanging, std::time::Duration::from_millis(500)).await;
+        assert!(timed_out.unwrap_err().contains("timed out") && started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(!cwd(&dir).exists(), "removed after timeout");
+
+        // A backend that never stops talking is cut off at the limit.
+        let (_dir, flooding) = whisper_stub("while :; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; done");
+        assert!(listen(&audio, &flooding).await.unwrap_err().contains("byte limit"));
+    }
+
+    #[tokio::test]
+    async fn whisper_cpp_fails_closed_without_a_binary_a_model_or_valid_audio() {
+        let audio = silent_wav();
+        let engine = |bin: &str, model: &str| SpeechConfig {
+            stt_engine: "whisper_cpp".into(),
+            whisper_bin: bin.into(),
+            whisper_model: model.into(),
+            ..SpeechConfig::default()
+        };
+        // Selected by name alone: both paths are still required.
+        let unset = config(&[("RGW_STT_ENGINE", "whisper_cpp")]);
+        assert_eq!((unset.whisper_bin.as_str(), unset.whisper_model.as_str()), ("", ""));
+        assert_eq!(listen(&audio, &unset).await.unwrap_err(), "RGW_WHISPER_BIN is not set");
+        let from_env = config(&[
+            ("RGW_STT_ENGINE", " Whisper_CPP "),
+            ("RGW_WHISPER_BIN", " /opt/whisper-cli "),
+            ("RGW_WHISPER_MODEL", "/opt/ggml-base.bin"),
+        ]);
+        assert_eq!(
+            (from_env.stt_engine.as_str(), from_env.whisper_bin.as_str(), from_env.whisper_model.as_str()),
+            ("whisper_cpp", "/opt/whisper-cli", "/opt/ggml-base.bin")
+        );
+        // Paths alone select nothing.
+        assert_eq!(listen(&audio, &SpeechConfig { whisper_bin: "/bin/sh".into(), ..SpeechConfig::default() }).await.unwrap_err(), "STT disabled");
+
+        // A real file stands for whichever path is not under test.
+        let dir = audio_temp_dir().unwrap();
+        let file = dir.0.join("present");
+        std::fs::write(&file, b"x").unwrap();
+        let present = file.to_string_lossy().into_owned();
+        let missing = dir.0.join("missing").to_string_lossy().into_owned();
+        let directory = dir.0.to_string_lossy().into_owned();
+        for (bin, model, expected) in [
+            (present.as_str(), "", "RGW_WHISPER_MODEL is not set"),
+            (present.as_str(), missing.as_str(), "RGW_WHISPER_MODEL does not name a file"),
+            (missing.as_str(), present.as_str(), "RGW_WHISPER_BIN does not name a file"),
+            // Relative names are refused: no PATH lookup, and never a flag.
+            ("whisper-cli", present.as_str(), "RGW_WHISPER_BIN must be an absolute path"),
+            (present.as_str(), "--model=x", "RGW_WHISPER_MODEL must be an absolute path"),
+            (present.as_str(), directory.as_str(), "RGW_WHISPER_MODEL does not name a file"),
+        ] {
+            assert_eq!(listen(&audio, &engine(bin, model)).await.unwrap_err(), expected);
+        }
+
+        // Audio is bounded and must be WAV, before any path is looked at.
+        let unchecked = engine("", "");
+        assert!(listen(&[], &unchecked).await.unwrap_err().contains("bytes"));
+        assert!(listen(&vec![0u8; MAX_STT_AUDIO_BYTES + 1], &unchecked).await.unwrap_err().contains("bytes"));
+        assert_eq!(listen(&[b'x'; 64], &unchecked).await.unwrap_err(), "audio must be a WAV file");
+        assert_eq!(listen(b"RIFF", &unchecked).await.unwrap_err(), "audio must be a WAV file");
+
+        let args = whisper_cpp_args(std::path::Path::new("/models/ggml-base.bin"), std::path::Path::new("/tmp/run/input.wav"));
+        assert_eq!(args, ["-m", "/models/ggml-base.bin", "-f", "/tmp/run/input.wav", "-nt", "-np"]);
     }
 
     #[test]

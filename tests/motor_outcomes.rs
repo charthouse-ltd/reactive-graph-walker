@@ -46,6 +46,7 @@ async fn state(pool: sqlx::PgPool) -> Arc<AppState> {
         expression_model: String::new(),
         julian_url: String::new(),
         provider: None,
+        learning: Default::default(),
     })
 }
 

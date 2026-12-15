@@ -36,6 +36,9 @@ pub struct AppState {
     pub provider: Option<crate::provider::Provider>,
     /// The single gate for outbound motor actions (RGW_MOTOR_MODE).
     pub motor_gate: Arc<crate::motor::MotorGate>,
+    /// Online learning from attributed outcomes: bounded, in memory, lost on
+    /// restart, and never written to a table or a graph edge.
+    pub learning: Arc<std::sync::Mutex<crate::learning::LearningEngine>>,
 }
 
 /// Walk request (matches Python WalkRequest)
@@ -165,6 +168,7 @@ pub async fn serve(
         julian_url: julian_url.to_string(),
         provider,
         motor_gate: motor_gate.clone(),
+        learning: Default::default(),
     });
 
     // RGW_API_KEY is validated in main() before startup (refuse to start without
@@ -1154,6 +1158,191 @@ async fn expression_render_endpoint(
     Ok((StatusCode::OK, Json(response)))
 }
 
+// ── Reasoning and learning ─────────────────────────────────────────────────
+
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+fn api_error(status: StatusCode, error: impl std::fmt::Display + Serialize) -> ApiError {
+    (status, Json(serde_json::json!({ "error": error.to_string(), "reason": error })))
+}
+
+/// Never held across an await. A panic while it was held leaves bounded,
+/// finite state behind, so a poisoned lock is still usable.
+fn learning(state: &AppState) -> std::sync::MutexGuard<'_, crate::learning::LearningEngine> {
+    state.learning.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// POST /reasoning/evaluate — deduce over a typed graph of facts. The graph
+/// comes with the request and is bounded before anything is evaluated (400).
+/// No side effects: no database, no learning, no affect.
+async fn reasoning_evaluate_endpoint(
+    Json(graph): Json<crate::reasoning::ReasoningGraph>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let started = Instant::now();
+    graph.validate().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let report = crate::reasoning::evaluate_graph(&graph);
+    Ok(Json(serde_json::json!({
+        "report": report,
+        "resources": crate::expression::ResourceMetrics::since(started, 0, 0),
+    })))
+}
+
+#[derive(Deserialize)]
+struct PlanRequest {
+    #[serde(default)]
+    nodes: Vec<crate::reasoning::FactNode>,
+    #[serde(default)]
+    edges: Vec<crate::reasoning::CausalEdge>,
+    /// Current latent state and the state to move toward.
+    state: crate::predictor::Latent,
+    goal: crate::predictor::Latent,
+    #[serde(default)]
+    actions: Vec<crate::reasoning::PlanAction>,
+    #[serde(default)]
+    horizon: Option<usize>,
+    #[serde(default)]
+    beam_width: Option<usize>,
+    #[serde(default)]
+    utility_weight: Option<f32>,
+}
+
+/// POST /reasoning/plan — deduce, prune every action the deduction rules
+/// out, then rank what is left by progress toward the goal. Planning is not
+/// acting: nothing is executed, stored or learned.
+async fn reasoning_plan_endpoint(Json(req): Json<PlanRequest>) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::reasoning::{MAX_PLAN_ACTIONS, PlanConfig, PlanError, ReasoningGraph};
+    let started = Instant::now();
+    if req.actions.len() > MAX_PLAN_ACTIONS {
+        return Err(api_error(StatusCode::BAD_REQUEST, PlanError::TooManyActions { limit: MAX_PLAN_ACTIONS }));
+    }
+    let graph = ReasoningGraph { nodes: req.nodes, edges: req.edges };
+    graph.validate().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let report = crate::reasoning::evaluate_graph(&graph);
+    let defaults = PlanConfig::default();
+    let config = PlanConfig {
+        horizon: req.horizon.unwrap_or(defaults.horizon),
+        beam_width: req.beam_width.unwrap_or(defaults.beam_width),
+        utility_weight: req.utility_weight.unwrap_or(defaults.utility_weight),
+    };
+    let plan = crate::reasoning::plan_toward_goal(&req.state, &req.goal, &req.actions, &report, config)
+        // A deduction cut short cannot rule an action in: that is the graph's fault, not the server's.
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    Ok(Json(serde_json::json!({
+        "best": plan.best,
+        "ranked": plan.ranked,
+        "pruned": plan.pruned,
+        "initial_distance": plan.initial_distance,
+        "report": report,
+        "resources": crate::expression::ResourceMetrics::since(started, 0, 0),
+    })))
+}
+
+#[derive(Serialize)]
+struct FeedbackResponse {
+    #[serde(flatten)]
+    receipt: crate::learning::OutcomeReceipt,
+    /// Whether anything was learned from this outcome.
+    update_applied: bool,
+    /// Self-generated: counted as a diagnostic and kept away from learning.
+    quarantined: bool,
+    resources: crate::expression::ResourceMetrics,
+}
+
+/// POST /learning/feedback — report what followed an expression. The
+/// prediction is scored before it is updated. An outcome the system produced
+/// itself is answered with 200 and `quarantined`: it is counted, and it
+/// changes no prediction, preference or vocabulary.
+async fn learning_feedback_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(outcome): Json<crate::learning::ExpressionOutcome>,
+) -> Result<Json<FeedbackResponse>, ApiError> {
+    use crate::learning::Disposition;
+    let started = Instant::now();
+    let receipt = learning(&state).record(&outcome).map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    Ok(Json(FeedbackResponse {
+        update_applied: receipt.disposition == Disposition::Applied,
+        quarantined: receipt.disposition == Disposition::Quarantined,
+        receipt,
+        resources: crate::expression::ResourceMetrics::since(started, 0, 0),
+    }))
+}
+
+#[derive(Deserialize)]
+struct TeachRequest {
+    listener_scope: String,
+    label: String,
+    target: crate::learning::VocabTarget,
+    origin: crate::learning::ObservationOrigin,
+    #[serde(default)]
+    correlation_id: Option<uuid::Uuid>,
+}
+
+/// POST /learning/teach — a listener says what a label means, for their own
+/// scope. 403 when the origin is not a person teaching (nothing the system
+/// said or heard itself say becomes vocabulary), 409 when the label already
+/// means something else and this is not an explicit correction.
+async fn learning_teach_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TeachRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::learning::TeachError;
+    let started = Instant::now();
+    if req.label.chars().count() > crate::learning::MAX_RESOLVE_CHARS {
+        return Err(api_error(StatusCode::BAD_REQUEST, TeachError::InvalidLabel { limit: crate::learning::MAX_VOCAB_LABEL_CHARS }));
+    }
+    let taught = learning(&state).teach(req.origin, &req.listener_scope, &req.label, req.target, req.correlation_id);
+    match taught {
+        Ok((status, entry)) => Ok(Json(serde_json::json!({
+            "status": status,
+            "entry": entry,
+            "resources": crate::expression::ResourceMetrics::since(started, 0, 0),
+        }))),
+        Err(error) => {
+            let status = match error {
+                TeachError::Quarantined { .. } => StatusCode::FORBIDDEN,
+                TeachError::NeedsExplicitCorrection { .. } => StatusCode::CONFLICT,
+                TeachError::Full { .. } => StatusCode::INSUFFICIENT_STORAGE,
+                TeachError::InvalidLabel { .. } | TeachError::InvalidScope { .. } | TeachError::InvalidTarget => StatusCode::BAD_REQUEST,
+            };
+            let quarantined = status == StatusCode::FORBIDDEN;
+            let (status, Json(mut body)) = api_error(status, error);
+            body["quarantined"] = quarantined.into();
+            Err((status, Json(body)))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ResolveRequest {
+    listener_scope: String,
+    /// A label, or a phrase that mentions one ("Play aurora").
+    label: String,
+}
+
+/// POST /learning/resolve — what a taught label means in this listener's
+/// scope, and who taught it. Reads only. 404 when nothing was taught.
+async fn learning_resolve_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ResolveRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if req.label.chars().count() > crate::learning::MAX_RESOLVE_CHARS
+        || req.listener_scope.chars().count() > crate::learning::MAX_CONTEXT_CHARS
+    {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "label or listener_scope too long" })));
+    }
+    match learning(&state).resolve(&req.listener_scope, &req.label) {
+        Some(entry) => (StatusCode::OK, Json(serde_json::json!({ "found": true, "entry": entry }))),
+        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "found": false, "error": "no taught label matches in this scope" }))),
+    }
+}
+
+/// GET /learning/stats — external and self-generated observations counted
+/// apart, prequential prediction error against its baselines, preference
+/// acceptance, and the size of the taught vocabulary.
+async fn learning_engine_stats(State(state): State<Arc<AppState>>) -> Json<crate::learning::LearningStats> {
+    Json(learning(&state).stats())
+}
+
 /// POST /dream — enter REM sleep, run Monte Carlo graph exploration
 async fn dream_endpoint(
     State(state): State<Arc<AppState>>,
@@ -1808,6 +1997,268 @@ mod tests {
         serde_json::from_slice(body).unwrap()
     }
 
+    fn latent_json(first: f32) -> serde_json::Value {
+        let mut z = vec![0.0f32; crate::predictor::LATENT_DIM];
+        z[0] = first;
+        serde_json::json!(z)
+    }
+
+    #[tokio::test]
+    async fn reasoning_routes_deduce_and_plan_with_proofs_and_without_side_effects() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let before = (serde_json::to_value(&*state.self_model.lock().await).unwrap(), serde_json::to_value(learning(&state).stats()).unwrap());
+
+        // The sensor (1) failed; calibration (2) requires it. Two dates contradict.
+        let graph = serde_json::json!({
+            "nodes": [
+                {"id": 1, "label": "sensor online", "status": "observed_failed"},
+                {"id": 2, "label": "calibration"},
+                {"id": 3, "label": "spare sensor", "status": "observed_active"},
+                {"id": 41, "label": "The meeting is on Friday", "status": "observed_active"},
+                {"id": 87, "label": "The meeting is on Monday", "status": "observed_active"},
+            ],
+            "edges": [
+                {"from": 2, "relation": "requires", "to": 1},
+                {"from": 41, "relation": "contradicts", "to": 87},
+            ],
+        });
+        let (status, _, body) = send(&app, "POST", "/reasoning/evaluate", graph.clone()).await;
+        let body = json(&body);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["report"]["deductions"], serde_json::json!([{
+            "node": 2, "fact": "blocked",
+            "proof": [
+                {"step": "node", "node": 1, "status": "observed_failed"},
+                {"step": "edge", "edge": 0, "from": 2, "relation": "requires", "to": 1},
+            ],
+        }]));
+        let conflict = &body["report"]["conflicts"][0];
+        assert_eq!((conflict["kind"].as_str(), conflict["intent"].as_str()), (Some("contradiction"), Some("clarify")));
+        assert!(conflict["question"].as_str().unwrap().contains("\"The meeting is on Friday\" and \"The meeting is on Monday\""));
+        assert_eq!((body["resources"]["llm_calls"].as_u64(), body["report"]["truncated"].as_bool()), (Some(0), Some(false)));
+
+        // Planning: the action that needs calibration is pruned with its
+        // proof, although it alone would reach the goal; the repair is chosen.
+        let mut request = graph.clone();
+        request["state"] = latent_json(0.0);
+        request["goal"] = latent_json(4.0);
+        request["actions"] = serde_json::json!([
+            {"action_id": "measure", "delta": latent_json(4.0), "requires": [2], "approved": true},
+            {"action_id": "swap_sensor", "delta": latent_json(3.0), "requires": [3], "approved": true},
+            {"action_id": "guess", "delta": latent_json(4.0)},
+        ]);
+        let (status, _, body) = send(&app, "POST", "/reasoning/plan", request.clone()).await;
+        let body = json(&body);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["best"]["steps"].as_array().unwrap().len(), 1);
+        assert_eq!((body["best"]["steps"][0]["action_id"].as_str(), body["best"]["final_distance"].as_f64()), (Some("swap_sensor"), Some(1.0)));
+        assert_eq!(body["pruned"], serde_json::json!([
+            {"action_id": "guess", "reason": {"kind": "not_approved"}, "proof": []},
+            {"action_id": "measure", "reason": {"kind": "prerequisite_blocked", "node": 2}, "proof": [
+                {"step": "node", "node": 1, "status": "observed_failed"},
+                {"step": "edge", "edge": 0, "from": 2, "relation": "requires", "to": 1},
+                {"step": "derived", "node": 2, "fact": "blocked"},
+            ]},
+        ]));
+        assert_eq!((body["initial_distance"].as_f64(), body["resources"]["llm_calls"].as_u64()), (Some(4.0), Some(0)));
+        assert_eq!(body["report"]["deductions"].as_array().unwrap().len(), 1);
+
+        // Bounds are enforced before evaluation, on both routes.
+        let nodes = |n: usize| (0..n).map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>();
+        let edges = |n: usize| vec![serde_json::json!({"from": 0, "relation": "supports", "to": 1}); n];
+        let actions = |n: usize| (0..n).map(|i| serde_json::json!({"action_id": format!("a{i}"), "approved": true})).collect::<Vec<_>>();
+        use crate::reasoning::{MAX_PLAN_ACTIONS, MAX_REASONING_EDGES, MAX_REASONING_NODES};
+        for (nodes, edges, actions, expected) in [
+            (nodes(MAX_REASONING_NODES), edges(MAX_REASONING_EDGES), actions(MAX_PLAN_ACTIONS), StatusCode::OK),
+            (nodes(MAX_REASONING_NODES + 1), edges(0), actions(0), StatusCode::BAD_REQUEST),
+            (nodes(2), edges(MAX_REASONING_EDGES + 1), actions(0), StatusCode::BAD_REQUEST),
+            (nodes(1), edges(1), actions(0), StatusCode::BAD_REQUEST),
+        ] {
+            let graph = serde_json::json!({"nodes": nodes, "edges": edges});
+            let (status, headers, body) = send(&app, "POST", "/reasoning/evaluate", graph.clone()).await;
+            assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+            assert!(headers["content-type"].to_str().unwrap().starts_with("application/json"));
+            assert!(status == StatusCode::OK || json(&body)["reason"]["kind"].is_string());
+            let mut plan = graph;
+            plan["state"] = latent_json(0.0);
+            plan["goal"] = latent_json(1.0);
+            plan["actions"] = serde_json::json!(actions);
+            assert_eq!(send(&app, "POST", "/reasoning/plan", plan).await.0, expected);
+        }
+        let mut too_many = request.clone();
+        too_many["actions"] = serde_json::json!(actions(MAX_PLAN_ACTIONS + 1));
+        assert_eq!(send(&app, "POST", "/reasoning/plan", too_many).await.0, StatusCode::BAD_REQUEST);
+        let mut short = request;
+        short["state"] = serde_json::json!([0.0, 1.0]);
+        assert!(send(&app, "POST", "/reasoning/plan", short).await.0.is_client_error(), "a latent of the wrong length is refused");
+
+        let after = (serde_json::to_value(&*state.self_model.lock().await).unwrap(), serde_json::to_value(learning(&state).stats()).unwrap());
+        assert_eq!(after, before, "reasoning reads nothing and writes nothing");
+    }
+
+    #[tokio::test]
+    async fn learning_routes_learn_from_outside_and_quarantine_the_systems_own_output() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let outcome = |origin: &str, feedback: Option<&str>| {
+            serde_json::json!({
+                "correlation_id": uuid::Uuid::new_v4(),
+                "projection_revision": 1,
+                "expression_id": 7,
+                "action_features": [1.0, 0.0],
+                "source_nodes": [41],
+                "origin": origin,
+                "observed_embedding": latent_json(2.0),
+                "feedback": feedback,
+                "state": latent_json(0.0),
+                "listener_scope": "household",
+                "context": "evening",
+            })
+        };
+        let stats = || async { json(&send(&app, "GET", "/learning/stats", serde_json::json!({})).await.2) };
+
+        // External: scored first (against persistence, error 2), then learned.
+        let first = outcome("external_listener", Some("accept"));
+        let (status, _, body) = send(&app, "POST", "/learning/feedback", first.clone()).await;
+        let body = json(&body);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!((body["disposition"].as_str(), body["update_applied"].as_bool(), body["quarantined"].as_bool()), (Some("applied"), Some(true), Some(false)));
+        assert_eq!((body["prediction"]["error"].as_f64(), body["prediction"]["persistence_error"].as_f64()), (Some(2.0), Some(2.0)));
+        assert_eq!((body["preference_utility"].as_f64(), body["resources"]["llm_calls"].as_u64()), (Some(1.0), Some(0)));
+        let (_, _, body) = send(&app, "POST", "/learning/feedback", outcome("external_listener", None)).await;
+        let second = json(&body);
+        assert!(second["prediction"]["error"].as_f64().unwrap() < 2.0, "the first outcome was learned from: {second}");
+        assert_eq!((second["prediction_update_applied"].as_bool(), second["preference_update_applied"].as_bool()), (Some(true), Some(false)));
+        // A replay of the same report is not learned twice.
+        let (_, _, body) = send(&app, "POST", "/learning/feedback", first).await;
+        assert_eq!((json(&body)["disposition"].as_str(), json(&body)["update_applied"].as_bool()), (Some("duplicate"), Some(false)));
+
+        // Self-generated: 200, quarantined, and the external metrics do not move.
+        let before = stats().await;
+        for origin in ["self_heard", "self_rendered", "internal_replay"] {
+            let (status, _, body) = send(&app, "POST", "/learning/feedback", outcome(origin, Some("reject"))).await;
+            let body = json(&body);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!((body["disposition"].as_str(), body["quarantined"].as_bool(), body["update_applied"].as_bool()), (Some("quarantined"), Some(true), Some(false)));
+            assert_eq!((body["prediction_update_applied"].as_bool(), body["preference_update_applied"].as_bool()), (Some(false), Some(false)));
+        }
+        let after = stats().await;
+        for unchanged in ["listener_response", "internal_state", "external_observations", "preference_feedback",
+            "preference_acceptance_rate", "missing_feedback", "vocabulary_entries", "projection_revision"] {
+            assert_eq!(after[unchanged], before[unchanged], "{unchanged}");
+        }
+        assert_eq!((after["external_observations"].as_u64(), after["quarantined_observations"].as_u64()), (Some(2), Some(3)));
+        assert_eq!((after["observations"]["self_heard"].as_u64(), after["self_diagnostics"]["scored"].as_u64()), (Some(1), Some(3)));
+        assert_eq!((after["listener_response"]["scored"].as_u64(), after["preference_acceptance_rate"].as_f64()), (Some(2), Some(1.0)));
+        assert_eq!((after["duplicate_observations"].as_u64(), after["llm_calls"].as_u64()), (Some(1), Some(0)));
+        assert!(after["listener_response"]["mean_error"].as_f64().unwrap() < after["listener_response"]["mean_persistence_error"].as_f64().unwrap());
+
+        // Invalid reports are refused whole.
+        for (field, value) in [("correlation_id", serde_json::json!(uuid::Uuid::nil())), ("state", serde_json::json!([1.0])),
+            ("action_features", serde_json::json!(vec![0.0; 9]))] {
+            let mut bad = outcome("external_listener", Some("accept"));
+            bad[field] = value;
+            assert_eq!(send(&app, "POST", "/learning/feedback", bad).await.0, StatusCode::BAD_REQUEST, "{field}");
+        }
+        let mut unknown = outcome("external_listener", None);
+        unknown["origin"] = "oracle".into();
+        assert!(send(&app, "POST", "/learning/feedback", unknown).await.0.is_client_error(), "an origin outside the list is refused");
+        assert_eq!(stats().await["external_observations"], 2);
+
+        // Teaching: a listener may, the system itself may not.
+        let teach = |origin: &str, scope: &str, label: &str, target: serde_json::Value| {
+            serde_json::json!({"listener_scope": scope, "label": label, "target": target, "origin": origin})
+        };
+        let motif = |id: i64| serde_json::json!({"kind": "motif", "value": id});
+        let (status, _, body) = send(&app, "POST", "/learning/teach", teach("external_listener", "household", "Aurora", motif(7))).await;
+        let body = json(&body);
+        assert_eq!((status, body["status"].as_str(), body["entry"]["label"].as_str()), (StatusCode::OK, Some("taught"), Some("aurora")));
+        for origin in ["self_heard", "self_rendered", "internal_replay", "external_sensor"] {
+            for label in ["aurora", "nova"] {
+                let (status, _, body) = send(&app, "POST", "/learning/teach", teach(origin, "household", label, motif(666))).await;
+                let body = json(&body);
+                assert_eq!((status, body["quarantined"].as_bool(), body["reason"]["kind"].as_str()),
+                    (StatusCode::FORBIDDEN, Some(true), Some("quarantined")), "{origin} {label}");
+            }
+        }
+        let (status, _, body) = send(&app, "POST", "/learning/teach", teach("external_listener", "household", "aurora", motif(9))).await;
+        assert_eq!((status, json(&body)["reason"]["current"]["value"].as_i64()), (StatusCode::CONFLICT, Some(7)));
+        let slower = serde_json::json!({"kind": "prosody_adjust", "value": {"delta_tempo": -20.0, "delta_velocity": -0.2}});
+        assert_eq!(send(&app, "POST", "/learning/teach", teach("external_listener", "household", "calmer", slower)).await.0, StatusCode::OK);
+        assert_eq!(send(&app, "POST", "/learning/teach", teach("external_listener", "", "x", motif(1))).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(send(&app, "POST", "/learning/teach", teach("external_listener", "household", &"x".repeat(600), motif(1))).await.0, StatusCode::BAD_REQUEST);
+
+        // Resolving: deterministic, scoped, with provenance; reads only.
+        let resolve = |scope: &str, label: &str| serde_json::json!({"listener_scope": scope, "label": label});
+        let (status, _, body) = send(&app, "POST", "/learning/resolve", resolve("household", "Play aurora")).await;
+        let body = json(&body);
+        assert_eq!((status, body["found"].as_bool()), (StatusCode::OK, Some(true)));
+        assert_eq!(body["entry"]["target"], motif(7), "the refused teachings changed nothing");
+        assert_eq!((body["entry"]["origin"].as_str(), body["entry"]["revision"].as_u64()), (Some("external_listener"), Some(1)));
+        for (scope, label) in [("office", "Play aurora"), ("household", "nova"), ("household", "play something")] {
+            let (status, _, body) = send(&app, "POST", "/learning/resolve", resolve(scope, label)).await;
+            assert_eq!((status, json(&body)["found"].as_bool()), (StatusCode::NOT_FOUND, Some(false)), "{scope} {label}");
+        }
+        assert_eq!(send(&app, "POST", "/learning/resolve", resolve("household", &"x".repeat(600))).await.0, StatusCode::BAD_REQUEST);
+
+        // An explicit correction replaces the meaning and keeps the old one.
+        let (status, _, body) = send(&app, "POST", "/learning/teach", teach("explicit_correction", "household", "aurora", motif(9))).await;
+        let body = json(&body);
+        assert_eq!((status, body["status"].as_str(), body["entry"]["revision"].as_u64()), (StatusCode::OK, Some("corrected"), Some(2)));
+        assert_eq!(body["entry"]["history"][0]["target"], motif(7));
+        let end = stats().await;
+        assert_eq!((end["vocabulary_entries"].as_u64(), end["vocabulary_corrections"].as_u64(), end["quarantined_teachings"].as_u64()), (Some(2), Some(1), Some(8)));
+    }
+
+    #[tokio::test]
+    async fn reasoning_and_learning_routes_keep_the_existing_key_scopes() {
+        use tower::ServiceExt;
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let _keys = EnvGuard::set(&[("RGW_READ_KEY", Some("test-read-key")), ("RGW_INGEST_KEY", Some("test-ingest-key")),
+            ("RGW_APPROVE_KEY", Some("test-approve-key"))]);
+        let app = app_router(super::failure_status_tests::state().await);
+        let call = |method: &'static str, path: &'static str, key: Option<&'static str>| {
+            let mut request = Request::builder().method(method).uri(path).header("content-type", "application/json");
+            if let Some(key) = key {
+                request = request.header("X-RGW-Key", key);
+            }
+            app.clone().oneshot(request.body(axum::body::Body::from("{}")).unwrap())
+        };
+        for path in ["/reasoning/evaluate", "/reasoning/plan", "/learning/feedback", "/learning/teach", "/learning/resolve"] {
+            assert_eq!(route_scope("POST", path), Scope::Admin, "{path}");
+            assert_eq!(call("POST", path, None).await.unwrap().status(), StatusCode::UNAUTHORIZED, "{path}");
+            for key in ["test-read-key", "test-ingest-key", "test-approve-key"] {
+                assert_eq!(call("POST", path, Some(key)).await.unwrap().status(), StatusCode::FORBIDDEN, "{path} {key}");
+            }
+            // With the admin key the request reaches the handler (and its validation).
+            assert_ne!(call("POST", path, Some("test-admin-key")).await.unwrap().status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        assert_eq!(route_scope("GET", "/learning/stats"), Scope::Read);
+        assert_eq!(call("GET", "/learning/stats", None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        for (key, expected) in [("test-read-key", StatusCode::OK), ("test-admin-key", StatusCode::OK),
+            ("test-ingest-key", StatusCode::FORBIDDEN), ("test-approve-key", StatusCode::FORBIDDEN)] {
+            assert_eq!(call("GET", "/learning/stats", Some(key)).await.unwrap().status(), expected, "{key}");
+        }
+        assert_eq!(call("POST", "/reasoning/evaluate", Some("test-admin-key")).await.unwrap().status(), StatusCode::OK, "an empty graph is a valid graph");
+
+        // The shared rate limit applies to the new routes like any other.
+        let mut limited = super::failure_status_tests::state().await;
+        Arc::get_mut(&mut limited).unwrap().admission = Arc::new(crate::admission::Admission::new(
+            crate::admission::Limits { rate_burst: 2, rate_rps: 1, ..Default::default() }));
+        let app = app_router(limited);
+        let mut statuses = Vec::new();
+        for _ in 0..4 {
+            let request = Request::post("/reasoning/evaluate").header("X-RGW-Key", "test-admin-key")
+                .header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap();
+            statuses.push(app.clone().oneshot(request).await.unwrap().status());
+        }
+        assert_eq!(statuses[0], StatusCode::OK);
+        assert_eq!(statuses[3], StatusCode::TOO_MANY_REQUESTS);
+    }
+
     #[tokio::test]
     async fn speak_honours_the_configured_engine_and_fails_closed_without_one() {
         let _guard = ApiKeyGuard::set(Some("test-admin-key"));
@@ -2403,6 +2854,7 @@ mod mode_ceiling_tests {
             diverger: Diverger::new(pool.clone(), self_model.clone(), ""),
             pool, self_model, ollama_url: String::new(),
             expression_model: String::new(), julian_url: String::new(), provider: None,
+            learning: Default::default(),
         })
     }
 
@@ -2787,7 +3239,8 @@ mod failure_status_tests {
         Arc::new(AppState { admission: Arc::new(crate::admission::Admission::new(Default::default())), diverger: Diverger::new(pool.clone(), self_model.clone(), ""),
             pool, self_model, ollama_url: String::new(), expression_model: String::new(),
             julian_url: String::new(), provider: None,
-            motor_gate: Arc::new(crate::motor::MotorGate::new(crate::motor::MotorMode::Off)) })
+            motor_gate: Arc::new(crate::motor::MotorGate::new(crate::motor::MotorMode::Off)),
+            learning: Default::default() })
     }
 
     #[tokio::test]
@@ -2875,6 +3328,13 @@ pub fn app_router(state: Arc<AppState>) -> Router {
         .route("/music/render", post(music_render_endpoint))
         .route("/expression/preview", post(expression_preview_endpoint))
         .route("/expression/render", post(expression_render_endpoint))
+        // Typed reasoning and planning (pure), attributed learning (in memory)
+        .route("/reasoning/evaluate", post(reasoning_evaluate_endpoint))
+        .route("/reasoning/plan", post(reasoning_plan_endpoint))
+        .route("/learning/feedback", post(learning_feedback_endpoint))
+        .route("/learning/teach", post(learning_teach_endpoint))
+        .route("/learning/resolve", post(learning_resolve_endpoint))
+        .route("/learning/stats", get(learning_engine_stats))
         // Signal ingest — external events feed into the cognitive loop
         .route("/ingest/signal", post(ingest_signal_endpoint))
         .route("/tom/record", post(tom_record_endpoint))

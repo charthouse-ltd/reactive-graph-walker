@@ -275,6 +275,7 @@ async fn observed_decision_is_resolved_by_a_verified_callback() -> anyhow::Resul
         expression_model: String::new(),
         julian_url: String::new(),
         provider: None,
+        learning: Default::default(),
     });
     let (url, server) = backend().await;
 
