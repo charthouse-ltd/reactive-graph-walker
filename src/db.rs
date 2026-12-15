@@ -1655,7 +1655,7 @@ mod audit_db_tests {
 // anything in this section never affects walking, motor dispatch or callbacks.
 
 /// Graph size the predictor loads at boot.
-pub const PREDICTOR_MAX_NODES: i64 = 8192;
+pub const PREDICTOR_MAX_NODES: i64 = 32768;
 pub const PREDICTOR_MAX_EDGES: i64 = 65536;
 
 const PREDICTOR_DDL: &str = "
@@ -2712,23 +2712,80 @@ pub async fn predictor_graph_within(
     max_nodes: i64,
     max_edges: i64,
 ) -> Result<(Vec<crate::predictor::NodeInput>, Vec<crate::predictor::EdgeInput>), sqlx::Error> {
+    let config = crate::predictor::DynamicsConfig::from_env();
+    let (nodes, edges, _) = predictor_graph_configured(conn, scope, max_nodes, max_edges, &config).await?;
+    Ok((nodes, edges))
+}
+
+async fn predictor_graph_configured(
+    conn: &mut sqlx::PgConnection,
+    scope: &crate::predictor::GraphScope,
+    max_nodes: i64,
+    max_edges: i64,
+    config: &crate::predictor::DynamicsConfig,
+) -> Result<(Vec<crate::predictor::NodeInput>, Vec<crate::predictor::EdgeInput>, usize), sqlx::Error> {
     let has_persona = check_graph_owner(conn, scope, false).await?;
     let visibility = GraphScope::from_env();
-    let visible = visibility.visibility("v", 4, has_persona);
+    let node_visible = visibility.visibility("v", 4, has_persona);
+    let edge_visible = visibility.visibility("v", 6, has_persona);
     let tenant = if scope.persona.is_some() { "v.persona = $3" } else { "$3::text IS NULL" };
-    let node_filter = format!("AND {tenant} AND {visible}");
+    let node_filter = format!("AND {tenant} AND {node_visible}");
+    let count_edge_filter = format!(
+        "AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id = e.source_id AND v.embedding IS NOT NULL AND {tenant} AND {node_visible})
+         AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id = e.target_id AND v.embedding IS NOT NULL AND {tenant} AND {node_visible})"
+    );
     let edge_filter = format!(
-        "AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id = e.source_id AND v.embedding IS NOT NULL {node_filter})
-         AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id = e.target_id AND v.embedding IS NOT NULL {node_filter})"
+        "AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id = e.source_id AND v.embedding IS NOT NULL AND {tenant} AND {edge_visible})
+         AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id = e.target_id AND v.embedding IS NOT NULL AND {tenant} AND {edge_visible})"
     );
+    // Only fixed SQL fragments are selected by the catalog. Older graphs
+    // may omit timestamps or store Unix seconds in a numeric column.
+    let mut node_ts = "NULL::float8";
+    let mut edge_ts = "NULL::float8";
+    let mut weight = "NULL::real";
+    let columns = sqlx::query(
+        "SELECT attrelid = 'memory_vectors'::regclass AS node, attname::text AS name,
+                atttypid IN ('timestamp'::regtype, 'timestamptz'::regtype, 'date'::regtype) AS temporal,
+                atttypid IN ('int4'::regtype,'int8'::regtype,'float4'::regtype,'float8'::regtype,'numeric'::regtype) AS numeric_type
+         FROM pg_attribute WHERE attrelid IN ('memory_vectors'::regclass, 'memory_edges'::regclass)
+         AND NOT attisdropped AND attname IN ('created_at', 'weight')"
+    ).fetch_all(&mut *conn).await?;
+    for column in columns {
+        let node: bool = column.try_get("node")?;
+        let numeric: bool = column.try_get("numeric_type")?;
+        match column.try_get::<String, _>("name")?.as_str() {
+            "created_at" => {
+                if node {
+                    node_ts = if column.try_get::<bool, _>("temporal")? {
+                        "EXTRACT(EPOCH FROM v.created_at)::float8"
+                    } else if numeric { "v.created_at::float8" } else { continue };
+                } else {
+                    edge_ts = if column.try_get::<bool, _>("temporal")? {
+                        "EXTRACT(EPOCH FROM e.created_at)::float8"
+                    } else if numeric { "e.created_at::float8" } else { continue };
+                }
+            }
+            "weight" if !node && numeric => weight = "e.weight::real",
+            _ => {}
+        }
+    }
     let node_sql = format!(
-        "SELECT id, COALESCE(domain, '') AS domain, embedding::real[] AS embedding \
-         FROM memory_vectors v WHERE embedding IS NOT NULL AND id > $1 {node_filter} ORDER BY id LIMIT $2"
+        "SELECT v.id, COALESCE(v.domain, '') AS domain, v.embedding::real[] AS embedding, {node_ts} AS created_at \
+         FROM memory_vectors v WHERE v.embedding IS NOT NULL AND v.id > $1 {node_filter} ORDER BY v.id LIMIT $2"
     );
+    let prefix = config.excluded_edge_types.iter().any(|e| e == "knn_*");
+    let excluded = "(e.edge_type = ANY($1::text[]) OR ($2 AND left(e.edge_type, 4) = 'knn_'))";
     let edge_sql = format!(
-        "SELECT e.id, e.source_id, e.target_id, e.edge_type FROM memory_edges e \
-         WHERE e.id > $1 {edge_filter} ORDER BY e.id LIMIT $2"
+        "SELECT e.id, e.source_id, e.target_id, e.edge_type, {edge_ts} AS created_at, {weight} AS weight \
+         FROM memory_edges e WHERE e.id > $4 {edge_filter} AND NOT {excluded} ORDER BY e.id LIMIT $5"
     );
+    let count_sql = format!(
+        "SELECT count(*) FROM memory_edges e WHERE TRUE {count_edge_filter} AND {excluded}"
+    );
+    let excluded_count: i64 = sqlx::query_scalar(&count_sql)
+        .bind(&config.excluded_edge_types).bind(prefix).bind(&scope.persona)
+        .bind(&visibility.excluded).bind(&visibility.personas).bind(&visibility.excluded_personas)
+        .fetch_one(&mut *conn).await?;
 
     let mut nodes: Vec<crate::predictor::NodeInput> = Vec::new();
     let mut after = i32::MIN;
@@ -2741,7 +2798,7 @@ pub async fn predictor_graph_within(
         for r in &rows {
             let id: i32 = r.try_get("id")?;
             after = id;
-            nodes.push(crate::predictor::NodeInput { id, domain: r.try_get("domain")?, embedding: r.try_get("embedding")? });
+            nodes.push(crate::predictor::NodeInput { created_at: r.try_get("created_at")?, id, domain: r.try_get("domain")?, embedding: r.try_get("embedding")? });
         }
         if fetched < page {
             break;
@@ -2753,13 +2810,16 @@ pub async fn predictor_graph_within(
     let mut after = i32::MIN;
     while (edges.len() as i64) < max_edges {
         let page = PREDICTOR_EDGE_PAGE.min(max_edges - edges.len() as i64);
-        let rows = sqlx::query(&edge_sql).bind(after).bind(page).bind(&scope.persona)
+        let rows = sqlx::query(&edge_sql).bind(&config.excluded_edge_types).bind(prefix)
+            .bind(&scope.persona).bind(after).bind(page)
             .bind(&visibility.excluded).bind(&visibility.personas).bind(&visibility.excluded_personas)
             .fetch_all(&mut *conn).await?;
         let fetched = rows.len() as i64;
         for r in &rows {
             after = r.try_get("id")?;
             edges.push(crate::predictor::EdgeInput {
+                created_at: r.try_get("created_at")?,
+                weight: r.try_get("weight")?,
                 source: r.try_get("source_id")?,
                 target: r.try_get("target_id")?,
                 edge_type: r.try_get("edge_type")?,
@@ -2770,7 +2830,7 @@ pub async fn predictor_graph_within(
         }
         tokio::task::yield_now().await;
     }
-    Ok((nodes, edges))
+    Ok((nodes, edges, excluded_count as usize))
 }
 
 /// Insert a decision snapshot, or move its row forward.
@@ -3329,9 +3389,14 @@ pub fn start_predictor(
             return;
         };
         engine.set_graph_key(&graph_key);
-        let loaded =
-            bounded(PREDICTOR_GRAPH_TIMEOUT, predictor_graph(&pool, &scope, PREDICTOR_MAX_NODES, PREDICTOR_MAX_EDGES)).await;
-        let (nodes, edges) = match loaded {
+        let config = crate::predictor::DynamicsConfig::from_env();
+        let loaded = bounded(PREDICTOR_GRAPH_TIMEOUT, async {
+            let mut snapshot = predictor_graph_snapshot(&pool).await?;
+            let graph = predictor_graph_configured(&mut snapshot, &scope, PREDICTOR_MAX_NODES, PREDICTOR_MAX_EDGES, &config).await;
+            let _ = snapshot.rollback().await;
+            graph
+        }).await;
+        let (nodes, edges, excluded) = match loaded {
             Ok(graph) => graph,
             // Our own refusals say why; database errors are not echoed.
             Err(sqlx::Error::Protocol(reason)) => {
@@ -3351,7 +3416,11 @@ pub fn start_predictor(
         };
         let stored = stored.filter(|p| nodes.len() < p.fitted_nodes().max(1) * 2);
         let stored_revision = stored.as_ref().map(|p| p.revision());
-        let fitted = tokio::task::spawn_blocking(move || crate::predictor::Model::fit(&nodes, &edges, stored)).await;
+        let fitted = tokio::task::spawn_blocking(move || {
+            let mut model = crate::predictor::Model::fit_with_config(&nodes, &edges, stored, &config);
+            model.add_excluded_edges(excluded);
+            model
+        }).await;
         let Ok(model) = fitted else {
             tracing::warn!("[jepa] model fitting failed; predictor stays unfitted");
             return;

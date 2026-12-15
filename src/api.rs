@@ -1777,6 +1777,8 @@ async fn plan_request(
     let transition_model = match skilled.as_ref().filter(|_| !relations.is_empty()).map(|m| m.kind()) {
         Some(ModelKind::Translation) => "translation",
         Some(ModelKind::Ridge) => "ridge",
+        Some(ModelKind::ResidualMlp) => "residual_mlp",
+        Some(ModelKind::FullSpaceResidualMlp) => "full_space_residual_mlp",
         _ => "delta",
     };
     let mut body = serde_json::json!({

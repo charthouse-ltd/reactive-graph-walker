@@ -24,7 +24,7 @@ fn random_embedding(rng: &mut SplitMix) -> Vec<f32> {
 fn noise_graph(seed: u64, nodes: usize, edges: usize) -> (Vec<NodeInput>, Vec<EdgeInput>) {
     let mut rng = SplitMix(seed);
     let node_list: Vec<NodeInput> = (0..nodes)
-        .map(|i| NodeInput { id: i as i32 + 1, domain: "noise".into(), embedding: random_embedding(&mut rng) })
+        .map(|i| NodeInput { created_at: None, id: i as i32 + 1, domain: "noise".into(), embedding: random_embedding(&mut rng) })
         .collect();
     let types = ["related", "caused", "similar"];
     let mut edge_list = Vec::new();
@@ -35,7 +35,7 @@ fn noise_graph(seed: u64, nodes: usize, edges: usize) -> (Vec<NodeInput>, Vec<Ed
         let target = (rng.next_u64() % nodes as u64) as i32 + 1;
         if source != target && joined.insert((source.min(target), source.max(target))) {
             let edge_type = types[(rng.next_u64() % 3) as usize].to_string();
-            edge_list.push(EdgeInput { source, target, edge_type });
+            edge_list.push(EdgeInput { weight: None, created_at: None, source, target, edge_type });
         }
     }
     (node_list, edge_list)
@@ -51,9 +51,9 @@ fn similarity_graph(seed: u64, pairs: usize) -> (Vec<NodeInput>, Vec<EdgeInput>)
         let first = random_embedding(&mut rng);
         let second: Vec<f32> = first.iter().map(|x| x + gauss(&mut rng) * 0.0005).collect();
         let id = (k * 2) as i32 + 1;
-        nodes.push(NodeInput { id, domain: "pairs".into(), embedding: first });
-        nodes.push(NodeInput { id: id + 1, domain: "pairs".into(), embedding: second });
-        edges.push(EdgeInput { source: id, target: id + 1, edge_type: "similar".into() });
+        nodes.push(NodeInput { created_at: None, id, domain: "pairs".into(), embedding: first });
+        nodes.push(NodeInput { created_at: None, id: id + 1, domain: "pairs".into(), embedding: second });
+        edges.push(EdgeInput { weight: None, created_at: None, source: id, target: id + 1, edge_type: "similar".into() });
     }
     (nodes, edges)
 }
@@ -202,9 +202,11 @@ fn structured_graph_shows_skill_over_the_cosine_baseline() {
     assert_eq!(skill.reason, "beats_all_baselines");
     assert_eq!(skill.nodes, CHAINS * 3);
     assert_eq!(skill.edges, CHAINS * 3);
-    assert_eq!(skill.queries, CHAINS * 3 * 2);
-    // Coverage is reported: every edge was held out, against every node.
-    assert_eq!(skill.evaluated_edges, CHAINS * 3);
+    assert_eq!(skill.split_mode, SplitMode::CanonicalHoldout);
+    // Only contrasts contributes an inverse query for a held-out pair.
+    let inverse = skill.per_relation.iter().find(|r| r.relation == "contrasts~").unwrap();
+    assert_eq!(skill.queries, skill.evaluated_edges + inverse.queries);
+    assert_eq!(skill.evaluated_edges, GATE_MIN_QUERIES);
     assert_eq!(skill.ranked_candidates, CHAINS * 3);
     assert!(skill.predictor_mrr >= skill.baseline_mrr * GATE_RELATIVE_MARGIN);
     // The strongest control is the one reported, and the matched-metric
@@ -310,9 +312,9 @@ fn zero_displacement_predictor_cannot_pass_the_gate() {
     for pair in 0..10 {
         let id = (pair * 2) as i32 + 1;
         let value = (pair as f32 + 1.0) * 10.0;
-        nodes.push(NodeInput { id, domain: "line".into(), embedding: vec![value] });
-        nodes.push(NodeInput { id: id + 1, domain: "line".into(), embedding: vec![value + 1.0] });
-        edges.push(EdgeInput { source: id, target: id + 1, edge_type: format!("pair_{pair}") });
+        nodes.push(NodeInput { created_at: None, id, domain: "line".into(), embedding: vec![value] });
+        nodes.push(NodeInput { created_at: None, id: id + 1, domain: "line".into(), embedding: vec![value + 1.0] });
+        edges.push(EdgeInput { weight: None, created_at: None, source: id, target: id + 1, edge_type: format!("pair_{pair}") });
     }
     let model = Model::fit(&nodes, &edges, None);
     let skill = model.skill();
@@ -348,12 +350,12 @@ fn fit_is_deterministic_and_ignores_unusable_rows() {
     let reference = Model::fit(&nodes, &edges, None);
 
     // Malformed nodes, duplicate ids, self-loops and dangling edges are skipped.
-    nodes.push(NodeInput { id: 9001, domain: "bad".into(), embedding: vec![f32::NAN; DIM] });
-    nodes.push(NodeInput { id: 9002, domain: "bad".into(), embedding: vec![0.1; DIM + 3] });
-    nodes.push(NodeInput { id: a(0), domain: "dup".into(), embedding: vec![0.3; DIM] });
-    edges.push(EdgeInput { source: a(0), target: a(0), edge_type: "leads_to".into() });
-    edges.push(EdgeInput { source: a(0), target: 9001, edge_type: "leads_to".into() });
-    edges.push(EdgeInput { source: a(0), target: b(0), edge_type: "leads_to".into() });
+    nodes.push(NodeInput { created_at: None, id: 9001, domain: "bad".into(), embedding: vec![f32::NAN; DIM] });
+    nodes.push(NodeInput { created_at: None, id: 9002, domain: "bad".into(), embedding: vec![0.1; DIM + 3] });
+    nodes.push(NodeInput { created_at: None, id: a(0), domain: "dup".into(), embedding: vec![0.3; DIM] });
+    edges.push(EdgeInput { weight: None, created_at: None, source: a(0), target: a(0), edge_type: "leads_to".into() });
+    edges.push(EdgeInput { weight: None, created_at: None, source: a(0), target: 9001, edge_type: "leads_to".into() });
+    edges.push(EdgeInput { weight: None, created_at: None, source: a(0), target: b(0), edge_type: "leads_to".into() });
     let model = Model::fit(&nodes, &edges, None);
 
     assert_eq!(model.node_count(), reference.node_count());
@@ -1530,13 +1532,14 @@ fn extreme_finite_vectors_and_zero_basis_checkpoints_fall_back_safely() {
     // A graph of extreme embeddings never produces a model with non-finite latents.
     let wild: Vec<NodeInput> = (0..12)
         .map(|i| NodeInput {
+            created_at: None,
             id: i + 1,
             domain: "wild".into(),
             embedding: (0..DIM).map(|d| if (d + i as usize) % 2 == 0 { f32::MAX / 2.0 } else { -f32::MAX / 2.0 }).collect(),
         })
         .collect();
     let edges: Vec<EdgeInput> =
-        (1..12).map(|i| EdgeInput { source: i, target: i + 1, edge_type: "next".into() }).collect();
+        (1..12).map(|i| EdgeInput { weight: None, created_at: None, source: i, target: i + 1, edge_type: "next".into() }).collect();
     let fitted = Model::fit(&wild, &edges, None);
     for node in &wild {
         if let Some(z) = fitted.latent(node.id) {
@@ -2040,4 +2043,351 @@ fn history_of_another_graph_is_not_restored_even_under_an_identical_encoder() {
     let again = bound("db/schema/persona:one");
     assert_eq!(again.restore(vec![rows.last().cloned().unwrap()]), 1);
     assert_eq!(again.diagnostics()["residuals"]["n"], 1);
+}
+
+// Two clusters apply opposite quarter turns into an orthogonal six-plane.
+// The cluster sign alone and the state alone are both uninformative.
+fn rotations() -> (Vec<NodeInput>, Vec<EdgeInput>) {
+    let mut rng = SplitMix(71);
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for i in 0..320 {
+        let sign = if i % 2 == 0 { 1. } else { -1. };
+        let mut x = vec![0.; 32];
+        let mut y = x.clone();
+        x[0] = sign * 1.5;
+        for j in 1..=6 {
+            x[j] = gauss(&mut rng);
+            y[j + 6] = sign * x[j];
+        }
+        let source = 2 * i + 1;
+        nodes.push(NodeInput {
+            id: source,
+            embedding: x,
+            ..Default::default()
+        });
+        nodes.push(NodeInput {
+            id: source + 1,
+            embedding: y,
+            ..Default::default()
+        });
+        edges.push(EdgeInput {
+            source,
+            target: source + 1,
+            edge_type: "causes".into(),
+            ..Default::default()
+        });
+    }
+    (nodes, edges)
+}
+
+fn rotation_model() -> &'static Model {
+    static MODEL: OnceLock<Model> = OnceLock::new();
+    MODEL.get_or_init(|| {
+        let (nodes, edges) = rotations();
+        Model::fit_with_config(
+            &nodes,
+            &edges,
+            None,
+            &DynamicsConfig {
+                mlp_max_steps: 320,
+                ..Default::default()
+            },
+        )
+    })
+}
+
+#[test]
+fn knn_bootstrap_excluded_restores_dynamics_skill() {
+    let (nodes, mut edges) = synthetic_graph(7, 20, DIM);
+    for i in 0..180 {
+        edges.push(EdgeInput {
+            source: i % 60 + 1,
+            target: (i * 7 + 1) % 60 + 1,
+            edge_type: if i % 2 == 0 { "knn_bootstrap" } else { "knn_extra" }.into(),
+            ..Default::default()
+        });
+    }
+    let model = Model::fit(&nodes, &edges, None);
+    assert_eq!(model.skill().excluded_edges, 180);
+    assert_eq!(model.skill().edges, 60);
+    assert!(model.skill().skilled);
+    assert!(model.relation_named("knn_extra").is_none());
+}
+
+#[test]
+fn nonlinear_cluster_rotation_mlp_beats_ridge_and_persistence() {
+    let model = rotation_model();
+    let s = model.skill();
+    assert_eq!(model.kind(), ModelKind::ResidualMlp, "{s:?}");
+    assert!(s.mlp_mrr > 1.03 * s.ridge_mrr.max(s.translation_mrr));
+    assert!(s.mlp_mrr > 1.10 * s.baseline_mrr && s.mean_rr_gain >= GATE_Z * s.gain_stderr);
+}
+
+#[test]
+fn linear_graph_occam_gate_keeps_linear_model() {
+    let (nodes, edges) = synthetic_graph(42, 40, DIM);
+    let model = Model::fit_with_config(
+        &nodes,
+        &edges,
+        None,
+        &DynamicsConfig {
+            mlp_max_steps: 30,
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(model.kind(), ModelKind::Translation | ModelKind::Ridge),
+        "{:?}",
+        model.skill()
+    );
+    assert!(model.skill().mlp_mrr > 0.);
+}
+
+#[test]
+fn temporal_split_is_strictly_forward_and_pair_disjoint() {
+    let mut edges: Vec<_> = (0..100)
+        .map(|i| {
+            Edge::new(
+                i,
+                i + 1,
+                0,
+                &EdgeInput {
+                    edge_type: "happened_before".into(),
+                    created_at: Some(i as f64),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    edges.push(Edge::new(
+        95,
+        94,
+        1,
+        &EdgeInput {
+            edge_type: "analogous_to".into(),
+            created_at: Some(1.),
+            ..Default::default()
+        },
+    ));
+    let split = eval::split(&edges);
+    assert_eq!(split.mode, SplitMode::Temporal);
+    assert_eq!(split.cutoff, Some(79.));
+    assert!(split.eval.iter().all(|&(s, t, r)| s >= 79 && t == s + 1 && r == 0));
+    assert_eq!(split.eval.len(), 21);
+    let train: HashSet<_> = split.train.iter().map(|&(s, t, _)| pair(s, t)).collect();
+    assert!(split.eval.iter().all(|&(s, t, _)| !train.contains(&pair(s, t))));
+}
+
+#[test]
+fn zero_step_mlp_identity_init_cannot_pass_gate() {
+    let (nodes, edges) = rotations();
+    let m = Model::fit_with_config(
+        &nodes,
+        &edges,
+        None,
+        &DynamicsConfig {
+            mlp_max_steps: 0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(m.skill().mlp_mrr, m.skill().baseline_mrr_latent_cosine);
+    assert_ne!(m.kind(), ModelKind::ResidualMlp);
+}
+
+#[test]
+fn vicreg_prevents_dimensional_collapse() {
+    let s = rotation_model().skill();
+    assert!(s.mlp_effective_rank >= 4., "{s:?}");
+    assert_eq!(mlp::effective_rank(&[[1.; MAX_D]; 16], 64), 0.);
+}
+
+#[test]
+fn noise_graphs_never_open_mlp_gate() {
+    for seed in 1..=3 {
+        let (n, e) = noise_graph(seed, 64, 100);
+        let model = Model::fit_with_config(
+            &n,
+            &e,
+            None,
+            &DynamicsConfig {
+                mlp_max_steps: 12,
+                ..Default::default()
+            },
+        );
+        assert!(model.skill().mlp_mrr > 0.);
+        assert_ne!(model.kind(), ModelKind::ResidualMlp);
+    }
+}
+
+#[test]
+fn deterministic_parallel_fit() {
+    let (n, e) = noise_graph(32, 64, 100);
+    let run = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                let model = Model::fit_with_config(
+                    &n,
+                    &e,
+                    None,
+                    &DynamicsConfig {
+                        mlp_max_steps: 12,
+                        ..Default::default()
+                    },
+                );
+                serde_json::to_string(model.skill()).unwrap()
+            })
+    };
+    assert_eq!(run(1), run(4));
+}
+
+#[test]
+fn chrono_next_respects_gap_and_order() {
+    let (mut n, _) = synthetic_graph(1, 2, DIM);
+    for (node, t) in n.iter_mut().zip([10., 1., 86410., 200000., 200000., 200001.]) {
+        node.created_at = Some(t);
+    }
+    let cfg = DynamicsConfig {
+        chrono_pairs: true,
+        ..Default::default()
+    };
+    let m = Model::fit_with_config(&n, &[], None, &cfg);
+    assert_eq!(m.skill().edges, 3);
+    assert_eq!(m.skill().queries, 3);
+    assert_eq!(m.relation_of(2, 1), m.relation_named("chrono_next"));
+    assert!(m.relation_of(3, 4).is_none());
+    assert!(m.relation_of(4, 5).is_none());
+}
+
+#[test]
+fn residual_mlp_predict_and_walk_surprise_stay_finite_and_fast() {
+    let model = rotation_model().as_kind(ModelKind::ResidualMlp).unwrap();
+    let z = model.latent(1).unwrap();
+    let start = std::time::Instant::now();
+    for _ in 0..100 {
+        assert!(model.predict(std::hint::black_box(&z), 0).iter().all(|x| x.is_finite()));
+        assert!(
+            model
+                .walk_surprise(&[1, 2, 3, 4])
+                .unwrap()
+                .predicted
+                .unwrap()
+                .is_finite()
+        );
+    }
+    assert!(start.elapsed().as_secs_f64() < 2.);
+}
+
+#[test]
+fn full_space_identity_matches_raw_768_cosine() {
+    let (mut nodes, edges) = noise_graph(15, 80, 120);
+    let mut rng = SplitMix(112);
+    for node in &mut nodes {
+        node.embedding = (0..768).map(|_| rng.next_f32()).collect();
+    }
+    let model = Model::fit_with_config(
+        &nodes,
+        &edges,
+        None,
+        &DynamicsConfig {
+            mlp_max_steps: 0,
+            retain_mlp: true,
+            ..Default::default()
+        },
+    );
+    let skill = model.skill();
+    assert_eq!(skill.mlp_dim, 768);
+    assert!(skill.queries > 0 && skill.baseline_mrr_raw_cosine > 0.);
+    assert_eq!(skill.mlp_mrr, skill.baseline_mrr_raw_cosine);
+    let net = model.as_kind(ModelKind::FullSpaceResidualMlp).unwrap();
+    assert_eq!(
+        net.predict_from_node(1, 0).unwrap(),
+        mlp::normalize(&nodes[0].embedding)
+    );
+    assert_ne!(model.kind(), ModelKind::FullSpaceResidualMlp);
+}
+
+#[test]
+fn full_space_nonlinear_768_beats_raw_and_ridge() {
+    let (mut nodes, edges) = rotations();
+    // Embed the signed rotation in a dense orthonormal Walsh basis.
+    for node in &mut nodes {
+        node.embedding = (0usize..768)
+            .map(|i| {
+                node.embedding
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| if (i & j).count_ones() % 2 == 0 { v } else { -v })
+                    .sum::<f32>()
+                    / 768f32.sqrt()
+            })
+            .collect();
+    }
+    let model = Model::fit_with_config(
+        &nodes,
+        &edges,
+        None,
+        &DynamicsConfig {
+            mlp_max_steps: 160,
+            ..Default::default()
+        },
+    );
+    let s = model.skill();
+    assert!(s.mlp_mrr > s.baseline_mrr_raw_cosine.max(s.ridge_mrr), "{s:?}");
+    assert_eq!(model.kind(), ModelKind::FullSpaceResidualMlp, "{s:?}");
+    let y = model.predict_from_node(1, 0).unwrap();
+    assert!((norm(&y) - 1.).abs() < 1e-5);
+    let walk = model.walk_surprise(&[1, 2]).unwrap();
+    assert!((walk.predicted.unwrap() - (1. - cosine(&y, &nodes[1].embedding))).abs() < 1e-5);
+    assert!(model.rollout_from_node(1, 2, 3, 2).unwrap().score.is_finite());
+    assert!(
+        model
+            .predict(&model.latent(1).unwrap(), 0)
+            .iter()
+            .all(|v| v.is_finite())
+    );
+}
+
+#[test]
+fn timestamp_ties_fall_back_to_pair_disjoint_canonical_holdout() {
+    let (nodes, mut edges) = noise_graph(12, 100, 120);
+    for (i, e) in edges.iter_mut().enumerate() {
+        e.created_at = Some(if i < 114 { 10. } else { 11. });
+        e.edge_type = "knn_bootstrap".into();
+    }
+    let model = Model::fit_with_config(
+        &nodes,
+        &edges,
+        None,
+        &DynamicsConfig {
+            excluded_edge_types: vec![],
+            mlp_max_steps: 0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(model.skill().split_mode, SplitMode::CanonicalHoldout);
+    assert_eq!(model.skill().eval_cutoff_ts, None);
+    assert!(model.skill().queries >= 16);
+    let tied: Vec<_> = edges
+        .iter()
+        .map(|e| {
+            Edge::new(
+                e.source as usize,
+                e.target as usize,
+                0,
+                &EdgeInput {
+                    created_at: Some(10.),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let split = eval::split(&tied);
+    assert_eq!(split.mode, SplitMode::CanonicalHoldout);
+    let train: HashSet<_> = split.train.iter().map(|&(s, t, _)| pair(s, t)).collect();
+    assert!(!train.is_empty() && split.eval.len() >= 16);
+    assert!(split.eval.iter().all(|&(s, t, _)| !train.contains(&pair(s, t))));
 }

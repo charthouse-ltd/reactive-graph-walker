@@ -1,16 +1,6 @@
-//! Latent next-embedding predictor (RGW-JEPA, PR 1). Observe-only.
-//!
-//! The encoder is frozen: existing memory embeddings are centred and reduced
-//! to [`LATENT_DIM`] dimensions by a PCA projection. On top of that sits a
-//! ladder of next-embedding predictors, trained at boot from the edge set
-//! (every `(source, edge_type, target)` is a training triple, in both
-//! directions):
-//!
-//!   copy (cosine nearest neighbour, the control) → translation → ridge
-//!
-//! The model gates itself. Leave-one-edge-out ranking (MRR) must beat the
-//! cosine baseline on *this* graph, by a margin and beyond its own noise;
-//! otherwise it reports no skill and predicts nothing ([`ModelKind::Copy`]).
+//! Observe-only structural predictor. A frozen 32-dimensional encoder anchors
+//! the wider dynamics space. Translation, ridge and a residual MLP compete
+//! on pair-disjoint graph queries against three persistence controls.
 //!
 //! Around a motor decision the engine records what it expected before acting
 //! (a decision snapshot) and, once a verified outcome arrives, the residual
@@ -19,7 +9,7 @@
 //!
 //! Scope. There are two separate predictors and they must not be confused:
 //!
-//!   * structural: translation and ridge are fitted on graph edges and predict
+//!   * structural: the structural models are fitted on graph edges and predict
 //!     a neighbouring graph embedding. Their MRR says how well the graph's own
 //!     structure is predicted. They are conditioned on edge type, not on a
 //!     motor action, and are never trained on motor consequences.
@@ -40,6 +30,104 @@ use serde::Serialize;
 
 // ── Named constants. Tuning happens here, with a test. ─────────────────────
 
+#[path = "predictor_eval.rs"]
+mod eval;
+#[path = "predictor_mlp.rs"]
+mod mlp;
+use eval::{Edge, Linear, pair};
+use mlp::{DynamicsProjection, MAX_D, Query, Vector, unit};
+
+pub const DYNAMICS_DIM: usize = 64;
+pub const MLP_MAX_STEPS: usize = 2000;
+pub const DEFAULT_EXCLUDED_EDGE_TYPES: &[&str] = &["knn_bootstrap"];
+
+#[derive(Debug, Clone)]
+pub struct DynamicsConfig {
+    pub excluded_edge_types: Vec<String>,
+    pub chrono_pairs: bool,
+    pub max_chrono_gap_secs: f64,
+    /// PCA width for linear controls and projected MLP ablations.
+    pub dynamics_dim: usize,
+    /// None selects raw-space dynamics for embeddings wider than MAX_D.
+    pub full_space: Option<bool>,
+    /// Keep a losing MLP available to as_kind for explicit benchmark ablations.
+    pub retain_mlp: bool,
+    pub mlp_max_steps: usize,
+}
+impl Default for DynamicsConfig {
+    fn default() -> Self {
+        Self {
+            excluded_edge_types: DEFAULT_EXCLUDED_EDGE_TYPES
+                .iter()
+                .copied()
+                .chain(["knn_*"])
+                .map(str::to_owned)
+                .collect(),
+            chrono_pairs: false,
+            max_chrono_gap_secs: 86_400.,
+            dynamics_dim: DYNAMICS_DIM,
+            full_space: None,
+            retain_mlp: false,
+            mlp_max_steps: MLP_MAX_STEPS,
+        }
+    }
+}
+impl DynamicsConfig {
+    pub fn from_env() -> Self {
+        let mut c = Self::default();
+        if let Ok(v) = std::env::var("RGW_JEPA_EXCLUDE_EDGES") {
+            c.excluded_edge_types = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        c.chrono_pairs = std::env::var("RGW_JEPA_CHRONO_PAIRS").as_deref() == Ok("1");
+        if let Ok(v) = std::env::var("RGW_JEPA_DYNAMICS_DIM") {
+            c.dynamics_dim = v.parse().unwrap_or(DYNAMICS_DIM).clamp(LATENT_DIM, MAX_D);
+        }
+        c.full_space = match std::env::var("RGW_JEPA_FULL_SPACE").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        };
+        if let Ok(v) = std::env::var("RGW_JEPA_MLP_MAX_STEPS") {
+            c.mlp_max_steps = v.parse().unwrap_or(MLP_MAX_STEPS).min(MLP_MAX_STEPS);
+        }
+        c
+    }
+    fn excludes(&self, name: &str) -> bool {
+        self.excluded_edge_types
+            .iter()
+            .any(|e| e == name || (e == "knn_*" && name.starts_with("knn_")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SplitMode {
+    Temporal,
+    CanonicalHoldout,
+    LeaveOneOut,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelationSkill {
+    pub relation: String,
+    pub raw_mrr: f32,
+    /// Raw, translation, ridge and MLP in that order.
+    pub model_hits: [[f32; 2]; 4],
+    pub mlp_z_vs_raw: Option<f32>,
+    pub queries: usize,
+    pub baseline_mrr: f32,
+    pub translation_mrr: f32,
+    pub ridge_mrr: f32,
+    pub mlp_mrr: f32,
+    pub predictor_mrr: f32,
+    pub hits_at_1: f32,
+    pub hits_at_5: f32,
+}
+
 /// Width of the latent state.
 pub const LATENT_DIM: usize = 32;
 /// Decision states kept per snapshot (the current one and two before it).
@@ -58,17 +146,17 @@ pub const ROLLOUT_HORIZON: usize = 3;
 pub const ROLLOUT_BEAM: usize = 3;
 pub const ROLLOUT_DISCOUNT: f32 = 0.85;
 
+#[cfg(test)]
 const FEATURES_MAX: usize = LATENT_DIM + MAX_RELATIONS + 1;
 /// Embeddings sampled to fit the projection, and power iterations run on them.
 const PCA_SAMPLE_CAP: usize = 2048;
-const PCA_ITERATIONS: usize = 8;
+
 const PCA_SEED: u64 = 0x5EED_1A7E_17_u64;
 /// Ridge strength relative to the mean diagonal of the normal matrix.
 const RIDGE_RELATIVE_LAMBDA: f64 = 0.1;
 /// Pseudo-count pulling a relation's displacement towards zero (the copy model).
 const TRANSLATION_SHRINK: f64 = 2.0;
 /// Leave-one-edge-out evaluation bounds.
-const LOO_EDGE_CAP: usize = 256;
 const RANK_CANDIDATE_CAP: usize = 2048;
 /// Self-gate: below these there is not enough evidence to claim anything.
 pub const GATE_MIN_NODES: usize = 8;
@@ -215,37 +303,6 @@ pub struct Projection {
     basis: Vec<f32>,
 }
 
-/// Modified Gram-Schmidt over the `k` rows of `q`. A row that is (numerically)
-/// inside the span of the rows before it is zeroed. Returns the rank.
-fn orthonormalize(q: &mut [f32], k: usize, dim: usize) -> usize {
-    let mut rank = 0;
-    for j in 0..k {
-        let original = norm(&q[j * dim..(j + 1) * dim]);
-        for i in 0..j {
-            let (head, tail) = q.split_at_mut(j * dim);
-            let qi = &head[i * dim..(i + 1) * dim];
-            let qj = &mut tail[..dim];
-            let proj = dot(qi, qj);
-            if proj != 0.0 {
-                for d in 0..dim {
-                    qj[d] -= proj * qi[d];
-                }
-            }
-        }
-        let row = &mut q[j * dim..(j + 1) * dim];
-        let residual = norm(row);
-        if !residual.is_finite() || original <= 0.0 || residual <= 1e-5 * original {
-            row.fill(0.0);
-        } else {
-            for v in row.iter_mut() {
-                *v /= residual;
-            }
-            rank += 1;
-        }
-    }
-    rank
-}
-
 impl Projection {
     /// Fit on a set of same-width finite embeddings. `None` when there are
     /// fewer than two, or any is malformed.
@@ -267,57 +324,8 @@ impl Projection {
         }
         let mean: Vec<f32> = mean64.iter().map(|s| (*s / n as f64) as f32).collect();
 
-        // Evenly spaced sample, centred.
-        let stride = n.div_ceil(PCA_SAMPLE_CAP).max(1);
-        let sample: Vec<&[f32]> = embeddings.iter().step_by(stride).copied().collect();
-        let m = sample.len();
-        if m < 2 {
-            return None;
-        }
-        let mut x = vec![0.0f32; m * dim];
-        for (i, e) in sample.iter().enumerate() {
-            for d in 0..dim {
-                x[i * dim + d] = e[d] - mean[d];
-            }
-        }
-
-        // Orthogonal iteration on XᵀX, applied implicitly.
-        let k = LATENT_DIM.min(m - 1).min(dim);
-        let mut rng = SplitMix(PCA_SEED);
-        let mut q: Vec<f32> = (0..k * dim).map(|_| rng.next_f32()).collect();
-        orthonormalize(&mut q, k, dim);
-        let mut y = vec![0.0f32; m * k];
-        let mut z = vec![0.0f32; k * dim];
-        let mut rank = 0;
-        for _ in 0..PCA_ITERATIONS {
-            for i in 0..m {
-                let xi = &x[i * dim..(i + 1) * dim];
-                for j in 0..k {
-                    y[i * k + j] = dot(xi, &q[j * dim..(j + 1) * dim]);
-                }
-            }
-            z.fill(0.0);
-            for i in 0..m {
-                let xi = &x[i * dim..(i + 1) * dim];
-                for j in 0..k {
-                    let w = y[i * k + j];
-                    if w != 0.0 {
-                        let zj = &mut z[j * dim..(j + 1) * dim];
-                        for d in 0..dim {
-                            zj[d] += w * xi[d];
-                        }
-                    }
-                }
-            }
-            q.copy_from_slice(&z);
-            rank = orthonormalize(&mut q, k, dim);
-        }
-        if rank == 0 {
-            return None;
-        }
-
-        let mut basis = vec![0.0f32; LATENT_DIM * dim];
-        basis[..k * dim].copy_from_slice(&q);
+        let DynamicsProjection { basis, rank } = DynamicsProjection::fit(embeddings, &mean, LATENT_DIM, &[]);
+        if rank == 0 { return None; }
         Some(Projection { dim, rank, revision, fitted_nodes: n, mean, basis })
     }
 
@@ -334,6 +342,7 @@ impl Projection {
         let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
         if dim == 0
             || rank == 0
+            || rank > dim
             || rank > LATENT_DIM
             || mean.len() != dim
             || basis.len() != LATENT_DIM * dim
@@ -418,17 +427,22 @@ impl Projection {
 // ── Model ──────────────────────────────────────────────────────────────────
 
 /// A graph node as the predictor sees it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct NodeInput {
+    pub created_at: Option<f64>,
     pub id: i32,
     pub domain: String,
     pub embedding: Vec<f32>,
 }
 
 /// A graph edge as the predictor sees it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct EdgeInput {
+    pub weight: Option<f32>,
+    pub created_at: Option<f64>,
+    #[serde(alias = "src")]
     pub source: i32,
+    #[serde(alias = "dst")]
     pub target: i32,
     pub edge_type: String,
 }
@@ -443,15 +457,29 @@ pub enum ModelKind {
     Translation,
     /// Ridge regression of the displacement on state and relation.
     Ridge,
+    ResidualMlp,
+    FullSpaceResidualMlp,
 }
 
-/// Leave-one-edge-out evidence for (or against) the predictor on one graph.
+/// Held-out evidence for (or against) the predictor on one graph.
 #[derive(Debug, Clone, Serialize)]
 pub struct Skill {
+    pub excluded_edges: usize,
+    pub split_mode: SplitMode,
+    pub dynamics_dim: usize,
+    pub mlp_mrr: f32,
+    pub mlp_effective_rank: f32,
+    pub mlp_dim: usize,
+    pub mlp_steps: usize,
+    pub mlp_z_vs_raw: Option<f32>,
+    pub eval_cutoff_ts: Option<f64>,
+    pub per_relation: Vec<RelationSkill>,
+    pub hits_at_1: f32,
+    pub hits_at_5: f32,
     pub nodes: usize,
     pub edges: usize,
     pub relations: usize,
-    /// Ranking queries evaluated (each held-out edge, in both directions).
+    /// Ranking queries evaluated.
     pub queries: usize,
     /// Held-out edges actually evaluated (a deterministic sample of `edges`),
     /// and the candidate nodes each target was ranked among.
@@ -466,7 +494,7 @@ pub struct Skill {
     pub baseline_mrr_latent_l2: f32,
     pub translation_mrr: f32,
     pub ridge_mrr: f32,
-    /// MRR of the better of translation and ridge.
+    /// MRR of the selected challenger.
     pub predictor_mrr: f32,
     pub candidate: ModelKind,
     /// Mean reciprocal-rank gain per held-out edge over the control it beats
@@ -480,6 +508,18 @@ pub struct Skill {
 impl Skill {
     fn none(nodes: usize, edges: usize, relations: usize, reason: &'static str) -> Skill {
         Skill {
+            excluded_edges: 0,
+            split_mode: SplitMode::LeaveOneOut,
+            dynamics_dim: DYNAMICS_DIM,
+            mlp_mrr: 0.,
+            mlp_effective_rank: 0.,
+            mlp_dim: 0,
+            mlp_steps: 0,
+            mlp_z_vs_raw: None,
+            eval_cutoff_ts: None,
+            per_relation: Vec::new(),
+            hits_at_1: 0.,
+            hits_at_5: 0.,
             nodes,
             edges,
             relations,
@@ -536,10 +576,10 @@ pub struct Model {
     /// Directed relation of a hop `(from, to)`.
     pairs: HashMap<(i32, i32), u16>,
     relations: usize,
-    translation: Vec<Latent>,
-    /// `LATENT_DIM × features`, row-major. Empty when ridge was not fitted.
-    ridge: Vec<f32>,
-    features: usize,
+    dynamics: Vec<Vector>,
+    linear: Linear,
+    mlp: Option<mlp::ResidualMlp>,
+    raw_units: Vec<Vec<f32>>,
     kind: ModelKind,
     skill: Skill,
     fit_micros: u64,
@@ -585,22 +625,6 @@ fn cholesky_solve(l: &[f64], p: usize, b: &mut [f64]) {
     }
 }
 
-/// Feature vector of a ridge sample: state, one-hot relation, bias.
-fn features(z: &Latent, relation: usize, relations: usize, out: &mut [f64]) {
-    for i in 0..LATENT_DIM {
-        out[i] = z[i] as f64;
-    }
-    for r in 0..relations {
-        out[LATENT_DIM + r] = 0.0;
-    }
-    out[LATENT_DIM + relation] = 1.0;
-    out[LATENT_DIM + relations] = 1.0;
-}
-
-fn mean(v: &[f32]) -> f32 {
-    if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 }
-}
-
 impl Model {
     /// A model that knows nothing and predicts nothing.
     pub fn empty() -> Model {
@@ -613,9 +637,10 @@ impl Model {
             edge_types: Vec::new(),
             pairs: HashMap::new(),
             relations: 0,
-            translation: Vec::new(),
-            ridge: Vec::new(),
-            features: 0,
+            dynamics: Vec::new(),
+            linear: Linear::default(),
+            mlp: None,
+            raw_units: vec![],
             kind: ModelKind::Copy,
             skill: Skill::none(0, 0, 0, "not_fitted"),
             fit_micros: 0,
@@ -626,7 +651,13 @@ impl Model {
     /// latents stay comparable across restarts; otherwise a new one is fitted.
     /// Always returns a model: without enough data it is gated to `Copy`.
     pub fn fit(nodes: &[NodeInput], edges: &[EdgeInput], projection: Option<Projection>) -> Model {
+        Self::fit_with_config(nodes, edges, projection, &DynamicsConfig::default())
+    }
+
+    pub fn fit_with_config(nodes: &[NodeInput], edges: &[EdgeInput], projection: Option<Projection>, config: &DynamicsConfig) -> Model {
         let started = std::time::Instant::now();
+        let mut filtered: Vec<_> = edges.iter().filter(|e| !config.excludes(&e.edge_type)).collect();
+        let excluded = edges.len() - filtered.len();
 
         // Nodes with a usable embedding, first occurrence of each id. A stored
         // projection of another width cannot encode this graph: refit.
@@ -647,6 +678,8 @@ impl Model {
         let Some(projection) = projection else {
             let mut model = Model::empty();
             model.skill = Skill::none(valid.len(), edges.len(), 0, "insufficient_data");
+            model.skill.excluded_edges = excluded;
+            model.skill.dynamics_dim = config.dynamics_dim.clamp(LATENT_DIM, MAX_D);
             return model;
         };
 
@@ -680,6 +713,9 @@ impl Model {
             })
             .collect();
 
+        let chrono = eval::chronological(&valid, &index, config);
+        filtered.extend(&chrono);
+        let edges = filtered.as_slice();
         // Edge types by frequency; the tail shares one "other" slot.
         let mut type_counts: HashMap<&str, usize> = HashMap::new();
         for e in edges {
@@ -699,7 +735,7 @@ impl Model {
         let relations = 2 * edge_types.len();
 
         // Usable edges as (source index, target index, type slot), deduplicated.
-        let mut triples: Vec<(usize, usize, usize)> = Vec::new();
+        let mut triples: Vec<Edge> = Vec::new();
         let mut seen_triples: HashSet<(usize, usize, usize)> = HashSet::new();
         let mut pairs: HashMap<(i32, i32), u16> = HashMap::new();
         for e in edges {
@@ -711,7 +747,7 @@ impl Model {
             if !seen_triples.insert((s, t, slot)) {
                 continue;
             }
-            triples.push((s, t, slot));
+            triples.push(Edge::new(s, t, slot, e));
             pairs.entry((e.source, e.target)).or_insert((2 * slot) as u16);
             pairs.entry((e.target, e.source)).or_insert((2 * slot + 1) as u16);
         }
@@ -725,331 +761,52 @@ impl Model {
             edge_types,
             pairs,
             relations,
-            translation: vec![[0.0; LATENT_DIM]; relations],
-            ridge: Vec::new(),
-            features: LATENT_DIM + relations + 1,
+            dynamics: Vec::new(),
+            linear: Linear::default(),
+            mlp: None,
+            raw_units: vec![],
             kind: ModelKind::Copy,
             skill: Skill::none(0, 0, 0, "insufficient_data"),
             fit_micros: 0,
         };
-        model.train(&triples, &raw);
+        model.train(&triples, &raw, config);
+        model.skill.excluded_edges = excluded;
         model.fit_micros = started.elapsed().as_micros() as u64;
         model
     }
 
-    /// Fit translation and ridge, evaluate both leave-one-edge-out against the
-    /// cosine baselines, and keep the better one only if it clears the gate.
-    fn train(&mut self, triples: &[(usize, usize, usize)], raw: &[&[f32]]) {
-        let n = self.latents.len();
-        let relations = self.relations;
-        let p = self.features;
-        self.skill = Skill::none(n, triples.len(), relations, "insufficient_data");
-        if triples.is_empty() || relations == 0 || p > FEATURES_MAX {
-            return;
-        }
-
-        let displacement = |from: usize, to: usize| -> [f64; LATENT_DIM] {
-            let mut y = [0.0f64; LATENT_DIM];
-            for d in 0..LATENT_DIM {
-                y[d] = (self.latents[to][d] - self.latents[from][d]) as f64;
-            }
-            y
-        };
-
-        // Translation: per directed relation, the sum and count of displacements.
-        let mut sums = vec![[0.0f64; LATENT_DIM]; relations];
-        let mut counts = vec![0.0f64; relations];
-        // Ridge: normal equations over both directions of every edge.
-        let mut a = vec![0.0f64; p * p];
-        let mut b = vec![0.0f64; p * LATENT_DIM];
-        let mut phi = [0.0f64; FEATURES_MAX];
-        // Known targets of (from, relation), for filtered ranking.
-        let mut known: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-        for &(s, t, slot) in triples {
-            for (from, to, rel) in [(s, t, 2 * slot), (t, s, 2 * slot + 1)] {
-                let y = displacement(from, to);
-                for d in 0..LATENT_DIM {
-                    sums[rel][d] += y[d];
-                }
-                counts[rel] += 1.0;
-                features(&self.latents[from], rel, relations, &mut phi[..p]);
-                for i in 0..p {
-                    if phi[i] == 0.0 {
-                        continue;
-                    }
-                    for j in 0..p {
-                        a[i * p + j] += phi[i] * phi[j];
-                    }
-                    for d in 0..LATENT_DIM {
-                        b[i * LATENT_DIM + d] += phi[i] * y[d];
-                    }
-                }
-                known.entry((from, rel)).or_default().push(to);
-            }
-        }
-
-        let trace: f64 = (0..p).map(|i| a[i * p + i]).sum();
-        let lambda = (RIDGE_RELATIVE_LAMBDA * trace / p as f64).max(1e-6);
-        for i in 0..p {
-            a[i * p + i] += lambda;
-        }
-        // A⁻¹ and W = A⁻¹B (p × LATENT_DIM), when A factorises.
-        let mut inverse = vec![0.0f64; p * p];
-        let mut weights = vec![0.0f64; p * LATENT_DIM];
-        let ridge_ok = cholesky(&mut a, p);
-        if ridge_ok {
-            let mut column = vec![0.0f64; p];
-            for i in 0..p {
-                column.fill(0.0);
-                column[i] = 1.0;
-                cholesky_solve(&a, p, &mut column);
-                for k in 0..p {
-                    inverse[k * p + i] = column[k];
-                }
-            }
-            for i in 0..p {
-                for k in 0..p {
-                    let w = inverse[i * p + k];
-                    if w == 0.0 {
-                        continue;
-                    }
-                    for d in 0..LATENT_DIM {
-                        weights[i * LATENT_DIM + d] += w * b[k * LATENT_DIM + d];
-                    }
-                }
-            }
-        }
-
-        // ── Leave-one-edge-out ranking ──
-        let raw_norms: Vec<f32> = raw.iter().map(|e| norm(e)).collect();
-        let candidate_stride = n.div_ceil(RANK_CANDIDATE_CAP).max(1);
-        let candidates: Vec<usize> = (0..n).step_by(candidate_stride).collect();
-        let edge_stride = triples.len().div_ceil(LOO_EDGE_CAP).max(1);
-        // Reciprocal ranks per query: raw cosine, latent cosine, latent L2
-        // persistence (the matched-metric control), translation, ridge.
-        const COLUMNS: usize = 5;
-        let mut rr: Vec<[f32; COLUMNS]> = Vec::new();
-        let mut phi_f = [0.0f64; FEATURES_MAX];
-        let mut phi_b = [0.0f64; FEATURES_MAX];
-        let mut u_f = vec![0.0f64; p];
-        let mut u_b = vec![0.0f64; p];
-
-        for &(s, t, slot) in triples.iter().step_by(edge_stride) {
-            let (rel_f, rel_b) = (2 * slot, 2 * slot + 1);
-            let y_f = displacement(s, t);
-            let y_b = displacement(t, s);
-
-            // Translation with this edge's own displacement removed.
-            let held_out = |rel: usize, y: &[f64; LATENT_DIM], from: usize| -> Latent {
-                let mut z = self.latents[from];
-                let denom = (counts[rel] - 1.0).max(0.0) + TRANSLATION_SHRINK;
-                for d in 0..LATENT_DIM {
-                    z[d] += ((sums[rel][d] - y[d]) / denom) as f32;
-                }
-                z
-            };
-            let translation_f = held_out(rel_f, &y_f, s);
-            let translation_b = held_out(rel_b, &y_b, t);
-
-            // Ridge with both samples of this edge removed, in closed form:
-            // held-out residuals = (I − H_SS)⁻¹ · in-sample residuals.
-            let mut ridge_f = self.latents[s];
-            let mut ridge_b = self.latents[t];
-            if ridge_ok {
-                features(&self.latents[s], rel_f, relations, &mut phi_f[..p]);
-                features(&self.latents[t], rel_b, relations, &mut phi_b[..p]);
-                for i in 0..p {
-                    let (mut acc_f, mut acc_b) = (0.0f64, 0.0f64);
-                    for k in 0..p {
-                        acc_f += inverse[i * p + k] * phi_f[k];
-                        acc_b += inverse[i * p + k] * phi_b[k];
-                    }
-                    u_f[i] = acc_f;
-                    u_b[i] = acc_b;
-                }
-                let (mut h_ff, mut h_fb, mut h_bb) = (0.0f64, 0.0f64, 0.0f64);
-                for i in 0..p {
-                    h_ff += phi_f[i] * u_f[i];
-                    h_fb += phi_f[i] * u_b[i];
-                    h_bb += phi_b[i] * u_b[i];
-                }
-                let det = (1.0 - h_ff) * (1.0 - h_bb) - h_fb * h_fb;
-                if det.abs() > 1e-9 {
-                    for d in 0..LATENT_DIM {
-                        let (mut fit_f, mut fit_b) = (0.0f64, 0.0f64);
-                        for i in 0..p {
-                            fit_f += phi_f[i] * weights[i * LATENT_DIM + d];
-                            fit_b += phi_b[i] * weights[i * LATENT_DIM + d];
-                        }
-                        let (e_f, e_b) = (y_f[d] - fit_f, y_b[d] - fit_b);
-                        let loo_f = ((1.0 - h_bb) * e_f + h_fb * e_b) / det;
-                        let loo_b = (h_fb * e_f + (1.0 - h_ff) * e_b) / det;
-                        ridge_f[d] += (y_f[d] - loo_f) as f32;
-                        ridge_b[d] += (y_b[d] - loo_b) as f32;
-                    }
-                }
-            }
-
-            for (from, to, rel, translated, regressed) in
-                [(s, t, rel_f, translation_f, ridge_f), (t, s, rel_b, translation_b, ridge_b)]
-            {
-                let others = known.get(&(from, rel));
-                let score = |c: usize| -> [f32; COLUMNS] {
-                    let raw_denominator = raw_norms[from] * raw_norms[c];
-                    [
-                        if raw_denominator <= 1e-12 { 0.0 } else { dot(raw[from], raw[c]) / raw_denominator },
-                        cosine(&self.latents[from], &self.latents[c]),
-                        // Same metric as the predictors, zero displacement.
-                        -l2(&self.latents[from], &self.latents[c]),
-                        -l2(&translated, &self.latents[c]),
-                        -l2(&regressed, &self.latents[c]),
-                    ]
-                };
-                let target = score(to);
-                let mut better = [0.0f32; COLUMNS];
-                let mut ties = [0.0f32; COLUMNS];
-                for &c in &candidates {
-                    if c == from || c == to || others.is_some_and(|o| o.contains(&c)) {
-                        continue;
-                    }
-                    let scored = score(c);
-                    for k in 0..COLUMNS {
-                        if scored[k] > target[k] {
-                            better[k] += 1.0;
-                        } else if scored[k] == target[k] {
-                            ties[k] += 1.0;
-                        }
-                    }
-                }
-                let mut row = [0.0f32; COLUMNS];
-                for k in 0..COLUMNS {
-                    row[k] = 1.0 / (1.0 + better[k] + ties[k] / 2.0);
-                }
-                rr.push(row);
-            }
-        }
-
-        // ── Gate ──
-        // The challenger must beat every control: both cosine rankings and,
-        // above all, persistence under its own metric. Without the last one a
-        // predictor whose displacement is zero could "win" purely because L2
-        // and cosine rank unnormalised latents differently.
-        let column = |k: usize| -> Vec<f32> { rr.iter().map(|r| r[k]).collect() };
-        let controls = [column(0), column(1), column(2)];
-        let (translation_rr, ridge_rr) = (column(3), column(4));
-        let control_mrr = [mean(&controls[0]), mean(&controls[1]), mean(&controls[2])];
-        let (translation_mrr, ridge_mrr) = (mean(&translation_rr), mean(&ridge_rr));
-        let (candidate, predicted) = if ridge_ok && ridge_mrr > translation_mrr {
-            (ModelKind::Ridge, &ridge_rr)
-        } else {
-            (ModelKind::Translation, &translation_rr)
-        };
-        let queries = rr.len();
-        let evaluated_edges = queries / 2;
-        let baseline_mrr = control_mrr.iter().copied().fold(0.0f32, f32::max);
-        let predictor_mrr = translation_mrr.max(if ridge_ok { ridge_mrr } else { 0.0 });
-        let enough = n >= GATE_MIN_NODES && queries >= GATE_MIN_QUERIES;
-        // Both directions of one held-out edge are correlated, so the gain is
-        // averaged per edge before its standard error is taken.
-        let mut skilled = enough;
-        let (mut gain, mut stderr, mut weakest) = (0.0f32, 0.0f32, f32::INFINITY);
-        for (control, mrr) in controls.iter().zip(control_mrr.iter()) {
-            let gains: Vec<f32> = (0..evaluated_edges)
-                .map(|e| ((predicted[2 * e] - control[2 * e]) + (predicted[2 * e + 1] - control[2 * e + 1])) / 2.0)
-                .collect();
-            let g = mean(&gains);
-            let se = if gains.len() > 1 {
-                let variance = gains.iter().map(|x| (x - g) * (x - g)).sum::<f32>() / (gains.len() - 1) as f32;
-                (variance / gains.len() as f32).sqrt()
-            } else {
-                0.0
-            };
-            skilled &= g > 0.0 && predictor_mrr >= mrr * GATE_RELATIVE_MARGIN && g >= GATE_Z * se;
-            // Report the control that leaves the least room.
-            let room = g - GATE_Z * se;
-            if room < weakest {
-                weakest = room;
-                gain = g;
-                stderr = se;
-            }
-        }
-        self.skill = Skill {
-            nodes: n,
-            edges: triples.len(),
-            relations,
-            queries,
-            evaluated_edges,
-            ranked_candidates: candidates.len(),
-            baseline_mrr,
-            baseline_mrr_raw_cosine: control_mrr[0],
-            baseline_mrr_latent_cosine: control_mrr[1],
-            baseline_mrr_latent_l2: control_mrr[2],
-            translation_mrr,
-            ridge_mrr: if ridge_ok { ridge_mrr } else { 0.0 },
-            predictor_mrr,
-            candidate,
-            mean_rr_gain: gain,
-            gain_stderr: stderr,
-            skilled,
-            reason: if !enough {
-                "insufficient_data"
-            } else if skilled {
-                "beats_all_baselines"
-            } else {
-                "no_skill_over_baselines"
-            },
-        };
-        if !skilled {
-            return;
-        }
-
-        // Final weights from every edge.
-        for rel in 0..relations {
-            let denom = counts[rel] + TRANSLATION_SHRINK;
-            for d in 0..LATENT_DIM {
-                self.translation[rel][d] = (sums[rel][d] / denom) as f32;
-            }
-        }
-        if ridge_ok {
-            let mut ridge = vec![0.0f32; LATENT_DIM * p];
-            for d in 0..LATENT_DIM {
-                for i in 0..p {
-                    ridge[d * p + i] = weights[i * LATENT_DIM + d] as f32;
-                }
-            }
-            self.ridge = ridge;
-        }
-        self.kind = candidate;
+    pub(crate) fn add_excluded_edges(&mut self, count: usize) {
+        self.skill.excluded_edges += count;
     }
 
     /// One prediction step: the expected next latent after following
-    /// `relation` from `z`. No allocation. `Copy` (gated) returns `z`.
+    /// `relation` from `z`. `Copy` (gated) returns `z`.
     #[inline]
     pub fn predict(&self, z: &Latent, relation: usize) -> Latent {
         if relation >= self.relations {
             return *z;
         }
-        let mut out = *z;
-        match self.kind {
-            ModelKind::Copy => {}
-            ModelKind::Translation => {
-                let t = &self.translation[relation];
-                for d in 0..LATENT_DIM {
-                    out[d] += t[d];
+        let out = if self.kind == ModelKind::FullSpaceResidualMlp {
+            let p = self.projection.as_ref().unwrap();
+            let mut x = p.mean.clone();
+            for (&a, row) in z.iter().zip(p.basis.chunks_exact(p.dim)) {
+                for (v, q) in x.iter_mut().zip(row) {
+                    *v += a * q;
                 }
             }
-            ModelKind::Ridge => {
-                let p = self.features;
-                for d in 0..LATENT_DIM {
-                    let row = &self.ridge[d * p..(d + 1) * p];
-                    let mut acc = row[LATENT_DIM + relation] + row[p - 1];
-                    for i in 0..LATENT_DIM {
-                        acc += row[i] * z[i];
-                    }
-                    out[d] += acc;
-                }
-            }
-        }
+            p.project(&self.mlp.as_ref().unwrap().predict_unit(&mlp::normalize(&x), relation))
+                .unwrap_or(*z)
+        } else if self.kind == ModelKind::ResidualMlp {
+            let mut lifted = [0.; MAX_D];
+            lifted[..LATENT_DIM].copy_from_slice(z);
+            let next = self.predict_full(&lifted, relation);
+            let mut out = [0.; LATENT_DIM];
+            out.copy_from_slice(&next[..LATENT_DIM]);
+            out
+        } else {
+            // Zero-lift and slice a linear map by evaluating its leading block.
+            self.linear.predict(z, relation, self.skill.dynamics_dim, self.kind)
+        };
         // An overflowing prediction is not a prediction: fall back to persistence.
         if out.iter().any(|v| !v.is_finite()) {
             return *z;
@@ -1059,35 +816,87 @@ impl Model {
 
     /// Bounded beam rollout towards `goal`: every directed relation is tried
     /// at each step, the `beam` best partial trajectories survive. Shadow
-    /// only: the result is recorded, never acted on. No allocation.
+    /// only: the result is recorded, never acted on.
     /// `None` while the model is gated.
     pub fn rollout(&self, start: &Latent, goal: &Latent, horizon: usize, beam: usize) -> Option<Rollout> {
         if self.kind == ModelKind::Copy || self.relations == 0 {
             return None;
         }
-        #[derive(Clone, Copy)]
-        struct Item {
-            z: Latent,
+        self.beam_search(
+            *start,
+            horizon,
+            beam,
+            |x, r| self.predict(x, r),
+            |x| cosine(x, goal),
+            |x| Some(*x),
+        )
+    }
+
+    /// One raw-space step for the full-width model.
+    pub fn predict_from_node(&self, id: i32, relation: usize) -> Option<Vec<f32>> {
+        if self.kind != ModelKind::FullSpaceResidualMlp || relation >= self.relations {
+            return None;
+        }
+        Some(
+            self.mlp
+                .as_ref()?
+                .predict_unit(&self.raw_units[*self.index.get(&id)?], relation),
+        )
+    }
+
+    /// Keep every intermediate state and the goal in raw space until returning the endpoint.
+    pub fn rollout_from_node(&self, start: i32, goal: i32, horizon: usize, beam: usize) -> Option<Rollout> {
+        if self.kind != ModelKind::FullSpaceResidualMlp {
+            return self.rollout(&self.latent(start)?, &self.latent(goal)?, horizon, beam);
+        }
+        let net = self.mlp.as_ref()?;
+        let target = &self.raw_units[*self.index.get(&goal)?];
+        self.beam_search(
+            self.raw_units[*self.index.get(&start)?].clone(),
+            horizon,
+            beam,
+            |x, r| net.predict_unit(x, r),
+            |x| dot(x, target),
+            |x| self.project(x),
+        )
+    }
+
+    fn beam_search<T: Clone>(
+        &self,
+        start: T,
+        horizon: usize,
+        beam: usize,
+        step: impl Fn(&T, usize) -> T,
+        similarity: impl Fn(&T) -> f32,
+        project: impl Fn(&T) -> Option<Latent>,
+    ) -> Option<Rollout> {
+        #[derive(Clone)]
+        struct Item<T> {
+            z: T,
             score: f32,
             first: usize,
         }
         let horizon = horizon.clamp(1, MAX_HORIZON);
         let beam = beam.clamp(1, MAX_BEAM);
-        let blank = Item { z: *start, score: 0.0, first: usize::MAX };
-        let mut frontier = [blank; MAX_BEAM];
+        let blank = Item {
+            z: start,
+            score: 0.0,
+            first: usize::MAX,
+        };
+        let mut frontier = std::array::from_fn::<_, MAX_BEAM, _>(|_| blank.clone());
         let mut width = 1;
         let mut evaluations = 0u32;
         let mut discount = 1.0f32;
         for _ in 0..horizon {
-            let mut next = [blank; MAX_BEAM];
+            let mut next = std::array::from_fn::<_, MAX_BEAM, _>(|_| blank.clone());
             let mut next_width = 0;
             for item in frontier.iter().take(width) {
                 for relation in 0..self.relations {
-                    let z = self.predict(&item.z, relation);
+                    let z = step(&item.z, relation);
                     evaluations += 1;
                     let candidate = Item {
+                        score: item.score + discount * similarity(&z),
                         z,
-                        score: item.score + discount * cosine(&z, goal),
                         first: if item.first == usize::MAX { relation } else { item.first },
                     };
                     if next_width < beam {
@@ -1110,29 +919,46 @@ impl Model {
             width = next_width;
             discount *= ROLLOUT_DISCOUNT;
         }
-        let mut best = frontier[0];
+        let mut best = &frontier[0];
         for item in frontier.iter().take(width).skip(1) {
             if item.score > best.score {
-                best = *item;
+                best = item;
             }
         }
-        Some(Rollout { first_relation: best.first, score: best.score, end: best.z, evaluations })
+        Some(Rollout {
+            first_relation: best.first,
+            score: best.score,
+            end: project(&best.z)?,
+            evaluations,
+        })
     }
 
     /// Surprise of a walk, hop by hop. `None` when no hop has both ends known.
     pub fn walk_surprise(&self, path: &[i32]) -> Option<WalkSurprise> {
         let (mut hops, mut control, mut predicted) = (0usize, 0.0f32, 0.0f32);
         for w in path.windows(2) {
-            let (Some(&a), Some(&b)) = (self.index.get(&w[0]), self.index.get(&w[1])) else { continue };
+            let (Some(&a), Some(&b)) = (self.index.get(&w[0]), self.index.get(&w[1])) else {
+                continue;
+            };
             if a == b {
                 continue;
             }
-            let (za, zb) = (&self.latents[a], &self.latents[b]);
+            let (za, zb): (&[f32], &[f32]) = if self.kind == ModelKind::FullSpaceResidualMlp {
+                (&self.raw_units[a], &self.raw_units[b])
+            } else if self.dynamics.is_empty() {
+                (&self.latents[a], &self.latents[b])
+            } else {
+                let d = self.skill.dynamics_dim;
+                (&self.dynamics[a][..d], &self.dynamics[b][..d])
+            };
             let distance = 1.0 - cosine(za, zb);
             control += distance;
             predicted += match self.pairs.get(&(w[0], w[1])) {
+                Some(&relation) if self.kind == ModelKind::FullSpaceResidualMlp => {
+                    1. - cosine(&self.mlp.as_ref()?.predict_unit(za, relation as usize), zb)
+                }
                 Some(&relation) if self.kind != ModelKind::Copy => {
-                    1.0 - cosine(&self.predict(za, relation as usize), zb)
+                    1.0 - cosine(&self.predict_full(&self.dynamics[a], relation as usize)[..zb.len()], zb)
                 }
                 _ => distance,
             };
@@ -1214,12 +1040,14 @@ impl Model {
     }
 
     /// The same weights on another rung of the ladder, for benchmarks and
-    /// ablations. `None` when the model is gated or that rung was not fitted.
+    /// ablations. A losing MLP is available only with `retain_mlp` enabled.
     pub fn as_kind(&self, kind: ModelKind) -> Option<Model> {
         let available = match kind {
             ModelKind::Copy => true,
-            ModelKind::Translation => self.kind != ModelKind::Copy,
-            ModelKind::Ridge => self.kind != ModelKind::Copy && !self.ridge.is_empty(),
+            ModelKind::Translation => self.skill.skilled && self.kind != ModelKind::Copy,
+            ModelKind::Ridge => self.kind != ModelKind::Copy && !self.linear.ridge.is_empty(),
+            ModelKind::ResidualMlp => self.mlp.is_some() && self.raw_units.is_empty(),
+            ModelKind::FullSpaceResidualMlp => self.mlp.is_some() && !self.raw_units.is_empty(),
         };
         available.then(|| Model { kind, ..self.clone() })
     }
@@ -1239,6 +1067,7 @@ impl Model {
             "revision": self.revision(),
             "encoder_version": ENCODER_VERSION,
             "latent_dim": LATENT_DIM,
+            "dynamics_dim": self.skill.dynamics_dim,
             "latent_rank": self.projection.as_ref().map(|p| p.rank()).unwrap_or(0),
             "embedding_dim": self.projection.as_ref().map(|p| p.dim()).unwrap_or(0),
             "kind": self.kind,
@@ -1279,10 +1108,10 @@ pub fn synthetic_graph(seed: u64, chains: usize, dim: usize) -> (Vec<NodeInput>,
             let embedding: Vec<f32> = (0..dim)
                 .map(|i| base[i] + shift.map(|s| s[i]).unwrap_or(0.0) + gauss(&mut rng) * 0.01 * scale)
                 .collect();
-            nodes.push(NodeInput { id: id + offset, domain: domain.to_string(), embedding });
+            nodes.push(NodeInput { created_at: None, id: id + offset, domain: domain.to_string(), embedding });
         }
         for (source, target, edge_type) in [(id, id + 1, "leads_to"), (id, id + 2, "contrasts"), (id + 1, id + 2, "refines")] {
-            edges.push(EdgeInput { source, target, edge_type: edge_type.to_string() });
+            edges.push(EdgeInput { weight: None, created_at: None, source, target, edge_type: edge_type.to_string() });
         }
     }
     (nodes, edges)

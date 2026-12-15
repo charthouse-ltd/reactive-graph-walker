@@ -62,7 +62,7 @@ fn main() {
         let starts: Vec<Latent> = (0..chains).filter_map(|k| model.latent((k * 3) as i32 + 1)).collect();
         let Some(goal) = model.domain_centroid("gamma") else { continue };
         let relations = model.relations().max(1);
-        for kind in [ModelKind::Translation, ModelKind::Ridge] {
+        for kind in [ModelKind::Translation, ModelKind::Ridge, ModelKind::ResidualMlp] {
             let Some(variant) = model.as_kind(kind) else {
                 println!("  {kind:?}: not available (model gated)");
                 continue;
