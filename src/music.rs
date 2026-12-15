@@ -512,19 +512,36 @@ const RELEASE_SECONDS: f64 = 0.09;
 /// Fundamental and three overtones, each half as loud as the one below.
 const PARTIALS: [f64; 4] = [1.0, 0.5, 0.25, 0.125];
 
+/// Whole bars at `tempo_bpm` whose rendering, release tail included, fits in
+/// `max_seconds`. 0 when not even one bar does; at most [`MAX_BARS`].
+pub fn bars_within(tempo_bpm: u16, max_seconds: f64) -> u16 {
+    let bar_seconds = BEATS_PER_BAR as f64 * 60.0 / tempo_bpm.max(1) as f64;
+    let bars = ((max_seconds - RELEASE_SECONDS) / bar_seconds).floor();
+    if bars.is_finite() && bars >= 1.0 { bars.min(MAX_BARS as f64) as u16 } else { 0 }
+}
+
 /// Render a score to a mono 16-bit PCM WAV file with additive oscillators.
 /// No model, no samples, no dependency. The sample rate is clamped to
 /// 8..48 kHz and the length to [`MAX_WAV_SECONDS`], so the result is at most
 /// `44 + 2 × 48 000 × 60` bytes.
 pub fn render_wav(composition: &Composition, sample_rate: u32) -> Vec<u8> {
+    render_wav_within(composition, sample_rate, MAX_WAV_SECONDS as f64)
+}
+
+/// [`render_wav`] with a ceiling on the rendered length: the PCM data is
+/// never longer than `max_seconds` (itself at most [`MAX_WAV_SECONDS`]),
+/// release tail included. A score that runs longer is cut off there; callers
+/// that want whole bars size the score with [`bars_within`] first.
+pub fn render_wav_within(composition: &Composition, sample_rate: u32, max_seconds: f64) -> Vec<u8> {
     let rate = sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE);
     let last_tick = composition
         .notes
         .iter()
         .map(|n| n.start_tick.saturating_add(n.duration_ticks))
         .fold(composition.total_ticks, u32::max);
-    let seconds = (composition.seconds_at(last_tick) + RELEASE_SECONDS).min(MAX_WAV_SECONDS as f64);
-    let samples = (seconds * rate as f64) as usize;
+    let ceiling = if max_seconds.is_finite() { max_seconds.clamp(0.0, MAX_WAV_SECONDS as f64) } else { 0.0 };
+    let seconds = (composition.seconds_at(last_tick) + RELEASE_SECONDS).min(ceiling);
+    let samples = ((seconds * rate as f64) as usize).min((ceiling * rate as f64) as usize);
     let release = (RELEASE_SECONDS * rate as f64) as usize;
 
     let mut mix = vec![0.0f32; samples];
@@ -886,6 +903,55 @@ mod tests {
         let mut clamped = ComposerState::new(0);
         assert_eq!(compose_from_frame(&mut clamped, &frame(), u16::MAX).total_ticks, MAX_BARS as u32 * BAR_TICKS);
         assert_eq!(compose_from_frame(&mut clamped, &frame(), 0).total_ticks, BAR_TICKS);
+    }
+
+    #[test]
+    fn a_duration_ceiling_holds_at_the_final_sample_count() {
+        let seconds = |wav: &[u8], rate: u32| (wav.len() - WAV_HEADER_BYTES) as f64 / (2.0 * rate as f64);
+        // The release tail is part of the budget: 30 s at 120 BPM is 14 bars, not 15.
+        for (tempo, limit, bars) in [
+            (60, 1.0, 0), (60, 3.0, 0), (60, 4.0, 0), (60, 5.0, 1), (60, 30.0, 7),
+            (120, 30.0, 14), (160, 30.0, 19), (160, 1.0, 0), (160, 2.0, 1),
+            (160, 1e9, MAX_BARS), (0, 30.0, 0), (120, 0.0, 0), (120, -1.0, 0), (120, f64::NAN, 0),
+        ] {
+            assert_eq!(bars_within(tempo, limit), bars, "{tempo} BPM within {limit} s");
+        }
+
+        // Whole bars sized with `bars_within` fit, at any sample rate.
+        for (arousal, tempo, limit) in [(0.0, 60, 30.0), (0.6, 120, 30.0), (1.0, 160, 30.0), (0.0, 60, 5.0)] {
+            let frame = ExpressionFrame::from_affect(0.0, arousal, 0.5);
+            assert_eq!(affect_to_music(0.0, arousal, 0.5).tempo_bpm, tempo);
+            let bars = bars_within(tempo, limit);
+            let mut state = ComposerState::new(1);
+            let composition = compose_from_frame(&mut state, &frame, bars);
+            assert_eq!(state.phrase_position, bars, "the state is what was composed");
+            for rate in [8_000, 44_100] {
+                let wav = render_wav_within(&composition, rate, limit);
+                assert!(seconds(&wav, rate) <= limit, "{tempo} BPM: {} s", seconds(&wav, rate));
+                assert_eq!(wav, render_wav(&composition, rate), "nothing had to be cut");
+            }
+            // One bar more would not have fitted.
+            let over = compose_from_frame(&mut ComposerState::new(1), &frame, bars + 1);
+            assert!(seconds(&render_wav(&over, 8_000), 8_000) > limit);
+        }
+
+        // A score longer than the ceiling is cut at the ceiling, to the sample:
+        // one 4 s bar at 60 BPM never comes out as 4.09 s under a 1 s or 3 s limit.
+        let bar = compose_from_frame(&mut ComposerState::new(1), &ExpressionFrame::from_affect(0.0, 0.0, 0.5), 1);
+        assert!((seconds(&render_wav(&bar, 8_000), 8_000) - 4.09).abs() < 1e-3);
+        for limit in [1.0, 3.0] {
+            for rate in [8_000u32, 44_100] {
+                let wav = render_wav_within(&bar, rate, limit);
+                assert_eq!(wav.len(), WAV_HEADER_BYTES + 2 * (limit * rate as f64) as usize);
+                assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize, wav.len() - WAV_HEADER_BYTES);
+                assert!(seconds(&wav, rate) <= limit);
+            }
+        }
+        for limit in [0.0, -1.0, f64::NAN] {
+            assert_eq!(render_wav_within(&bar, 8_000, limit).len(), WAV_HEADER_BYTES);
+        }
+        assert_eq!(render_wav_within(&bar, 8_000, f64::INFINITY).len(), WAV_HEADER_BYTES, "not a limit");
+        assert_eq!(render_wav_within(&bar, 8_000, 1e9), render_wav(&bar, 8_000), "the absolute ceiling still applies");
     }
 
     #[test]

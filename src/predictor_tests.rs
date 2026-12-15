@@ -757,6 +757,117 @@ fn trajectory_observation_is_read_only_and_bound_to_one_projection() {
 }
 
 #[test]
+fn refit_never_mixes_projection_revisions_into_trajectory_or_evidence() {
+    let (model, nodes) = structured();
+    let engine = observing("alpha", &model);
+
+    // Revision 1: enough resolved outcomes for a learned action mean and a
+    // calibrated surprise, then two more decisions (A and B).
+    for i in 0..30 {
+        let k = i % CHAINS;
+        let id = decide(&engine, k, "explore", Delivery::Sent);
+        engine.resolve(id, Some(nodes[k * 3 + 1].embedding.as_slice()), Some(true));
+    }
+    let first = decide(&engine, 0, "explore", Delivery::Sent);
+    let second = decide(&engine, 1, "explore", Delivery::Sent);
+    assert_eq!(engine.transition(second).unwrap().predictor, "action_mean");
+    let before = engine.trajectory_observation().unwrap();
+    assert_eq!(before.revision, model.revision());
+    assert!(before.predicted_next.is_some() && before.resolved_surprise.is_some(), "revision 1 had evidence");
+
+    // Revision 2 is published over a ledger that still holds revision 1.
+    let (other_nodes, other_edges) = synthetic_graph(8, CHAINS, DIM);
+    let refit = Model::fit(&other_nodes, &other_edges, None);
+    assert_ne!(refit.revision(), model.revision());
+    engine.publish(refit.clone());
+    assert_eq!(engine.trajectory_observation(), None);
+    assert_eq!(engine.diagnostics()["residuals"]["n"], 0, "revision 1 residuals calibrate nothing now");
+    assert!(engine.diagnostics()["actions"].as_object().unwrap().is_empty(), "revision 1 action evidence is left behind");
+
+    // C, D and E: each of the first three captures sees revision 2 only.
+    let new = |k: usize| refit.encode_path(&[a(k)]).unwrap();
+    let old: Vec<Latent> = (0..CHAINS).map(|k| model.encode_path(&[a(k)]).unwrap()).collect();
+    let mut captured = Vec::new();
+    for (n, k) in [2usize, 3, 4].into_iter().enumerate() {
+        let id = decide(&engine, k, "explore", Delivery::Sent);
+        captured.push(id);
+        let t = engine.transition(id).unwrap();
+        assert_eq!(t.model_revision, refit.revision());
+        assert_eq!(t.predictor, "persistence", "capture {n}: no revision 1 action mean");
+        assert_eq!(t.predicted_next.as_slice(), t.state(), "capture {n}: nothing was added to the state");
+        assert_eq!(t.history_len as usize, n + 1, "capture {n}: only revision 2 predecessors count");
+        let expected: Vec<Latent> = (2..=k).map(new).collect();
+        for block in t.state_history.chunks_exact(LATENT_DIM) {
+            assert!(expected.iter().any(|z| z.as_slice() == block), "capture {n}: stored history is revision 2");
+        }
+
+        let observation = engine.trajectory_observation().unwrap();
+        assert_eq!(observation.revision, refit.revision());
+        assert_eq!(observation.states, expected, "capture {n}");
+        let regions: Vec<Latent> = (2..k).rev().map(new).collect();
+        assert_eq!(observation.known_regions, regions, "capture {n}");
+        for z in observation.states.iter().chain(&observation.known_regions) {
+            assert!(!old.contains(z), "capture {n}: a revision 1 latent leaked");
+        }
+        assert_eq!((observation.predicted_next, observation.resolved_surprise), (None, None), "capture {n}");
+    }
+
+    // A late outcome for a revision 1 decision is recorded without a latent
+    // and adds no evidence; a revision 2 outcome starts the evidence afresh.
+    engine.resolve(first, Some(other_nodes[1].embedding.as_slice()), Some(true));
+    assert_eq!(engine.transition(first).unwrap().status, TransitionStatus::Observed);
+    assert_eq!(engine.diagnostics()["residuals"]["n"], 0);
+    engine.resolve(captured[0], Some(other_nodes[2 * 3 + 1].embedding.as_slice()), Some(true));
+    assert_eq!(engine.diagnostics()["residuals"]["n"], 1);
+    assert_eq!(engine.transition(captured[0]).unwrap().surprise, None, "thirty revision 1 residuals do not calibrate it");
+    assert_eq!(engine.trajectory_observation().unwrap().resolved_surprise, None);
+}
+
+#[test]
+fn trajectory_reports_a_calibrated_surprise_and_breaks_ties_by_correlation_id() {
+    let (model, nodes) = structured();
+    let engine = observing("alpha", &model);
+
+    // Eight ordinary outcomes ("explore" from a(k) ends at b(k)): residuals,
+    // but nothing to calibrate against yet.
+    for k in 0..CALIBRATION_MIN {
+        let id = decide(&engine, k, "explore", Delivery::Sent);
+        engine.resolve(id, Some(nodes[k * 3 + 1].embedding.as_slice()), Some(true));
+        assert_eq!(engine.transition(id).unwrap().surprise, None, "outcome {k}");
+        assert_eq!(engine.trajectory_observation().unwrap().resolved_surprise, None, "outcome {k}");
+    }
+    // The ninth ends somewhere else entirely: calibrated against eight
+    // residuals of the same revision, and clearly not zero.
+    let odd = decide(&engine, CALIBRATION_MIN, "explore", Delivery::Sent);
+    let far: Vec<f32> = nodes[CALIBRATION_MIN * 3 + 1].embedding.iter().map(|x| -6.0 * x).collect();
+    engine.resolve(odd, Some(far.as_slice()), Some(true));
+    let resolved = engine.transition(odd).unwrap();
+    let surprise = resolved.surprise.expect("calibrated");
+    assert!(surprise > 0.0 && surprise <= 1.0, "{surprise} for error {:?}", resolved.prediction_error);
+    assert_eq!(engine.trajectory_observation().unwrap().resolved_surprise, Some(surprise));
+
+    // Two outcomes observed at the same instant: the higher correlation id is
+    // the later one, whatever order the map yields them in.
+    let ordinary = decide(&engine, 0, "explore", Delivery::Sent);
+    engine.resolve(ordinary, Some(nodes[1].embedding.as_slice()), Some(true));
+    let (low, high) = (odd.min(ordinary), odd.max(ordinary));
+    for (low_surprise, high_surprise) in [(0.25, 0.75), (0.75, 0.25)] {
+        {
+            let mut st = engine.lock();
+            for (id, value) in [(low, low_surprise), (high, high_surprise)] {
+                let mut t = st.take(id).unwrap();
+                t.observed_at = Some(4_000_000_000.0);
+                t.surprise = Some(value);
+                st.insert(t);
+            }
+        }
+        for _ in 0..8 {
+            assert_eq!(engine.trajectory_observation().unwrap().resolved_surprise, Some(high_surprise));
+        }
+    }
+}
+
+#[test]
 fn personas_and_graphs_stay_isolated() {
     let (first_nodes, first_edges) = synthetic_graph(7, CHAINS, DIM);
     let (second_nodes, second_edges) = synthetic_graph(8, CHAINS, DIM);

@@ -1693,6 +1693,11 @@ struct State {
     walk_predicted_sum: f64,
     walk_predicted_count: u64,
     last_walk: Option<WalkSurprise>,
+    /// Projection revision the evidence (`actions`, `residuals`) and the
+    /// history handed to new decisions belong to. Latents of different
+    /// revisions live in different coordinate systems, so snapshots of any
+    /// other revision stay in the ledger but contribute nothing.
+    revision: i64,
 }
 
 impl State {
@@ -1710,6 +1715,16 @@ impl State {
             walk_predicted_sum: 0.0,
             walk_predicted_count: 0,
             last_walk: None,
+            revision: 0,
+        }
+    }
+
+    /// Move the evidence to another projection revision. What was learned
+    /// under the previous one is left behind, not carried over.
+    fn set_revision(&mut self, revision: i64) {
+        if self.revision != revision {
+            self.revision = revision;
+            self.rebuild_evidence();
         }
     }
 
@@ -1750,15 +1765,16 @@ impl State {
         Some(((robust - 1.0) / 3.0).clamp(0.0, 1.0))
     }
 
-    /// Recompute every statistic from the executed window, in window order.
+    /// Recompute every statistic from the executed window, in window order,
+    /// over snapshots of the current projection revision only.
     /// `success: None` stays unscored. Bounded by [`LEDGER_CAP`].
     fn rebuild_evidence(&mut self) {
-        let State { entries, executed, actions, residuals, .. } = self;
+        let State { entries, executed, actions, residuals, revision, .. } = self;
         actions.clear();
         residuals.clear();
         for (_, id) in executed.iter() {
             let Some(t) = entries.get(id) else { continue };
-            if !has_evidence(t.status) {
+            if !has_evidence(t.status) || t.model_revision != *revision {
                 continue;
             }
             if !actions.contains_key(&t.action) {
@@ -1798,22 +1814,28 @@ impl State {
 
     /// States of the latest decisions before the next one, oldest first (at
     /// most `HISTORY − 1`), read from the windows so a restart sees the same.
+    /// Only the unbroken run of current-revision decisions counts: a state
+    /// encoded by another projection is not a predecessor of the next one.
     fn recent_states(&self) -> Vec<Latent> {
         let need = HISTORY - 1;
         let mut keys: Vec<&OrderKey> =
             self.executed.iter().rev().take(need).chain(self.pending.iter().rev().take(need)).collect();
         keys.sort();
         let start = keys.len().saturating_sub(need);
-        keys[start..]
+        let mut states: Vec<Latent> = keys[start..]
             .iter()
+            .rev()
             .filter_map(|key| self.entries.get(&key.1))
+            .take_while(|t| t.model_revision == self.revision)
             .filter(|t| t.state().len() == LATENT_DIM)
             .map(|t| {
                 let mut z = [0.0f32; LATENT_DIM];
                 z.copy_from_slice(t.state());
                 z
             })
-            .collect()
+            .collect();
+        states.reverse();
+        states
     }
 
     /// A strictly increasing decision time, in Unix seconds.
@@ -1991,11 +2013,19 @@ impl Engine {
     }
 
     /// Publish a fitted model. Ignored when the mode is off.
+    ///
+    /// A model with another projection revision starts from no evidence:
+    /// action statistics, calibration residuals and decision history of the
+    /// previous revision are not comparable with its latents. The two locks
+    /// are never held together; a decision or outcome that lands between
+    /// them sees the revisions disagree and uses no evidence at all.
     pub fn publish(&self, model: Model) {
         if self.mode == JepaMode::Off {
             return;
         }
+        let revision = model.revision();
         *self.model.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(model);
+        self.lock().set_revision(revision);
     }
 
     /// Attach durable storage (once). Without it the ledger is in-memory only.
@@ -2186,9 +2216,11 @@ impl Engine {
             });
 
         let mut st = self.lock();
-        let (predicted, predictor) = st.predict_action(action, &state);
+        // Evidence and history of another projection revision are not used.
+        let current = st.revision == model.revision();
+        let (predicted, predictor) = if current { st.predict_action(action, &state) } else { (state, "persistence") };
         // Older states first; missing ones repeat the oldest available.
-        let prior = st.recent_states();
+        let prior = if current { st.recent_states() } else { Vec::new() };
         let need = HISTORY - 1;
         let have = prior.len().min(need);
         let mut state_history = Vec::with_capacity(HISTORY * LATENT_DIM);
@@ -2422,7 +2454,7 @@ impl Engine {
         // Latents of another encoder revision are not comparable, and a
         // residual that is not finite is not a residual.
         let observed = observed_embedding
-            .filter(|_| t.model_revision == model.revision())
+            .filter(|_| t.model_revision == model.revision() && t.model_revision == st.revision)
             .and_then(|e| model.project(e))
             .and_then(|z| {
                 let prediction_error = l2(&t.predicted_next, &z);
@@ -2595,16 +2627,28 @@ impl Engine {
     /// Read-only view of the recent latent trajectory for the expression
     /// layer. Nothing is counted, stored or changed by asking.
     ///
-    /// `None` when off, unfitted, with no decision captured yet, or when the
-    /// latest decision was encoded by another projection revision: latents of
-    /// different revisions are not comparable, so a refit invalidates the
-    /// trajectory until new decisions arrive.
+    /// Every latent returned belongs to the current projection revision:
+    /// states and known regions are the unbroken run of current-revision
+    /// decisions ending at the latest one (read from the ledger, not from a
+    /// stored history), and the prediction and the surprise come from
+    /// evidence of that revision only. `None` when off, unfitted, with no
+    /// decision captured yet, or when the latest decision was encoded by
+    /// another revision: a refit invalidates the trajectory until new
+    /// decisions arrive, and then it starts over from those.
+    ///
+    /// `resolved_surprise` is the calibrated surprise of the most recently
+    /// observed outcome that has one (so at least [`CALIBRATION_MIN`] other
+    /// residuals of this revision existed when it resolved). Equal
+    /// observation times are ordered by correlation id.
     pub fn trajectory_observation(&self) -> Option<TrajectoryObservation> {
         if self.mode == JepaMode::Off {
             return None;
         }
         let revision = self.model().revision();
         let st = self.lock();
+        if revision == 0 || st.revision != revision {
+            return None;
+        }
         let mut keys: Vec<&OrderKey> = st
             .executed
             .iter()
@@ -2618,18 +2662,15 @@ impl Engine {
             .rev()
             .take(TRAJECTORY_REGIONS + 1)
             .filter_map(|key| st.entries.get(&key.1))
+            .take_while(|t| t.model_revision == revision && t.state().len() == LATENT_DIM)
             .collect();
         let latest = *recent.first()?;
-        if revision == 0 || latest.model_revision != revision || latest.state_history.len() != HISTORY * LATENT_DIM {
-            return None;
-        }
         let latent = |v: &[f32]| {
             let mut z = [0.0f32; LATENT_DIM];
             z.copy_from_slice(v);
             z
         };
-        let real = latest.history_len.clamp(1, HISTORY as i16) as usize;
-        let states = latest.state_history.chunks_exact(LATENT_DIM).skip(HISTORY - real).map(latent).collect();
+        let states = recent.iter().take(HISTORY).rev().map(|t| latent(t.state())).collect();
         // Persistence is the fallback for missing evidence, not a prediction
         // of no movement: only a learned expectation is reported.
         let predicted_next = (latest.predictor == "action_mean" && latest.predicted_next.len() == LATENT_DIM)
@@ -2638,14 +2679,20 @@ impl Engine {
         let resolved_surprise = st
             .entries
             .values()
-            .filter(|t| t.model_revision == revision && t.surprise.is_some())
-            .max_by(|a, b| a.observed_at.unwrap_or(0.0).total_cmp(&b.observed_at.unwrap_or(0.0)))
+            .filter(|t| {
+                t.model_revision == revision
+                    && has_evidence(t.status)
+                    && t.observed_next.is_some()
+                    && t.prediction_error.is_some()
+                    && t.surprise.is_some()
+            })
+            .max_by(|a, b| {
+                micros(a.observed_at.unwrap_or(0.0))
+                    .cmp(&micros(b.observed_at.unwrap_or(0.0)))
+                    .then(a.correlation_id.cmp(&b.correlation_id))
+            })
             .and_then(|t| t.surprise);
-        let known_regions = recent[1..]
-            .iter()
-            .filter(|t| t.model_revision == revision && t.state().len() == LATENT_DIM)
-            .map(|t| latent(t.state()))
-            .collect();
+        let known_regions = recent[1..].iter().map(|t| latent(t.state())).collect();
         Some(TrajectoryObservation { revision, states, predicted_next, resolved_surprise, known_regions })
     }
 

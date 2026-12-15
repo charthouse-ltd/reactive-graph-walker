@@ -102,31 +102,68 @@ fn apple_args(text: &str, config: &SpeechConfig, prosody: &ProsodyControls, outp
     Ok(args)
 }
 
+/// Longest a speech backend process may run.
+const SPEECH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Largest backend output read into memory: ten minutes of 48 kHz 16-bit mono.
+pub const MAX_SPEECH_WAV_BYTES: u64 = 2 * 48_000 * 600 + 4096;
+
+/// A private directory for one backend run, removed when dropped: on
+/// success, on error, on timeout, and when the request is cancelled.
+struct AudioTempDir(std::path::PathBuf);
+
+impl Drop for AudioTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn audio_temp_dir() -> Result<AudioTempDir, String> {
+    let path = std::env::temp_dir().join(format!("rgw_speech_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).map_err(|e| format!("Failed to create a temporary directory: {e}"))?;
+    Ok(AudioTempDir(path))
+}
+
+/// Run a backend that writes audio to `output`, within `timeout`, and read
+/// back at most [`MAX_SPEECH_WAV_BYTES`]. The process is killed when the
+/// time is up or the caller goes away.
+async fn audio_output(
+    mut command: tokio::process::Command,
+    output: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let name = command.as_std().get_program().to_string_lossy().into_owned();
+    command.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    match tokio::time::timeout(timeout, command.status()).await {
+        Err(_) => return Err(format!("{name} command timed out after {} s", timeout.as_secs())),
+        Ok(Err(e)) => return Err(format!("{name} command failed: {e}")),
+        Ok(Ok(status)) if !status.success() => return Err(format!("{name} command returned non-zero")),
+        Ok(Ok(_)) => {}
+    }
+    let size = tokio::fs::metadata(output).await.map_err(|e| format!("Failed to read audio: {e}"))?.len();
+    if size > MAX_SPEECH_WAV_BYTES {
+        return Err(format!("audio output of {size} bytes exceeds the {MAX_SPEECH_WAV_BYTES} byte limit"));
+    }
+    // Bounded again while reading, should the file still be growing.
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(output).await.map_err(|e| format!("Failed to read audio: {e}"))?;
+    let mut audio = Vec::with_capacity(size as usize);
+    file.take(MAX_SPEECH_WAV_BYTES + 1).read_to_end(&mut audio).await.map_err(|e| format!("Failed to read audio: {e}"))?;
+    if audio.len() as u64 > MAX_SPEECH_WAV_BYTES {
+        return Err(format!("audio output exceeds the {MAX_SPEECH_WAV_BYTES} byte limit"));
+    }
+    Ok(audio)
+}
+
 /// Apple TTS via `say` command (macOS only, zero dependencies)
 async fn speak_apple(text: &str, config: &SpeechConfig, prosody: &ProsodyControls) -> Result<Vec<u8>, String> {
-    use tokio::process::Command;
-
     if !cfg!(target_os = "macos") {
         return Err("the apple TTS engine needs macOS".into());
     }
-    let tmp = std::env::temp_dir().join(format!("rgw_speech_{}.wav", uuid::Uuid::new_v4()));
-    let args = apple_args(text, config, prosody, &tmp.to_string_lossy())?;
-
-    let status = Command::new("say")
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .status()
-        .await
-        .map_err(|e| format!("say command failed: {}", e));
-    let audio = match status {
-        Ok(status) if status.success() => {
-            tokio::fs::read(&tmp).await.map_err(|e| format!("Failed to read audio: {}", e))
-        }
-        Ok(_) => Err("say command returned non-zero".into()),
-        Err(e) => Err(e),
-    };
-    let _ = tokio::fs::remove_file(&tmp).await;
-    audio
+    let dir = audio_temp_dir()?;
+    let output = dir.0.join("speech.wav");
+    let mut command = tokio::process::Command::new("say");
+    command.args(apple_args(text, config, prosody, &output.to_string_lossy())?);
+    audio_output(command, &output, SPEECH_TIMEOUT).await
 }
 
 /// One tone per word, shaped by the prosody controls: rate sets the beat,
@@ -225,6 +262,32 @@ mod tests {
         assert!(audio.len() > 16_000 && !std::path::Path::new("/tmp/rgw_must_not_exist.wav").exists());
         let fast = ProsodyControls { rate_wpm: 240, ..slow };
         assert!(speak("-o /tmp/rgw_must_not_exist.wav hello", &apple, Some(&fast)).await.unwrap().len() < audio.len());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backend_runs_are_timed_out_and_their_temporary_files_always_removed() {
+        let dir = audio_temp_dir().unwrap();
+        let (path, output) = (dir.0.clone(), dir.0.join("speech.wav"));
+        let shell = |script: &str| {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", script, "sh"]).arg(&output);
+            command
+        };
+        let written = audio_output(shell("printf RIFF > \"$1\""), &output, SPEECH_TIMEOUT).await;
+        assert_eq!(written.as_deref(), Ok(&b"RIFF"[..]));
+        let slow = audio_output(shell("sleep 30"), &output, std::time::Duration::from_millis(50)).await;
+        assert!(slow.unwrap_err().contains("timed out"));
+        assert!(audio_output(shell("exit 3"), &output, SPEECH_TIMEOUT).await.unwrap_err().contains("non-zero"));
+        assert!(audio_output(shell("rm -f \"$1\""), &output, SPEECH_TIMEOUT).await.unwrap_err().contains("read audio"));
+
+        // Cancelled mid-run (the future is dropped): the directory still goes.
+        let cancelled = async {
+            let _dir = dir;
+            audio_output(shell("printf RIFF > \"$1\"; sleep 30"), &output, SPEECH_TIMEOUT).await
+        };
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), cancelled).await.is_err());
+        assert!(!path.exists(), "removed on cancellation");
     }
 
     #[test]

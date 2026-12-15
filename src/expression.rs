@@ -33,8 +33,14 @@ const NEUTRAL_FAMILIARITY: f32 = 0.5;
 pub const MAX_UTTERANCE_CHARS: usize = 500;
 /// Facts kept in a packet after ranking.
 pub const MAX_FACTS: usize = 8;
-/// Candidates and relations considered per packet.
+/// Candidates considered per packet.
 pub const MAX_CANDIDATES: usize = 64;
+/// Relations considered per packet.
+pub const MAX_RELATIONS: usize = 64;
+/// Provenance ids one utterance may carry.
+pub const MAX_SOURCE_NODES_PER_UTTERANCE: usize = 32;
+/// Provenance ids across all candidates of one request.
+pub const MAX_TOTAL_SOURCE_NODES: usize = 512;
 
 // Ranking weights. The predicted-proximity term is deliberately the smallest:
 // a prediction may nudge the order, never carry it.
@@ -84,6 +90,12 @@ fn bounded(value: f32, low: f32, high: f32, fallback: f32) -> f32 {
 }
 
 /// Sub-rounding noise of a refitted basis must not change what is played.
+///
+/// Trajectory quantities are rounded to 0.001. That is a tolerance, not a
+/// guarantee: geometrically the frame is basis-invariant, but two bases whose
+/// floating-point results straddle a rounding boundary (…0.3395 → 0.339 or
+/// 0.340) can still differ by one step of 0.001, and a step that crosses a
+/// composer threshold changes what is played.
 fn quantized(value: f64, high: f32) -> Option<f32> {
     value.is_finite().then(|| ((value * 1000.0).round() / 1000.0) as f32).map(|v| v.clamp(0.0, high))
 }
@@ -273,8 +285,42 @@ pub enum RejectionReason {
     TooLong,
     Duplicate,
     OverLimit,
+    /// More than [`MAX_SOURCE_NODES_PER_UTTERANCE`] provenance ids.
+    TooManySources,
     /// Not among the candidates at all.
     Unknown,
+}
+
+/// A request larger than the composer will look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Oversized {
+    Candidates,
+    Relations,
+    SourceNodes,
+    TotalSourceNodes,
+}
+
+/// Size limits of one request, checked before anything is composed: at most
+/// [`MAX_CANDIDATES`] candidates and [`MAX_RELATIONS`] relations, at most
+/// [`MAX_SOURCE_NODES_PER_UTTERANCE`] provenance ids on any candidate and
+/// [`MAX_TOTAL_SOURCE_NODES`] over all of them. Reads lengths only.
+pub fn check_bounds(candidates: &[Candidate], relations: &[Relation]) -> Result<(), Oversized> {
+    if candidates.len() > MAX_CANDIDATES {
+        return Err(Oversized::Candidates);
+    }
+    if relations.len() > MAX_RELATIONS {
+        return Err(Oversized::Relations);
+    }
+    let mut total = 0usize;
+    for candidate in candidates {
+        let nodes = candidate.utterance.source_nodes.len();
+        if nodes > MAX_SOURCE_NODES_PER_UTTERANCE {
+            return Err(Oversized::SourceNodes);
+        }
+        total += nodes;
+    }
+    if total > MAX_TOTAL_SOURCE_NODES { Err(Oversized::TotalSourceNodes) } else { Ok(()) }
 }
 
 /// A candidate that was kept out, by id and reason. Its text is not carried.
@@ -339,6 +385,8 @@ fn admission(candidate: &Candidate, listener_scope: &str) -> Result<(), Rejectio
         Err(RejectionReason::OutOfScope)
     } else if utterance.source_nodes.is_empty() {
         Err(RejectionReason::Ungrounded)
+    } else if utterance.source_nodes.len() > MAX_SOURCE_NODES_PER_UTTERANCE {
+        Err(RejectionReason::TooManySources)
     } else if utterance.text.trim().is_empty() {
         Err(RejectionReason::Empty)
     } else if utterance.text.chars().count() > MAX_UTTERANCE_CHARS {
@@ -378,7 +426,7 @@ pub fn build_fact_packet(candidates: &[Candidate], relations: &[Relation], liste
     let kept: HashSet<i64> = facts.iter().map(|f| f.utterance.id).collect();
     let relations = relations
         .iter()
-        .take(MAX_CANDIDATES)
+        .take(MAX_RELATIONS)
         .filter(|r| {
             let (x, y) = r.ids();
             x != y && kept.contains(&x) && kept.contains(&y)
@@ -409,19 +457,30 @@ fn silence(listener_scope: &str) -> Utterance {
 /// verbatim, so names, numbers and negations survive exactly.
 ///
 ///   * nothing admitted → silence
+///   * the leading fact is marked [`Intent::Silence`] → silence, whatever
+///     relates to it
 ///   * the leading fact is superseded (or supersedes) → both, newest last
 ///   * the leading fact conflicts with another, no precedence → a question
 ///   * the leading fact is only predicted → framed as an expectation
 ///   * otherwise → the approved text with its own intent
+///
+/// A silent utterance is never spoken, as either end of a relation: a
+/// relation that touches one is ignored. Provenance is the union of the
+/// sources used, first occurrence first, at most
+/// [`MAX_SOURCE_NODES_PER_UTTERANCE`] per source.
 pub fn compose_grounded_speech(packet: &FactPacket) -> Utterance {
     let Some(top) = packet.facts.first() else { return silence(&packet.listener_scope) };
+    if top.utterance.intent == Intent::Silence {
+        return silence(&packet.listener_scope);
+    }
     let composed = |anchor: &GroundedFact, intent: Intent, text: String, sources: &[&GroundedFact]| {
-        let mut source_nodes = Vec::new();
-        for node in sources.iter().flat_map(|f| f.utterance.source_nodes.iter()) {
-            if !source_nodes.contains(node) {
-                source_nodes.push(*node);
-            }
-        }
+        let mut seen = HashSet::new();
+        let source_nodes = sources
+            .iter()
+            .flat_map(|f| f.utterance.source_nodes.iter().take(MAX_SOURCE_NODES_PER_UTTERANCE))
+            .copied()
+            .filter(|node| seen.insert(*node))
+            .collect();
         Utterance {
             id: anchor.utterance.id,
             source_nodes,
@@ -432,8 +491,10 @@ pub fn compose_grounded_speech(packet: &FactPacket) -> Utterance {
         }
     };
     // A prediction is a hypothesis: it can neither replace nor contradict
-    // something observed.
-    let observed = |id: i64| packet.fact(id).filter(|f| f.status == FactStatus::Observed);
+    // something observed. Text marked silent is not quoted by anything.
+    let observed = |id: i64| {
+        packet.fact(id).filter(|f| f.status == FactStatus::Observed && f.utterance.intent != Intent::Silence)
+    };
     let about_top = |r: &&Relation| {
         let (x, y) = r.ids();
         x == top.utterance.id || y == top.utterance.id
@@ -597,6 +658,11 @@ pub fn plan(
 
 /// What one expression cost. There is no language model on this path, so
 /// `llm_calls` is always 0.
+///
+/// `compute_us` is wall-clock microseconds elapsed in the handler, from its
+/// start to the point the response body is assembled. It includes waiting
+/// (locks, the blocking pool, a TTS backend) and excludes serializing the
+/// response; it is not CPU time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ResourceMetrics {
     pub compute_us: u64,
@@ -889,6 +955,93 @@ mod tests {
         let packet = build_fact_packet(&hidden, &both, "household");
         let alone = compose_grounded_speech(&packet);
         assert!(!alone.text.contains("Monday") && alone.source_nodes == [41]);
+    }
+
+    #[test]
+    fn a_silent_utterance_stays_silent_whatever_relates_to_it() {
+        let frame = ExpressionFrame::from_affect(0.2, 0.5, 0.5);
+        let secret = "The surprise party is on Saturday.";
+        let hushed = |relevance: f32| {
+            let mut c = candidate(1, secret, relevance);
+            c.utterance.intent = Intent::Silence;
+            c
+        };
+        let relations = [
+            Relation::Supersedes { newer: 1, older: 2 },
+            Relation::Supersedes { newer: 2, older: 1 },
+            Relation::Conflicts { a: 1, b: 2 },
+            Relation::Conflicts { a: 2, b: 1 },
+        ];
+        for relation in relations {
+            // Highest ranked: nothing is said, by ranking or when asked for by id.
+            let leading = [hushed(0.9), candidate(2, "Saturday is free.", 0.1)];
+            for utterance_id in [None, Some(1)] {
+                let quiet = plan(frame, &leading, &[relation], "household", utterance_id);
+                assert_eq!((quiet.status, quiet.refusal), (ExpressionStatus::Silence, None), "{relation:?} {utterance_id:?}");
+                assert_eq!((quiet.utterance.intent, quiet.utterance.text.as_str()), (Intent::Silence, ""));
+                assert!(quiet.utterance.source_nodes.is_empty() && !speakable(&quiet.utterance, "household"));
+            }
+            assert_eq!(compose_grounded_speech(&build_fact_packet(&leading, &[relation], "household")).intent, Intent::Silence);
+
+            // The other end of the relation, behind a spoken fact (ranked
+            // first or asked for): that fact is said alone, the silent text
+            // is not quoted and its provenance is not cited.
+            let trailing = [hushed(0.1), candidate(2, "Saturday is free.", 0.9)];
+            for utterance_id in [None, Some(2)] {
+                let spoken = plan(frame, &trailing, &[relation], "household", utterance_id);
+                assert_eq!(spoken.status, ExpressionStatus::Approved, "{relation:?} {utterance_id:?}");
+                assert_eq!((spoken.utterance.id, spoken.utterance.text.as_str()), (2, "Saturday is free."));
+                assert_eq!((spoken.utterance.intent, spoken.utterance.source_nodes.as_slice()), (Intent::Recall, [2].as_slice()));
+            }
+            // Asked for by id from behind, it is still silence, not the other fact.
+            let asked = plan(frame, &trailing, &[relation], "household", Some(1));
+            assert_eq!((asked.status, asked.utterance.text.as_str()), (ExpressionStatus::Silence, ""));
+        }
+        // Without any relation, too.
+        assert_eq!(plan(frame, &[hushed(0.9)], &[], "household", Some(1)).status, ExpressionStatus::Silence);
+    }
+
+    #[test]
+    fn provenance_is_bounded_and_deduplicated_in_first_seen_order() {
+        let mut older = candidate(41, "The meeting is on Friday.", 0.9);
+        older.utterance.source_nodes = vec![9, 3, 9, 7, 3];
+        let mut newer = candidate(87, "The meeting was moved to Monday.", 0.6);
+        newer.utterance.source_nodes = vec![7, 1, 9, 2, 1];
+        let facts = [older, newer];
+        for _ in 0..4 {
+            let packet = build_fact_packet(&facts, &[Relation::Supersedes { newer: 87, older: 41 }], "household");
+            assert_eq!(compose_grounded_speech(&packet).source_nodes, [9, 3, 7, 1, 2], "older first, first occurrence kept");
+            let packet = build_fact_packet(&facts, &[Relation::Conflicts { a: 87, b: 41 }], "household");
+            assert_eq!(compose_grounded_speech(&packet).source_nodes, [7, 1, 9, 2, 3]);
+        }
+
+        // Size limits are checked from lengths alone, before composing.
+        let with_nodes = |id: i64, n: usize| {
+            let mut c = candidate(id, "The meeting is on Friday.", 0.5);
+            c.utterance.source_nodes = (0..n as i32).collect();
+            c
+        };
+        let relation = Relation::Conflicts { a: 1, b: 2 };
+        assert_eq!(check_bounds(&[], &[]), Ok(()));
+        let full: Vec<Candidate> = (0..MAX_CANDIDATES as i64).map(|id| with_nodes(id, 8)).collect();
+        assert_eq!(full.len() * 8, MAX_TOTAL_SOURCE_NODES);
+        assert_eq!(check_bounds(&full, &vec![relation; MAX_RELATIONS]), Ok(()));
+        assert_eq!(check_bounds(&[with_nodes(1, MAX_SOURCE_NODES_PER_UTTERANCE)], &[]), Ok(()));
+        assert_eq!(check_bounds(&[with_nodes(1, MAX_SOURCE_NODES_PER_UTTERANCE + 1)], &[]), Err(Oversized::SourceNodes));
+        assert_eq!(check_bounds(&[with_nodes(1, 100_000)], &[]), Err(Oversized::SourceNodes));
+        let many: Vec<Candidate> = (0..=MAX_CANDIDATES as i64).map(|id| with_nodes(id, 1)).collect();
+        assert_eq!(check_bounds(&many, &[]), Err(Oversized::Candidates));
+        assert_eq!(check_bounds(&[], &vec![relation; MAX_RELATIONS + 1]), Err(Oversized::Relations));
+        let mut heavy = full.clone();
+        heavy[0].utterance.source_nodes.push(8);
+        assert_eq!(check_bounds(&heavy, &[]), Err(Oversized::TotalSourceNodes));
+
+        // A caller that skips the check still cannot get an oversized
+        // provenance list admitted, and a hundred thousand ids cost nothing.
+        let huge = with_nodes(5, 100_000);
+        let packet = build_fact_packet(&[huge, with_nodes(6, MAX_SOURCE_NODES_PER_UTTERANCE)], &[], "household");
+        assert_eq!(packet.rejected, [Rejection { utterance_id: 5, reason: RejectionReason::TooManySources }]);
+        assert_eq!(compose_grounded_speech(&packet).source_nodes.len(), MAX_SOURCE_NODES_PER_UTTERANCE);
     }
 
     #[test]

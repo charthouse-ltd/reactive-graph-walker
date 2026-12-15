@@ -943,22 +943,38 @@ async fn request_frame(state: &AppState, frame: Option<crate::expression::Expres
 }
 
 /// Compose within the admission limit on music length (`RGW_MAX_MUSIC_SECONDS`).
+///
+/// Only whole bars are composed, as many as fit in the limit once rendered
+/// (release tail included), so the returned composer state is exactly the
+/// state after what is rendered. When not even one bar fits at the frame's
+/// tempo the request is refused with 400 and nothing is composed: a cut-off
+/// bar would leave the state ahead of the audio.
 fn compose(
     limits: &crate::admission::Limits,
     frame: &crate::expression::ExpressionFrame,
     req: ComposeRequest,
-) -> (crate::music::Composition, crate::music::ComposerState) {
-    let tempo = crate::music::affect_to_music(frame.valence, frame.arousal, frame.energy).tempo_bpm as usize;
-    let most = (limits.music_seconds * tempo / 240).clamp(1, crate::music::MAX_BARS as usize) as u16;
+) -> Result<(crate::music::Composition, crate::music::ComposerState), StatusCode> {
+    let frame = frame.sanitized();
+    let tempo = crate::music::affect_to_music(frame.valence, frame.arousal, frame.energy).tempo_bpm;
+    let most = crate::music::bars_within(tempo, limits.music_seconds as f64);
+    if most == 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let mut composer = req.composer.unwrap_or_else(|| crate::music::ComposerState::new(req.seed.unwrap_or(0)));
-    let composition = crate::music::compose_from_frame(&mut composer, frame, req.bars.unwrap_or(DEFAULT_RENDER_BARS).clamp(1, most));
-    (composition, composer)
+    let composition = crate::music::compose_from_frame(&mut composer, &frame, req.bars.unwrap_or(DEFAULT_RENDER_BARS).clamp(1, most));
+    Ok((composition, composer))
 }
 
-/// Synthesis is CPU work: keep it off the reactor.
-async fn synthesize(composition: crate::music::Composition, sample_rate: Option<u32>) -> Result<Vec<u8>, StatusCode> {
+/// Synthesis is CPU work: keep it off the reactor. The PCM is never longer
+/// than `RGW_MAX_MUSIC_SECONDS`, whatever the score says.
+async fn synthesize(
+    limits: &crate::admission::Limits,
+    composition: crate::music::Composition,
+    sample_rate: Option<u32>,
+) -> Result<Vec<u8>, StatusCode> {
     let rate = sample_rate.unwrap_or(DEFAULT_RENDER_SAMPLE_RATE);
-    tokio::task::spawn_blocking(move || crate::music::render_wav(&composition, rate))
+    let max_seconds = limits.music_seconds as f64;
+    tokio::task::spawn_blocking(move || crate::music::render_wav_within(&composition, rate, max_seconds))
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
@@ -971,8 +987,8 @@ async fn music_render_endpoint(
 ) -> Result<Response, StatusCode> {
     let frame = request_frame(&state, req.frame).await;
     let sample_rate = req.sample_rate;
-    let (composition, composer) = compose(&state.admission.limits, &frame, req);
-    let mut response = wav_response(synthesize(composition, sample_rate).await?);
+    let (composition, composer) = compose(&state.admission.limits, &frame, req)?;
+    let mut response = wav_response(synthesize(&state.admission.limits, composition, sample_rate).await?);
     if let Ok(value) = serde_json::to_string(&composer).unwrap_or_default().parse() {
         response.headers_mut().insert("x-rgw-composer-state", value);
     }
@@ -1033,7 +1049,11 @@ struct ExpressionResponse {
 const MAX_LISTENER_SCOPE_CHARS: usize = 128;
 
 async fn expression_plan(state: &AppState, req: &ExpressionRequest) -> Result<crate::expression::ExpressionPlan, StatusCode> {
-    if req.listener_scope.chars().count() > MAX_LISTENER_SCOPE_CHARS {
+    // Sizes first, from lengths alone: nothing is ranked, composed or cloned
+    // for a request with too many candidates, relations or provenance ids.
+    if req.listener_scope.chars().count() > MAX_LISTENER_SCOPE_CHARS
+        || crate::expression::check_bounds(&req.candidates, &req.relations).is_err()
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let frame = request_frame(state, req.compose.frame).await;
@@ -1094,14 +1114,14 @@ async fn expression_render_endpoint(
     let (mut midi_bytes, mut wav_bytes) = (0, 0);
     if req.audio != AudioFormat::None {
         let sample_rate = req.compose.sample_rate;
-        let (composition, composer) = compose(&state.admission.limits, &response.plan.frame, req.compose);
+        let (composition, composer) = compose(&state.admission.limits, &response.plan.frame, req.compose)?;
         response.composer_state = Some(composer);
         if req.audio == AudioFormat::Midi {
             let midi = composition.to_midi();
             midi_bytes = midi.len();
             response.midi_base64 = Some(base64(&midi));
         } else {
-            let wav = synthesize(composition, sample_rate).await?;
+            let wav = synthesize(&state.admission.limits, composition, sample_rate).await?;
             wav_bytes = wav.len();
             response.wav_base64 = Some(base64(&wav));
         }
@@ -1854,6 +1874,145 @@ mod tests {
         assert_eq!(send(&app, "GET", "/music", serde_json::json!({})).await.0, StatusCode::OK);
 
         assert_eq!(serde_json::to_value(&*state.self_model.lock().await).unwrap(), before, "no affect was touched");
+    }
+
+    async fn app_with_music_seconds(music_seconds: usize) -> Router {
+        let mut state = super::failure_status_tests::state().await;
+        Arc::get_mut(&mut state).unwrap().admission = Arc::new(crate::admission::Admission::new(
+            crate::admission::Limits { music_seconds, ..Default::default() }));
+        app_router(state)
+    }
+
+    /// Standard base64 length → decoded length (with padding).
+    fn base64_len(text: &str) -> usize {
+        text.len() / 4 * 3 - text.bytes().rev().take_while(|b| *b == b'=').count()
+    }
+
+    #[tokio::test]
+    async fn configured_music_seconds_bound_the_rendered_pcm_on_both_routes() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        const RATE: usize = 8000;
+        let frame = |arousal: f64| serde_json::json!({"valence": 0.0, "arousal": arousal, "energy": 0.5});
+        let request = |arousal: f64| serde_json::json!({"bars": 60000, "sample_rate": RATE, "seed": 3, "frame": frame(arousal)});
+        for (arousal, tempo) in [(0.0, 60), (0.6, 120), (1.0, 160)] {
+            assert_eq!(crate::music::affect_to_music(0.0, arousal as f32, 0.5).tempo_bpm, tempo);
+        }
+
+        // One 60 BPM bar is 4.09 s rendered. Under a 1 s or 3 s ceiling nothing
+        // is composed at all: 400, no audio, no composer state to continue from.
+        for music_seconds in [1, 3] {
+            let app = app_with_music_seconds(music_seconds).await;
+            let (status, headers, body) = send(&app, "POST", "/music/render", request(0.0)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{music_seconds} s");
+            assert!(headers.get("x-rgw-composer-state").is_none() && !body.starts_with(b"RIFF"));
+            for audio in ["wav", "midi"] {
+                let mut expression = request(0.0);
+                expression["audio"] = audio.into();
+                let (status, _, body) = send(&app, "POST", "/expression/render", expression).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{music_seconds} s {audio}");
+                assert!(!String::from_utf8_lossy(&body).contains("composer_state"));
+            }
+            // Without music the expression itself is unaffected.
+            assert_eq!(send(&app, "POST", "/expression/render", request(0.0)).await.0, StatusCode::OK);
+        }
+        // A faster tempo has shorter bars: one 1.5 s bar fits in 3 s, none in 1 s.
+        let (status, headers, wav) = send(&app_with_music_seconds(3).await, "POST", "/music/render", request(1.0)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(((wav.len() - 44) as f64 / (2 * RATE) as f64 - 1.59).abs() < 1e-3);
+        assert_eq!(json(headers["x-rgw-composer-state"].as_bytes())["phrase_position"], 1);
+        assert_eq!(send(&app_with_music_seconds(1).await, "POST", "/music/render", request(1.0)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(send(&app_with_music_seconds(0).await, "POST", "/music/render", request(1.0)).await.0, StatusCode::BAD_REQUEST);
+
+        // 30 s: whole bars whose rendering, release tail included, stays inside.
+        // (It used to be 15 bars at 120 BPM and 20 at 160: 30.09 s both times.)
+        let app = app_with_music_seconds(30).await;
+        for (arousal, bars, seconds) in [(0.0, 7, 28.09), (0.6, 14, 28.09), (1.0, 19, 28.59)] {
+            let (status, headers, wav) = send(&app, "POST", "/music/render", request(arousal)).await;
+            assert_eq!(status, StatusCode::OK);
+            let wav_duration_secs = (wav.len() - 44) as f64 / (2 * RATE) as f64;
+            assert!(wav_duration_secs <= 30.0, "{wav_duration_secs}");
+            assert!((wav_duration_secs - seconds).abs() < 1e-3, "{wav_duration_secs}");
+            assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize, wav.len() - 44);
+            // The state returned is the state after exactly the bars rendered.
+            assert_eq!(json(headers["x-rgw-composer-state"].as_bytes())["phrase_position"], bars);
+
+            let mut expression = request(arousal);
+            expression["audio"] = "wav".into();
+            let (status, _, body) = send(&app, "POST", "/expression/render", expression.clone()).await;
+            let rendered = json(&body);
+            assert_eq!((status, &rendered["composer_state"]["phrase_position"]), (StatusCode::OK, &serde_json::json!(bars)));
+            assert_eq!(base64_len(rendered["wav_base64"].as_str().unwrap()), wav.len(), "same clamp on both routes");
+            assert_eq!(rendered["resources"]["wav_bytes"].as_u64(), Some(wav.len() as u64));
+            expression["audio"] = "midi".into();
+            let midi = json(&send(&app, "POST", "/expression/render", expression).await.2);
+            assert_eq!(midi["composer_state"]["phrase_position"], bars, "MIDI is sized by the same budget");
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_expression_requests_are_rejected_before_composition() {
+        use crate::expression::{MAX_CANDIDATES, MAX_RELATIONS, MAX_SOURCE_NODES_PER_UTTERANCE, MAX_TOTAL_SOURCE_NODES};
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let _env = EnvGuard::set(&[("RGW_TTS_ENGINE", None)]);
+        let app = app_router(super::failure_status_tests::state().await);
+        let candidate = |id: usize, nodes: usize| serde_json::json!({
+            "id": id, "source_nodes": (0..nodes).collect::<Vec<_>>(), "text": "The meeting is on Friday.",
+            "approved": true, "listener_scope": "household"});
+        let request = |candidates: Vec<serde_json::Value>, relations: usize| serde_json::json!({
+            "listener_scope": "household", "candidates": candidates,
+            "relations": vec![serde_json::json!({"type": "conflicts", "a": 0, "b": 1}); relations]});
+
+        let per = MAX_TOTAL_SOURCE_NODES / MAX_CANDIDATES;
+        let full = || (0..MAX_CANDIDATES).map(|id| candidate(id, per)).collect::<Vec<_>>();
+        let mut one_more_node = full();
+        one_more_node[0] = candidate(0, per + 1);
+        let mut one_more_candidate = full();
+        one_more_candidate.push(candidate(MAX_CANDIDATES, 1));
+        // 100 000 distinct ids fit in the 1 MiB body limit; they must not reach the composer.
+        let cases = [
+            ("at every limit", request(full(), MAX_RELATIONS), StatusCode::OK),
+            ("largest provenance", request(vec![candidate(1, MAX_SOURCE_NODES_PER_UTTERANCE)], 0), StatusCode::OK),
+            ("provenance per utterance", request(vec![candidate(1, MAX_SOURCE_NODES_PER_UTTERANCE + 1)], 0), StatusCode::BAD_REQUEST),
+            ("huge provenance", request(vec![candidate(1, 100_000)], 0), StatusCode::BAD_REQUEST),
+            ("total provenance", request(one_more_node, 0), StatusCode::BAD_REQUEST),
+            ("candidates", request(one_more_candidate, 0), StatusCode::BAD_REQUEST),
+            ("relations", request(full(), MAX_RELATIONS + 1), StatusCode::BAD_REQUEST),
+        ];
+        for (what, body, expected) in cases {
+            assert!(body.to_string().len() < 1024 * 1024, "{what}: inside the body limit");
+            for path in ["/expression/preview", "/expression/render"] {
+                let (status, _, response) = send(&app, "POST", path, body.clone()).await;
+                assert_eq!(status, expected, "{what} {path}");
+                if expected == StatusCode::BAD_REQUEST {
+                    assert!(!String::from_utf8_lossy(&response).contains("Friday"), "{what}: nothing was composed");
+                }
+            }
+        }
+
+        // Provenance comes back deduplicated in first-seen order.
+        let mut pair = request(vec![candidate(41, 0), candidate(87, 0)], 0);
+        pair["candidates"][0]["source_nodes"] = serde_json::json!([9, 3, 9, 7, 3]);
+        pair["candidates"][0]["relevance"] = 0.9.into();
+        pair["candidates"][1]["source_nodes"] = serde_json::json!([7, 1, 9, 2, 1]);
+        pair["relations"] = serde_json::json!([{"type": "supersedes", "newer": 87, "older": 41}]);
+        let preview = json(&send(&app, "POST", "/expression/preview", pair.clone()).await.2);
+        assert_eq!(preview["utterance"]["source_nodes"], serde_json::json!([9, 3, 7, 1, 2]));
+
+        // A silent utterance is not voiced through a relation, on either route.
+        pair["candidates"][0]["intent"] = "silence".into();
+        pair["candidates"][0]["text"] = "The party is on Saturday.".into();
+        pair["speak"] = true.into();
+        for (utterance_id, status, text) in [(None, "silence", ""), (Some(41), "silence", ""), (Some(87), "approved", "The meeting is on Friday.")] {
+            pair["utterance_id"] = utterance_id.into();
+            for path in ["/expression/preview", "/expression/render"] {
+                let (code, _, body) = send(&app, "POST", path, pair.clone()).await;
+                let response = json(&body);
+                assert_eq!((code, response["status"].as_str()), (StatusCode::OK, Some(status)), "{utterance_id:?} {path}");
+                assert_eq!(response["utterance"]["text"], text);
+                assert!(!response["utterance"]["source_nodes"].as_array().unwrap().contains(&serde_json::json!(3)));
+                assert!(response.get("speech_wav_base64").is_none());
+            }
+        }
     }
 
     #[tokio::test]
