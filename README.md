@@ -17,7 +17,7 @@ The default bind address is `127.0.0.1:11435`. Send credentials in `X-RGW-Key`. 
 
 Startup restores the self-model from `rgw_self_model:<persona_id>` (with legacy `rgw_self_model` fallback for `default` or when `RGW_MIGRATE_LEGACY_SELF_MODEL=1`) before starting writers. A database or snapshot decoding error stops startup and leaves the saved rows intact. An absent row starts a fresh model. `GET /self` reports the boot outcome as `restore_status` (`restored` or `fresh_empty`). Startup resets process uptime, drops predictions older than 24 hours, keeps the newest five working-memory slots, and applies `RGW_COGNITIVE_MODE` (default `compliant`). The 60-second saver, graceful shutdown, and `POST /self/save` share a signal-count regression guard and reject non-finite floats before serialization. Each overwrite copies the prior snapshot into `rgw_self_model:<persona_id>:prev` in the same transaction.
 
-Production defaults are **compliant cognition**, **dream loop disabled**, **critic application disabled**, **motor shadow**, and **tension observe**. These prevent autonomous background graph writes. Explicit requests such as walks, edge creation and pruning can still mutate graph dynamics; compliant mode is not a database read-only role. Walk edge deltas are flushed at the end of that walk.
+Production defaults are **compliant cognition**, **dream loop disabled**, **critic application disabled**, **motor shadow**, **tension observe**, and **latent predictor off**. These prevent autonomous background graph writes. Explicit requests such as walks, edge creation and pruning can still mutate graph dynamics; compliant mode is not a database read-only role. Walk edge deltas are flushed at the end of that walk.
 
 ## HTTP API and scopes
 
@@ -35,12 +35,13 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | GET | `/stats` | read | Graph statistics |
 | GET | `/metrics` | read | Runtime and LLM metrics |
 | GET | `/recall` | read | Episodes by date/place |
-| GET | `/diverger` | read | Reactor and tension statistics |
+| GET | `/predictor/status` | read | Latent predictor diagnostics |
+| GET | `/diverger` | read | Reactor, tension and latent predictor (`jepa`) statistics |
 | GET | `/learning` | read | Seeding statistics |
 | GET | `/selection/stats` | read | Selection/trial state |
 | GET | `/metacog/config` | read | Metacognitive configuration |
 | GET | `/tools` | read | Tool catalogue |
-| GET | `/music`, `/music/midi`, `/music/prompt` | read | Mood-derived music parameters, MIDI or prompt |
+| GET | `/music`, `/music/midi`, `/music/prompt` | read | Mood-derived music parameters, MIDI or prompt; `/music/midi?seed=N` replays the same file |
 | GET | `/v1/models` | read | OpenAI-compatible model listing |
 | GET | `/motor/proposals` | read | Pending/decided proposals, shadow records and recent outcomes |
 | POST | `/ingest/signal` | ingest | External cognitive signal |
@@ -58,8 +59,17 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | POST | `/selection/stage`, `/selection/rollback` | admin | Selection controls |
 | POST | `/tools/execute` | admin | Execute a tool; node creation is disabled |
 | POST | `/dream` | admin | Explicit dream cycle; compliant mode suppresses activity |
-| POST | `/music/generate` | admin | Requires separately installed Python/MusicGen |
-| POST | `/speak` | admin | Currently returns 503 |
+| POST | `/music/generate` | admin | Retired: always 410. MusicGen weights are CC-BY-NC-4.0 and are never downloaded or run |
+| POST | `/music/render` | admin | Local pure-Rust composition and PCM synthesis; returns `audio/wav` |
+| POST | `/expression/preview` | admin | Expression frame, grounded fact packet, selected utterance, prosody and music parameters; no side effects |
+| POST | `/expression/render` | admin | Renders an approved expression under a correlation ID; 403 for unapproved or out-of-scope content |
+| POST | `/speak` | admin | Local TTS through `RGW_TTS_ENGINE`; 503 while disabled (the default) |
+| POST | `/reasoning/evaluate` | admin | Deduction over a caller-supplied typed fact graph, with proof chains; 400 beyond 256 nodes or 1024 edges; no side effects |
+| POST | `/reasoning/plan` | admin | Deduces, prunes illegal actions with their proofs, ranks legal action sequences toward a goal latent; no side effects |
+| POST | `/learning/feedback` | admin | Records an attributed expression outcome; scores the prediction before updating; self-generated origins are quarantined |
+| POST | `/learning/teach` | admin | Teaches a scoped label; 403 unless the origin is a listener or an explicit correction; 409 when a meaning would be replaced without one |
+| POST | `/learning/resolve` | admin | Looks up a taught label, or a phrase mentioning one, in a listener scope; 404 when nothing matches; no side effects |
+| GET | `/learning/stats` | read | External and self-generated observation counts, prequential prediction error against baselines, preference acceptance, vocabulary size |
 
 Only the existing OpenAI routes have a `/v1` prefix; general `/v1` aliases are not implemented.
 
@@ -163,6 +173,9 @@ A pre-release audit resolved the following correctness, security, and concurrenc
 | `RGW_MOTOR_KEY` | unset | Outgoing X-RGW-Key credential, for both motor targets |
 | `RGW_TENSION_MODE` | `observe` | `off`, `observe`, `brakes`, `live` |
 | `RGW_SEED_MODE` | `query` | `fixed`, `shadow`, `query` |
+| `RGW_JEPA_MODE` | `off` | `off` or `observe`; unknown values are `off`. See "Latent predictor" |
+| `RGW_JEPA_PERSONA_KEY` | `RGW_PERSONA_ID` | Namespace of the predictor's stored snapshots and projection |
+| `RGW_JEPA_GRAPH_PERSONA` | unset | Train only on `memory_vectors` rows with this `persona`. Required when the graph tables hold more than one |
 | `RGW_EVAL` | off | `1` enables per-request evaluation arms |
 | `RGW_DETERMINISTIC` | off | `1` enables deterministic walker execution |
 | `RGW_NARRATIVE_EXCLUDE_SOURCE_TYPES` | built-in private-source exclusions | Comma-separated source types excluded from graph reads |
@@ -177,7 +190,7 @@ A pre-release audit resolved the following correctness, security, and concurrenc
 | `DEEPSEEK_MODEL` / `DEEPSEEK_REASONER_MODEL` | `deepseek-chat` / `deepseek-reasoner` | Cloud models |
 | `RGW_MAX_CONCURRENT_WALKS` | `2` | Shared HTTP cap: walk, chat (including bypass), benchmark and dream |
 | `RGW_MAX_CONCURRENT_WORK` | `2` | Shared HTTP cap: signal embedding, tools, motor approval, and stats and recall reads |
-| `RGW_MAX_CONCURRENT_MAINTENANCE` | `1` | Shared HTTP cap: prune, music generation and speech |
+| `RGW_MAX_CONCURRENT_MAINTENANCE` | `1` | Shared HTTP cap: prune, music and expression rendering, and speech |
 | `RGW_MAX_CONCURRENT_BENCHMARKS` | `1` | Additional benchmark cap; also occupies a walk slot |
 | `RGW_RATE_LIMIT_RPS` | `10` | Tokens refilled per second per key |
 | `RGW_RATE_LIMIT_BURST` | `30` | Token capacity; one token per authenticated POST and stats or recall read |
@@ -187,7 +200,7 @@ A pre-release audit resolved the following correctness, security, and concurrenc
 | `RGW_MAX_BODY_BYTES` | `1048576` | Maximum request body size, including streamed bodies |
 | `RGW_MAX_RECALL_LIMIT` | `200` | Recall result ceiling; existing DB ceiling of 200 still applies |
 | `RGW_MAX_ENERGY_NODES` | `10000` | Maximum retained diverger node energies |
-| `RGW_MAX_MUSIC_SECONDS` | `30` | Maximum requested MusicGen duration |
+| `RGW_MAX_MUSIC_SECONDS` | `30` | Maximum length of locally rendered music |
 | `RGW_MAX_COMPLETION_TOKENS` | `4096` | Maximum chat output tokens; absent request value uses 1024 |
 | `RGW_MAX_METACOG_PHASES` | `8` | Maximum phase-order entries in a metacognitive config patch |
 | `RGW_MAX_CALLS_PER_MIN` | `60` | Process-local successful-call budget |
@@ -195,10 +208,50 @@ A pre-release audit resolved the following correctness, security, and concurrenc
 | `DEEPSEEK_MAX_PROMPT_TOKENS` | `2000` | Approximate prompt budget |
 | `RGW_DEDUP_TTL_SECS` | `60` | Completion cache TTL |
 | `RGW_REASONER_COMPLEXITY` | `0.85` | Reasoner routing threshold |
-| `MUSICGEN_PYTHON` | user MusicGen virtualenv | Music generation Python executable |
+| `RGW_TTS_ENGINE` | `disabled` | `apple` (macOS `say`), `wav_tone` (deterministic tone contour for offline tests) or `disabled` |
+| `RGW_TTS_VOICE` | system default | Voice name for the `apple` engine |
+| `RGW_STT_ENGINE` | `disabled` | `whisper_cpp` (the whisper.cpp CLI, MIT) or `disabled` |
+| `RGW_WHISPER_BIN` | unset | Absolute path of the whisper.cpp CLI; `whisper_cpp` fails closed without it |
+| `RGW_WHISPER_MODEL` | unset | Absolute path of a local whisper.cpp model file; never downloaded |
+| `RGW_SPEECH_SAMPLE_RATE` | `24000` | Speech WAV sample rate, clamped to 8000..48000 |
 | `RUST_LOG` | `info` | Logging filter |
 
 Dream/critic booleans accept `true`/`false` or `1`/`0`; invalid values stop startup. Spend limits are estimates within one process, not distributed hard quotas.
+
+## Latent predictor (observe-only)
+
+`RGW_JEPA_MODE=observe` enables a small next-embedding predictor in `src/predictor.rs`. It is pure Rust with no additional crates, runs on the CPU, and makes no LLM calls. It never changes a walk, a motor decision, a dispatch or affect: this build has no mode that does. With the default `off`, nothing is fitted, queried, written or recorded.
+
+**Scope.** Two separate things are measured, and they are reported apart. The *structural* predictor (translation and ridge) is fitted on graph edges and predicts a neighbouring graph embedding; it is conditioned on edge type. The *motor* instrumentation records what followed delivered commands and predicts with persistence or a per-action mean. There is no action-conditioned ridge model in this build, and structural MRR is not evidence about the consequences of `search`, `explore` or `journal`. That model, with chronological validation and an action-shuffling control, is left to a later change.
+
+**Encoder.** Existing memory embeddings are centred and reduced to 32 dimensions by a PCA projection fitted once per namespace and graph and then frozen, so stored latents stay comparable across restarts. Its revision is a fingerprint of its content, and a stored checkpoint is bound to the graph it was fitted on (database, schema and graph scope). It is refitted only when it is missing, malformed, of another width, for another graph, or when the graph has doubled since it was fitted.
+
+**Graph ownership.** The predictor trains on one persona's graph only. By default the graph tables are taken to be deployment-local: if `memory_vectors` holds more than one `persona`, the predictor refuses to fit and says so in the log. Set `RGW_JEPA_GRAPH_PERSONA` to train on that persona's memories and the edges between them; edges that cross personas are left out. `RGW_JEPA_PERSONA_KEY` separately namespaces the stored snapshots and projections. The process-wide engine is bound to one mode and namespace; a second, different `install` is an error.
+
+**Predictor ladder.** At startup, in the background, every `(source, edge_type, target)` in the scoped graph becomes a training triple in both directions. The rungs are copy (the controls), one translation vector per directed edge type, and ridge regression on state and edge type.
+
+**Self-gate.** Held-out edges are ranked against candidate nodes, with known other targets filtered out. Up to 256 edges and about 2,048 candidates are used, taken at even strides in id order; the evaluated counts are reported as `evaluated_edges` and `ranked_candidates`. The better of translation and ridge is used only if it beats **each** of three controls by at least 10 % in mean reciprocal rank and by more than three standard errors of the per-edge gain: raw cosine, latent cosine, and latent L2 persistence. The last one ranks by the predictors' own metric with no displacement, so a predictor that learned nothing scores exactly the same and cannot pass. At least 20 ranking queries and 8 nodes are required. Otherwise the model reports no skill and stays a no-op: predictions equal their input, no rollout is computed, and only the control is reported. Expect this outcome on small graphs and on graphs whose edges mostly join similar nodes. The better rung is chosen on the same held-out edges the gate uses, which favours the challenger slightly.
+
+**Decision snapshots.** When the diverger dispatches a motor command, the predictor records the latent state of the walk (a recency-weighted centroid of its last eight distinct nodes), the two states before it, affect, the goal vector, and what it expects next. Until 20 outcomes have been encoded the expectation is persistence (next = current); after that it is the shrunk mean change observed for that action. An active model also records a three-step, beam-three shadow rollout. Only commands that were actually delivered can become learning samples: dropped, shadowed, failed and rejected commands are excluded, as is a proposal approved more than 15 minutes after its snapshot. Decisions made before the model is in service are not captured and are counted (`decisions_before_ready`).
+
+**Residuals.** After a verified outcome has been durably stored by the existing callback path, its text is embedded on a blocking thread and compared with the expectation. The snapshot keeps the L2 prediction error, the same error for the persistence baseline, and a robustly calibrated surprise value that is recorded but not applied. `success: null` stays unscored. An outcome that cannot be embedded is recorded without a residual.
+
+**Callback order.** Each callback takes the snapshot's next outcome revision synchronously, in the order the motor gate stored the callbacks, before any embedding is scheduled. An outcome is applied only while its revision is still the newest one issued; a slower, older embedding is dropped (`outcomes_superseded`). When too many embeddings are in flight the outcome is recorded at once without an observation, under the same rule. A repeated or corrected callback replaces the earlier evidence.
+
+**Evidence window.** Statistics are computed from the latest 2,048 *executed* snapshots, in decision order, and from nothing else. A snapshot that leaves the window takes its evidence with it. Proposed and excluded decisions are kept in a separate window of 512 and never push an executed sample out. A restart reloads the same windows and computes the same statistics and predictions.
+
+**Storage.** In `observe` mode RGW creates two tables of its own if they are missing, `rgw_world_transitions` and `rgw_world_models`, keyed by `RGW_JEPA_PERSONA_KEY`. The read-only `rgw_world_decisions` view exposes the transitions. Sidecar DDL is idempotent and touches no host table. `rgw_episodes` remains the authoritative outcome record. The durable history is not trimmed. Every change of a snapshot bumps a lifecycle revision, and the upsert only moves a row to a higher one of the same encoder, so a delayed write of an earlier state cannot undo a later one. Writes go through one background task with a 750 ms budget; one that fails, times out or finds the queue full is retried from the engine's current copy, up to five times, and counted. On startup the ledger is restored and storage attached before the model is published, and executed snapshots are then reconciled against `rgw_episodes`: an outcome that was stored but never reached the sidecar, or reached it in an older version, is resolved again. Versions are compared by content, not by time: every resolved row stores a fingerprint of the success flag, outcome text and lesson it reflects, so a correction is found whatever it changed and whenever it was made. Reconciliation runs beside live callbacks and never overrides one: an outcome read from the record is applied only if no callback reached that snapshot since the read began. A snapshot is registered before its command is dispatched and marked sent before the gate accepts callbacks for it, so a callback cannot arrive ahead of its snapshot. On graceful shutdown RGW waits, within two seconds, for outcomes still being embedded and then for the writer, and reports the sidecar drained only if nothing was left: a full queue, a write still waiting for a retry and a write given up on all count as not drained. If the sidecar tables cannot be created the ledger stays in memory; if the encoder checkpoint cannot be stored `durability` reads `degraded`. Namespaces never share models, projections or histories, and inside a namespace every row is bound to the graph it was decided on (`graph_key`): two personas whose encoders happen to be identical still never restore each other's history. The graph is loaded from one database snapshot, so the single-owner check and every page see the same rows.
+
+**Isolation.** The predictor uses a database pool of its own (two connections, with statement and lock timeouts), so it cannot take a connection from the motor gate or a request. Boot steps have time limits, the graph is loaded in pages, and fitting, ledger restoration and embedding run on blocking threads. Outcome embeddings run one at a time and never queue on the shared embedder: while it is busy the predictor backs off, and gives up after about a second. A foreground embedding can still wait for one predictor inference that has already started, but it waits off the reactor: request handlers embed on the blocking pool, and synchronous helpers hand their worker over while they wait, so that wait never stalls a Tokio worker.
+
+**Diagnostics.** `GET /diverger` gains a `jepa` object: mode, `durability`, `graph_key`, `scope`, and two sections. `structural` holds the rung in use and `skill` (`baseline_mrr` and the three controls, `predictor_mrr`, `translation_mrr`, `ridge_mrr`, the per-edge gain and its standard error, evaluation coverage, `skilled`, `reason`). `motor` holds the evidence window and the residuals (`mean_prediction_error`, `mean_baseline_error`, `skill_vs_persistence`, the ten most recent). Walk surprise beside the cosine control, snapshot counts by status, counters and per-action statistics are alongside; `model` and `residuals` remain at the top level as before. With the predictor off it is `{"mode":"off"}`.
+
+**Limits.** The model is fitted at startup only and sees at most 8,192 nodes and 65,536 edges. Surprise along edges the model was fitted on shrinks towards zero by construction, so it must not be used as a reward. The shadow rollout scores trajectories by goal alignment only and is not a plan. Affect in a snapshot is read before the walk runs, and a proposal that expires or fails to send on approval stays `decided` in the ledger.
+
+```sh
+cargo run --release --example predictor_bench     # fit time, 1-step and 3-step latency
+cargo test --lib predictor -- --nocapture         # unit tests, including the microbenchmark line
+```
 
 ## Admission control
 
@@ -218,7 +271,7 @@ The new configuration values are positive integers, read once at startup; zero, 
 
 ## Schema contract and tests
 
-The host application's migrations define the schema. RGW checks its required subset at readiness using `RGW_SCHEMA_CONTRACT`.
+Host migrations define the schema. RGW checks its required subset at readiness using `RGW_SCHEMA_CONTRACT`. Learning and optional predictor sidecars are managed separately and do not alter host tables.
 
 Required tables are `memory_vectors` (including `document` and `embedding vector(768)`), `memory_edges`, `runtime_settings` (`value TEXT`, `description`, `category`), and `rgw_episodes`. `tests/schema.sql` mirrors the relevant schema baseline and episode migration, including NOT NULL columns and cascading edge foreign keys. ORM-only defaults are deliberately absent. Optional knowledge grounding reads `knowledge_vectors`.
 
@@ -236,9 +289,58 @@ cargo test --locked --tests
 
 The PR-only CI job uses pgvector/PostgreSQL 16 and the same schema. Synthetic graph tests run offline. Four tests are explicitly ignored because they need downloaded embedding weights: `test_digest_philosophy`, `targets_resolve_from_domain_and_embedding`, `observe_mode_logs_would_fire_and_emits_nothing`, and `a_fresh_embedding_bypasses_the_cache`. Run those individually with `--ignored` when the model is available and a disposable database is explicitly configured.
 
-## Speech: not implemented (TTS macOS-only stub, no STT)
+## Expression: music and grounded speech without a language model
 
-The speech module has a macOS `say` adapter, but the API uses disabled configuration and returns 503. Other speech engines are unimplemented. There is no speech-to-text route.
+Expression is deterministic and local. No LLM, no generative audio model and no network access are involved.
+
+**Frame.** An expression frame combines affect (valence, arousal, energy) with a summary of the latent trajectory read from the observe-only predictor: speed, turn, predicted motion, resolved surprise and familiarity. Only distances and angles between latent states are used, never a coordinate, so a refitted projection does not change the result. Trajectory quantities are rounded to 0.001: that absorbs floating-point noise between bases as a tolerance, not a guarantee, since two values that straddle a rounding boundary can still differ by one step. With `RGW_JEPA_MODE=off` (the default), or without predictor evidence, the frame is affect only; missing prediction evidence is reported as `null`, not as zero. A projection refit invalidates the earlier trajectory: states, action evidence and calibration residuals of the previous projection revision are never mixed with the new one, and the trajectory starts over from decisions captured after the refit.
+
+**Music.** `POST /music/render` composes from a frame and a small composer state (motif, harmonic degree, tension, phrase position, seed) and synthesizes 16-bit mono PCM with additive oscillators. The same state and frame give the same bytes. The body is optional JSON: `frame`, `composer`, `seed` (default 0), `bars` and `sample_rate`. The state to continue from is returned in the `X-RGW-Composer-State` header. `RGW_MAX_MUSIC_SECONDS` is a ceiling on the rendered PCM, release tail included, on `/music/render` and `/expression/render` alike: only whole bars that fit are composed, so the returned state always matches the audio, and a request whose tempo does not fit even one bar is answered with 400 and no audio.
+
+**Speech.** `POST /expression/preview` and `/expression/render` take `listener_scope`, `candidates` (utterances with `id`, `source_nodes`, `text`, `intent`, `approved`, `listener_scope` and optional ranking features) and `relations` (`supersedes`, `conflicts`). The approved inventory is supplied by the caller: there is no stored utterance table yet. A request may carry at most 64 candidates, 64 relations, 32 `source_nodes` per candidate and 512 in total; anything larger is rejected with 400 before composition. Candidates that are unapproved, for another scope, ungrounded or oversized are dropped before ranking, and their text is not returned. One bounded utterance is composed from what remains, with approved text embedded verbatim: a superseded fact is reported with its replacement, an unranked conflict becomes a question, a predicted neighbour is framed as an expectation, and nothing admissible means silence. An utterance with intent `silence` is never spoken, selected or not, and is never quoted through a relation. Asking for a specific `utterance_id` that was not admitted returns 403.
+
+Rendering returns a `correlation_id` and, on request, base64 MIDI or WAV (`"audio": "midi"|"wav"`) and spoken audio (`"speak": true`). Neither endpoint writes to the database, learns, or changes affect. Both report `resources` (`compute_us`, `midi_bytes`, `wav_bytes`, `llm_calls`, the last always 0). `compute_us` is wall-clock microseconds elapsed in the handler, including any waiting and the TTS backend; it is not CPU time and excludes serializing the response.
+
+**TTS.** `POST /speak` accepts `text` (up to 2000 characters) and optional `prosody` (`rate_wpm`, `pitch_shift`, `pause_ms`, `intensity`) and returns `audio/wav`. The `apple` engine applies rate and voice only; `say` and its voices are Apple system components under Apple's terms. The `wav_tone` engine is a tone contour for tests, not intelligible speech.
+
+**STT.** `speech::listen` transcribes WAV audio (up to five minutes at 16 kHz) with the whisper.cpp command-line tool when `RGW_STT_ENGINE=whisper_cpp` and both `RGW_WHISPER_BIN` and `RGW_WHISPER_MODEL` name existing files by absolute path. The tool is run directly (no shell) in a private temporary directory that is removed on success, failure, timeout and cancellation, with a 60 s limit and at most 8 KiB of transcript read back. Neither the binary nor a model is bundled or downloaded, and no HTTP route exposes transcription yet. The tests use a stub script; the real tool has not been exercised by them.
+
+```bash
+cargo run --locked --example expression_demo
+```
+
+The demo runs a five-step trajectory offline and writes `/tmp/rgw_expression_demo.mid` and `/tmp/rgw_expression_demo.wav`.
+
+## Reasoning and learning without a language model
+
+Reasoning accepts inline facts or loads a bounded neighbourhood from `seed_node_ids`. Graph reads use a read-only snapshot and apply both tenant ownership and RGW persona and source exclusions before following edges. The `rgw_world_node_meta` sidecar supplies fact status and scoped utterances. Learning and deduction work with `RGW_JEPA_MODE=off` (the default).
+
+**Deduction.** `POST /reasoning/evaluate` takes `nodes` (`id`, `label`, `status`: `observed_active`, `observed_failed`, `resolved`, `unknown`) and `edges` (`from`, `relation`, `to`; relations `requires`, `causes`, `blocks`, `supersedes`, `contradicts`, `supports`, `happened_before`). At most 256 nodes and 1024 edges; self-edges, duplicate ids and edges to missing nodes are refused with 400 before evaluation. The report lists, per deduced fact, the proof chain of nodes and edges it rests on:
+
+- a node is `blocked` when something it requires was observed failed or is itself blocked, or when an observed-active node blocks it;
+- a node is an `expected_hypothesis` when an unblocked, observed-active node causes it and it is still unknown. It stays unobserved, and a hypothesis causes nothing further;
+- a node is `superseded` when another supersedes it, transitively. A superseded node is stale: it blocks, fails and causes nothing;
+- a contradiction between two active, unsuperseded nodes, and any cycle of `happened_before` or `supersedes`, is a conflict with intent `clarify` and a question built from the labels verbatim.
+
+`supports` is accepted and fires no rule. Chains are at most 64 hops deep; a longer one is cut and the report says `truncated`. A conflict's question is not approved speech: it becomes an utterance only once the caller approves it for a listener scope, as with any other utterance.
+
+**Planning.** `POST /reasoning/plan` takes the same graph plus `state` and `goal` (32 numbers each) and up to 64 `actions` (`action_id`, `delta`, `requires`, `forbidden`, `approved`, optional `utility`). Legality is decided first, from the deduction alone: an unapproved action, one requiring a failed or blocked node, one forbidden by an observed-active node, or one naming a node the graph lacks is pruned and returned with its reason and proof. The rest are searched with a beam (width up to 8, sequences of up to 3 distinct actions, `horizon` and `beam_width` to narrow) and ranked by reduction of the L2 distance to the goal plus `utility_weight` (default 0.25) times the summed utilities, each clamped to -1..=1. Ties go to the shorter sequence, then to the lower `action_id`s. `best` is absent when no legal sequence scores above doing nothing; `assumptions` lists prerequisites the plan relies on whose status is unknown or superseded. Nothing is executed.
+
+**Learning.** For a server-rendered expression, send the `correlation_id` from `POST /expression/render` to `POST /learning/feedback` with `origin` and optional `feedback` and `reply_text`. The server supplies the recorded expression, listener, context, action and state. Learned preferences can rank eligible candidates, and taught cues can select utterances, motifs or delivery adjustments. Approval and listener scope still apply.
+
+For an expression rendered elsewhere, the feedback fields include `correlation_id`, `origin`, `expression_id`, `action_features` (up to 8), optional `state`, `previous_state` and `observed_embedding` (32 numbers each), `objective` (`listener_response` or `internal_state`), optional `feedback` (`accept`, `reject`, `correct`, `repeat`, `slower`, `faster`, `calmer`, `continue`, `stop`), `listener_scope` and `context`. Three learners are kept apart:
+
+- an action-conditioned linear predictor per objective, updated online with a normalised, norm-clipped ridge step. It is scored before it is updated, against persistence and the per-expression mean displacement, and those prequential scores are what `/learning/stats` reports;
+- a per-context preference estimate over expressions, moved only by explicit feedback. Absent feedback is counted as missing evidence and changes nothing. Preference never touches a graph edge or a factual memory;
+- a vocabulary of labels taught per listener scope (`/learning/teach`, `/learning/resolve`), each with its origin and revision history. A meaning is replaced only by an `explicit_correction`.
+
+The origin decides what may be learned. `external_listener`, `explicit_correction` and `external_sensor` update prediction and preference; only the first two may teach vocabulary. `self_rendered`, `self_heard` and `internal_replay` are answered with 200 and `quarantined`: they are counted, may be scored read-only as a diagnostic, and change no weight, preference, word or external metric. Outcomes of an older projection revision are not scored; a newer revision resets the predictor. The server restores bounded learning state from `rgw_world_learning` at startup and saves changed JSONB snapshots every 60 seconds and at graceful shutdown. Snapshots are keyed by persona and graph. A failed restore blocks writes to protect stored state.
+
+```bash
+cargo run --release --locked --example reasoning_learning_demo
+```
+
+The demo prints proof chains and a pruned plan, teaches and resolves vocabulary, shows that 3000 self-generated outcomes leave external learning bit-for-bit unchanged, and runs four arms (affect only; plus trajectory rules; plus learned preference; plus the action-conditioned predictor) prequentially over one recorded sequence. Its listener is synthetic and built with a state-dependent taste, so the arm comparison demonstrates the mechanism and the evaluation protocol, not an effect on real listeners.
 
 ## License
 

@@ -452,6 +452,8 @@ impl MotorGate {
         p.decided_at = Some(now);
         p.note = note;
         self.counters.rejected.fetch_add(1, Ordering::Relaxed);
+        // Latent predictor (observe-only): a rejected proposal is never a learning sample.
+        crate::predictor::on_rejected(p.correlation_id);
         Ok(p.clone())
     }
 
@@ -1080,6 +1082,11 @@ impl OutcomeRecord {
 
 impl MotorGate {
     fn remember_sent(&self, cmd: &MotorCommand, target: &str) {
+        // Latent predictor (observe-only): the snapshot of this command is now
+        // executed. Told first, before the origin below makes the command
+        // eligible for callbacks, so an immediate callback always finds its
+        // snapshot marked sent. Authorization itself is unchanged.
+        crate::predictor::on_sent(cmd.correlation_id);
         let mut origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
         origins.retain(|(id, _)| *id != cmd.correlation_id);
         origins.push_back((cmd.correlation_id, MotorOrigin {
@@ -1259,6 +1266,9 @@ impl MotorGate {
             _ => {}
         }
         persisted.map_err(|e| OutcomeError::Storage(e.into()))??;
+        // Latent predictor (observe-only): resolve the decision snapshot against this
+        // verified, durably stored outcome. Returns at once; encoding runs elsewhere.
+        crate::predictor::on_outcome(&record.callback);
         self.retain_outcome(record);
         Ok(())
     }

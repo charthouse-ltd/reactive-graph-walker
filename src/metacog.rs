@@ -1900,7 +1900,7 @@ pub fn check_rule_regression(sm: &mut SelfModel) {
 /// Record a motor output to an audience member. Updates audience model.
 pub fn record_audience_output(sm: &mut SelfModel, audience_id: &str, message: &str, domain: &str) {
     let message = crate::core::safe_truncate(message, 500);
-    let embedding = (message.len() > 10).then(|| crate::embed::embed_text(message).ok()).flatten();
+    let embedding = (message.len() > 10).then(|| crate::embed::embed_text_yielding(message).ok()).flatten();
     record_audience_output_with_embedding(sm, audience_id, message, domain, embedding);
 }
 
@@ -1938,7 +1938,7 @@ pub fn record_audience_response(sm: &mut SelfModel, audience_id: &str, response:
     let response = crate::core::safe_truncate(response, 500);
     let embedding = sm.audience_model.get(audience_id)
         .and_then(|audience| audience.last_context_embedding.as_ref())
-        .and_then(|_| crate::embed::embed_text(response).ok());
+        .and_then(|_| crate::embed::embed_text_yielding(response).ok());
     record_audience_response_with_embedding(sm, audience_id, response, embedding.as_deref())
 }
 

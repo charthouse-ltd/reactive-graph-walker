@@ -605,6 +605,9 @@ impl Diverger {
                     let motor_url = motor_url_outer.clone();
                     let motor_gate = motor_gate_outer.clone();
                     let audience_id_for_walk = active_audience_id.clone();
+                    // Decision context for the latent predictor (observe-only; unused when off).
+                    let jepa_affect = [emo.valence, emo.arousal, emo.energy];
+                    let jepa_goal = goal_domain.clone();
                         let kd = knowledge_domains.clone();
                         let stim_meta = stim.clone();
                         let feedback_tx = feedback_tx_outer.clone();
@@ -754,6 +757,8 @@ impl Diverger {
                                 .unwrap_or_default();
                             let novelty = surprises as f32 / hops.max(1) as f32;
                             crate::metrics::record_cascade_depth(hops as u32);
+                            // Per-hop latent surprise, beside the walk's own novelty. Diagnostics only.
+                            crate::predictor::on_walk(&result.path);
 
                             let action = if dead_ends >= 1 && (hops == 0 || novelty < 0.1) {
                                 "search"
@@ -801,7 +806,11 @@ impl Diverger {
                                         params: None,
                                         audience_id: audience_id_for_walk,
                                     };
-                                    motor_gate.dispatch("diverger", &motor_url, cmd).await;
+                                    // Snapshot what is expected before acting, then record how
+                                    // dispatch went. The command and its dispatch are unchanged.
+                                    let jepa = crate::predictor::capture(&cmd, &result.path, jepa_affect, jepa_goal.as_deref());
+                                    let dispatched = motor_gate.dispatch("diverger", &motor_url, cmd).await;
+                                    crate::predictor::on_dispatch(jepa, &dispatched);
                                 }
                             }
                         }

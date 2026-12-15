@@ -1123,7 +1123,7 @@ impl SelfModel {
 /// This function IS cognition. Not a step in cognition. The whole thing.
 pub fn process(signal: Signal, self_model: &mut SelfModel) -> (Signal, Option<Noticing>) {
     let embedding = signal_needs_embedding(&signal)
-        .then(|| crate::embed::embed_text(&signal.content).ok()).flatten();
+        .then(|| crate::embed::embed_text_yielding(&signal.content).ok()).flatten();
     process_with_embedding(signal, self_model, embedding)
 }
 

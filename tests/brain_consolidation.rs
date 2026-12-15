@@ -101,6 +101,15 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
         .execute(&pool)
         .await?;
 
+    // A tenant selector cannot override quarantine or source exclusions.
+    unsafe { std::env::set_var("RGW_JEPA_GRAPH_PERSONA", "retired_fixture") };
+    let retired = rgw::db::load_reasoning_graph_for_nodes(&pool, "fixture", &[A3], 1).await?;
+    assert!(retired.graph.nodes.is_empty());
+    unsafe { std::env::set_var("RGW_JEPA_GRAPH_PERSONA", "fixture") };
+    let filtered = rgw::db::load_reasoning_graph_for_nodes(&pool, "fixture", &[HUB, A1, A2, A3], 1).await?;
+    assert_eq!(filtered.graph.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![HUB]);
+    unsafe { std::env::remove_var("RGW_JEPA_GRAPH_PERSONA") };
+
     let bridge = insert_edge(&pool, HUB, A1, "related", 0.50, 0).await;
     let hidden = insert_edge(&pool, HUB, A2, "similar", 0.99, 10).await;
     let foreign = insert_edge(&pool, HUB, A3, "similar", 0.99, 10).await;
@@ -122,6 +131,7 @@ async fn scoped_wake_feedback_and_sleep_consolidation() -> anyhow::Result<()> {
         motor_url: String::new(),
         provider: None,
         motor_gate: motor_gate.clone(),
+        learning: Default::default(),
     }));
 
     let edges_snapshot = || sqlx::query_scalar::<_, String>(
