@@ -6,6 +6,10 @@
 //! Local backends only, selected by `RGW_TTS_ENGINE`:
 //!   - `disabled` (default): fails closed
 //!   - `apple`: macOS `say`, a system service under Apple's own terms
+//!   - `http_tts`: operator-configured local/private HTTP TTS endpoint
+//!     (`RGW_TTS_URL`, OpenAI-compatible `/v1/audio/speech` JSON returning WAV,
+//!     e.g., Apache-2.0 Kokoro-82M or Qwen3-TTS sidecar)
+//!   - `piper`: MIT Piper CLI (`RGW_PIPER_BIN` + `RGW_PIPER_MODEL`)
 //!   - `wav_tone`: a deterministic pure-Rust prosody contour (one tone per
 //!     word). Not intelligible speech; for headless and offline testing.
 //!
@@ -27,10 +31,22 @@ const DEFAULT_SAMPLE_RATE: u32 = 24_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeechConfig {
-    pub tts_engine: String,      // "apple", "wav_tone", "disabled"
+    pub tts_engine: String,      // "apple", "http_tts", "piper", "wav_tone", "disabled"
     pub stt_engine: String,      // "whisper_cpp", "disabled"
     pub voice_id: String,        // Voice to use; empty selects the backend's default
     pub sample_rate: u32,        // Audio sample rate
+    /// Operator-configured HTTP TTS endpoint (for `http_tts`; never request-controlled).
+    #[serde(default)]
+    pub tts_url: String,
+    /// Optional model identifier for `http_tts` (defaults to `"kokoro"`).
+    #[serde(default)]
+    pub tts_model: String,
+    /// Absolute path of the Piper CLI (for `piper`).
+    #[serde(default)]
+    pub piper_bin: String,
+    /// Absolute path of a local Piper `.onnx` model file.
+    #[serde(default)]
+    pub piper_model: String,
     /// Absolute path of the whisper.cpp CLI; empty leaves `whisper_cpp` closed.
     #[serde(default)]
     pub whisper_bin: String,
@@ -46,6 +62,10 @@ impl Default for SpeechConfig {
             stt_engine: "disabled".into(),
             voice_id: String::new(),
             sample_rate: DEFAULT_SAMPLE_RATE,
+            tts_url: String::new(),
+            tts_model: String::new(),
+            piper_bin: String::new(),
+            piper_model: String::new(),
             whisper_bin: String::new(),
             whisper_model: String::new(),
         }
@@ -53,7 +73,8 @@ impl Default for SpeechConfig {
 }
 
 impl SpeechConfig {
-    /// `RGW_TTS_ENGINE`, `RGW_TTS_VOICE`, `RGW_STT_ENGINE`, `RGW_WHISPER_BIN`,
+    /// `RGW_TTS_ENGINE`, `RGW_TTS_VOICE`, `RGW_TTS_URL`, `RGW_TTS_MODEL`,
+    /// `RGW_PIPER_BIN`, `RGW_PIPER_MODEL`, `RGW_STT_ENGINE`, `RGW_WHISPER_BIN`,
     /// `RGW_WHISPER_MODEL` and `RGW_SPEECH_SAMPLE_RATE`. Anything unset stays
     /// at the disabled default.
     pub fn from_env() -> Self {
@@ -71,6 +92,10 @@ impl SpeechConfig {
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(DEFAULT_SAMPLE_RATE)
                 .clamp(crate::music::MIN_SAMPLE_RATE, crate::music::MAX_SAMPLE_RATE),
+            tts_url: value("RGW_TTS_URL").unwrap_or_default(),
+            tts_model: value("RGW_TTS_MODEL").unwrap_or_default(),
+            piper_bin: value("RGW_PIPER_BIN").unwrap_or_default(),
+            piper_model: value("RGW_PIPER_MODEL").unwrap_or_default(),
             whisper_bin: value("RGW_WHISPER_BIN").unwrap_or_default(),
             whisper_model: value("RGW_WHISPER_MODEL").unwrap_or_default(),
         }
@@ -87,6 +112,8 @@ pub async fn speak(text: &str, config: &SpeechConfig, prosody: Option<&ProsodyCo
     let prosody = prosody.copied().unwrap_or_default().clamped();
     match config.tts_engine.as_str() {
         "apple" => speak_apple(text, config, &prosody).await,
+        "http_tts" => speak_http_tts(text, config, &prosody, SPEECH_TIMEOUT, MAX_SPEECH_WAV_BYTES).await,
+        "piper" => speak_piper(text, config, &prosody, SPEECH_TIMEOUT).await,
         "wav_tone" => Ok(speak_tone(text, config, &prosody)),
         "disabled" => Err("TTS disabled".into()),
         other => Err(format!("Unknown TTS engine: {}", other)),
@@ -177,6 +204,146 @@ async fn audio_output(
     if audio.len() as u64 > MAX_SPEECH_WAV_BYTES {
         return Err(format!("audio output exceeds the {MAX_SPEECH_WAV_BYTES} byte limit"));
     }
+    Ok(audio)
+}
+
+/// Validate a configured voice identifier (bounded ASCII/alnum subset).
+fn valid_voice_name(voice: &str) -> Result<&str, String> {
+    if voice.chars().count() > 64 || !voice.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '(' | ')')) {
+        return Err("RGW_TTS_VOICE is not a valid voice name".into());
+    }
+    Ok(voice)
+}
+
+/// Check that returned audio begins with a standard RIFF/WAVE header.
+fn validate_wav_header(audio: &[u8]) -> Result<(), String> {
+    if audio.len() < crate::music::WAV_HEADER_BYTES || &audio[0..4] != b"RIFF" || &audio[8..12] != b"WAVE" {
+        return Err("TTS backend did not return a valid WAV file".into());
+    }
+    Ok(())
+}
+
+/// Map `ProsodyControls.rate_wpm` onto an OpenAI/Kokoro speed multiplier.
+pub fn prosody_speed(prosody: &ProsodyControls) -> f32 {
+    let wpm = prosody.clamped().rate_wpm as f32;
+    (wpm / 160.0).clamp(0.75, 1.35)
+}
+
+/// Validate an operator-configured `RGW_TTS_URL` (http/https, non-empty host,
+/// no embedded credentials).
+fn parse_tts_url(raw: &str) -> Result<reqwest::Url, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("RGW_TTS_URL is not set".into());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| "RGW_TTS_URL is not a valid URL".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("RGW_TTS_URL must use http or https with a host".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("RGW_TTS_URL must not embed credentials".into());
+    }
+    Ok(url)
+}
+
+/// Local/private HTTP TTS backend (OpenAI-compatible `/v1/audio/speech` JSON
+/// returning PCM WAV — compatible with Kokoro-82M CPU ONNX and Qwen3-TTS).
+async fn speak_http_tts(
+    text: &str,
+    config: &SpeechConfig,
+    prosody: &ProsodyControls,
+    timeout: std::time::Duration,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let url = parse_tts_url(&config.tts_url)?;
+    let voice = valid_voice_name(config.voice_id.as_str())?;
+    let model = if config.tts_model.is_empty() { "kokoro" } else { config.tts_model.as_str() };
+    let body = serde_json::json!({
+        "model": model,
+        "input": text,
+        "voice": if voice.is_empty() { "af_heart" } else { voice },
+        "response_format": "wav",
+        "speed": prosody_speed(prosody),
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("Failed to construct HTTP TTS client: {e}"))?;
+    let mut resp = client
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("HTTP TTS request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP TTS returned status {}", resp.status().as_u16()));
+    }
+    if let Some(len) = resp.content_length()
+        && len > max_bytes
+    {
+        return Err(format!("audio output of {len} bytes exceeds the {max_bytes} byte limit"));
+    }
+    let mut audio = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("HTTP TTS read failed: {e}"))? {
+        if audio.len() as u64 + chunk.len() as u64 > max_bytes {
+            return Err(format!("audio output exceeds the {max_bytes} byte limit"));
+        }
+        audio.extend_from_slice(&chunk);
+    }
+    validate_wav_header(&audio)?;
+    Ok(audio)
+}
+
+/// Piper CLI TTS backend (MIT): text is passed strictly on stdin so hostile
+/// strings can never become CLI flags; temp directory is removed on drop.
+async fn speak_piper(
+    text: &str,
+    config: &SpeechConfig,
+    prosody: &ProsodyControls,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncWriteExt;
+    let bin = local_file(&config.piper_bin, "RGW_PIPER_BIN")?;
+    let model = local_file(&config.piper_model, "RGW_PIPER_MODEL")?;
+    let dir = audio_temp_dir()?;
+    let output = dir.0.join("speech.wav");
+    let length_scale = format!("{:.3}", (1.0 / prosody_speed(prosody)).clamp(0.70, 1.40));
+    let mut command = tokio::process::Command::new(bin);
+    command
+        .args([
+            "--model", &model.to_string_lossy(),
+            "--output_file", &output.to_string_lossy(),
+            "--length_scale", &length_scale,
+        ])
+        .current_dir(&dir.0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|e| format!("piper command failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).await.map_err(|e| format!("piper stdin failed: {e}"))?;
+        let _ = stdin.shutdown().await;
+    }
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Err(_) => return Err(format!("piper command timed out after {} s", timeout.as_secs())),
+        Ok(Err(e)) => return Err(format!("piper command failed: {e}")),
+        Ok(Ok(status)) if !status.success() => return Err("piper command returned non-zero".into()),
+        Ok(Ok(_)) => {}
+    }
+    let size = tokio::fs::metadata(&output).await.map_err(|e| format!("Failed to read audio: {e}"))?.len();
+    if size > MAX_SPEECH_WAV_BYTES {
+        return Err(format!("audio output of {size} bytes exceeds the {MAX_SPEECH_WAV_BYTES} byte limit"));
+    }
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(&output).await.map_err(|e| format!("Failed to read audio: {e}"))?;
+    let mut audio = Vec::with_capacity(size as usize);
+    file.take(MAX_SPEECH_WAV_BYTES + 1).read_to_end(&mut audio).await.map_err(|e| format!("Failed to read audio: {e}"))?;
+    if audio.len() as u64 > MAX_SPEECH_WAV_BYTES {
+        return Err(format!("audio output exceeds the {MAX_SPEECH_WAV_BYTES} byte limit"));
+    }
+    validate_wav_header(&audio)?;
     Ok(audio)
 }
 
@@ -548,6 +715,66 @@ printf '  Play aurora.\n\n'"#,
         assert!(second.0.as_path().is_dir());
     }
 
+    #[tokio::test]
+    async fn http_tts_sends_prosody_validates_wav_and_blocks_redirects_and_oversize() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Missing/invalid URLs fail closed before any network I/O.
+        assert_eq!(speak("hello", &config(&[("RGW_TTS_ENGINE", "http_tts")]), None).await.unwrap_err(), "RGW_TTS_URL is not set");
+        assert!(speak("hello", &config(&[("RGW_TTS_ENGINE", "http_tts"), ("RGW_TTS_URL", "ftp://127.0.0.1/tts")]), None).await.is_err());
+        assert!(speak("hello", &config(&[("RGW_TTS_ENGINE", "http_tts"), ("RGW_TTS_URL", "http://user:pass@127.0.0.1/tts")]), None).await.is_err());
+
+        let wav = silent_wav();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let rec_clone = received.clone();
+        let wav_clone = wav.clone();
+        let server = tokio::spawn(async move {
+            for mode in ["ok", "non_wav", "redirect", "oversize"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if mode == "ok" {
+                    *rec_clone.lock().unwrap() = req;
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav_clone.len());
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&wav_clone).await.unwrap();
+                } else if mode == "non_wav" {
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot-a-wave").await.unwrap();
+                } else if mode == "redirect" {
+                    sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                } else {
+                    let big = vec![b'x'; 512];
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", big.len());
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&big).await.unwrap();
+                }
+            }
+        });
+
+        let cfg = config(&[
+            ("RGW_TTS_ENGINE", "http_tts"),
+            ("RGW_TTS_URL", &format!("http://{addr}/v1/audio/speech")),
+            ("RGW_TTS_VOICE", "bm_fable"),
+            ("RGW_TTS_MODEL", "kokoro"),
+        ]);
+        let fast = ProsodyControls { rate_wpm: 200, ..ProsodyControls::default() };
+        let got = speak("First words.", &cfg, Some(&fast)).await.unwrap();
+        assert_eq!(got, wav);
+        let raw_req = received.lock().unwrap().clone();
+        assert!(raw_req.contains("\"voice\":\"bm_fable\""));
+        assert!(raw_req.contains("\"model\":\"kokoro\""));
+        assert!(raw_req.contains("\"input\":\"First words.\""));
+        assert!(raw_req.contains("\"speed\":1.25"));
+
+        assert!(speak("bad", &cfg, None).await.unwrap_err().contains("valid WAV"));
+        assert!(speak("redir", &cfg, None).await.unwrap_err().contains("status 302"));
+        assert!(speak_http_tts("big", &cfg, &ProsodyControls::default(), SPEECH_TIMEOUT, 128).await.unwrap_err().contains("byte limit"));
+        server.await.unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn audio_command_releases_the_caller_on_timeout() {
@@ -557,5 +784,32 @@ printf '  Play aurora.\n\n'"#,
             audio_output(command, &audio_temp_dir().unwrap().0.join("speech.wav"), std::time::Duration::from_millis(25)).await.unwrap_err(),
             "sleep command timed out after 0 s",
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn piper_reads_text_on_stdin_validates_wav_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = audio_temp_dir().unwrap();
+        let (bin, model) = (dir.0.join("piper"), dir.0.join("voice.onnx"));
+        let wav = silent_wav();
+        let wav_path = dir.0.join("fixture.wav");
+        std::fs::write(&wav_path, &wav).unwrap();
+        let script = format!(
+            "#!/bin/sh\nhere=$(dirname \"$0\")\ncat > \"$here/stdin\"\nprintf '%s\\n' \"$@\" > \"$here/args\"\ncp '{}' \"$4\"\n",
+            wav_path.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&model, b"stub").unwrap();
+        let cfg = SpeechConfig {
+            tts_engine: "piper".into(),
+            piper_bin: bin.to_string_lossy().into_owned(),
+            piper_model: model.to_string_lossy().into_owned(),
+            ..SpeechConfig::default()
+        };
+        let out = speak("--model /etc/passwd hello", &cfg, None).await.unwrap();
+        assert_eq!(out, wav);
+        assert_eq!(std::fs::read_to_string(dir.0.join("stdin")).unwrap(), "--model /etc/passwd hello");
     }
 }
