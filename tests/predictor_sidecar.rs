@@ -1899,7 +1899,10 @@ async fn stale_rows_decay_without_deleting_lived_memory() -> anyhow::Result<()> 
     assert_eq!((frozen.weights_downscaled, frozen.swr_replay_candidates), (0, 0));
     assert_eq!(memory_rows(&pool).await?, before);
     model.lock().await.mode = rgw::core::CognitiveMode::Autonomous;
-    let report = rgw::dream::dream(&pool, &model, &gate, config()).await;
+    let sandboxed = rgw::dream::dream_with_sandbox(&pool, &model, &gate, config(), true).await;
+    assert_eq!(sandboxed.weights_downscaled, 0);
+    assert_eq!(memory_rows(&pool).await?, before);
+    let report = rgw::dream::dream_with_sandbox(&pool, &model, &gate, config(), false).await;
     assert_eq!(report.weights_downscaled, edges);
     assert_eq!(count(&pool, "SELECT count(*) FROM memory_edges WHERE abs(weight-0.076)<0.00001").await?, edges);
     assert_eq!(db::prune_edges(&pool, 0.5, 0.01).await?, (edges, 0));

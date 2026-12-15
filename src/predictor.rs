@@ -1,11 +1,11 @@
-//! Observe-only structural predictor. A frozen 32-dimensional encoder anchors
+//! Skill-gated structural predictor. A frozen 32-dimensional encoder anchors
 //! the wider dynamics space. Translation, ridge and a residual MLP compete
 //! on pair-disjoint graph queries against three persistence controls.
 //!
 //! Around a motor decision the engine records what it expected before acting
 //! (a decision snapshot) and, once a verified outcome arrives, the residual
-//! between expectation and observation. Nothing here feeds back into the walk,
-//! the motor policy or affect: `RGW_JEPA_MODE` is `off` (default) or `observe`.
+//! between expectation and observation. Only explicit plan mode can steer
+//! motor ranking, after both independent skill gates pass.
 //!
 //! Scope. There are two separate predictors and they must not be confused:
 //!
@@ -14,8 +14,8 @@
 //!     structure is predicted. They are conditioned on edge type, not on a
 //!     motor action, and are never trained on motor consequences.
 //!   * motor: the expectation stored in a decision snapshot is persistence, or
-//!     the shrunk mean change observed after that action. It is instrumentation
-//!     for a later action-conditioned model, not that model.
+//!     the shrunk mean change observed after that action. A separate action MLP
+//!     learns only from verified outcomes.
 //!
 //! This build makes no claim of action-conditioned ridge skill.
 //!
@@ -30,6 +30,8 @@ use serde::Serialize;
 
 // ── Named constants. Tuning happens here, with a test. ─────────────────────
 
+#[path = "predictor_action.rs"]
+mod action;
 #[path = "predictor_eval.rs"]
 mod eval;
 #[path = "predictor_mlp.rs"]
@@ -263,23 +265,31 @@ pub enum JepaMode {
     Off,
     /// Fit, predict and record. Changes no decision.
     Observe,
+    /// Allow planning after the applicable skill gates pass.
+    Plan,
 }
 
 impl JepaMode {
     pub fn from_env_value(v: Option<&str>) -> JepaMode {
         match v.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "plan" => JepaMode::Plan,
             "observe" => JepaMode::Observe,
             "off" | "" => JepaMode::Off,
             other => {
-                tracing::warn!("[jepa] unknown RGW_JEPA_MODE={:?}; using off (valid: off|observe)", other);
+                tracing::warn!("[jepa] unknown RGW_JEPA_MODE={:?}; using off (valid: off|observe|plan)", other);
                 JepaMode::Off
             }
         }
     }
 
+    pub fn effective(self, skilled: bool) -> Self {
+        if self == Self::Plan && !skilled { Self::Observe } else { self }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             JepaMode::Off => "off",
+            JepaMode::Plan => "plan",
             JepaMode::Observe => "observe",
         }
     }
@@ -575,6 +585,8 @@ pub struct Model {
     edge_types: Vec<String>,
     /// Directed relation of a hop `(from, to)`.
     pairs: HashMap<(i32, i32), u16>,
+    neighbors: HashMap<i32, Vec<i32>>,
+    trained_relations: BTreeSet<usize>,
     relations: usize,
     dynamics: Vec<Vector>,
     linear: Linear,
@@ -583,6 +595,145 @@ pub struct Model {
     kind: ModelKind,
     skill: Skill,
     fit_micros: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PlannedHop {
+    pub relation: String,
+    pub node_id: i32,
+    pub snippet: String,
+    pub uncertainty: f32,
+    pub contradiction: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PlanWeights {
+    goal: f32,
+    surprise: f32,
+    novelty: f32,
+    contradiction: f32,
+}
+
+pub(crate) const PLAN_WEIGHTS: PlanWeights = PlanWeights {
+    goal: 0.5, surprise: 0.15, novelty: 0.1, contradiction: 0.25,
+};
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Energy {
+    pub goal_alignment: f32,
+    pub mean_uncertainty: f32,
+    pub novelty_bonus: f32,
+    pub contradiction_penalty: f32,
+    pub total: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct PlannedTrajectory {
+    pub hops: Vec<PlannedHop>,
+    pub energy: Energy,
+}
+
+impl Model {
+    /// Seed a bounded, deterministic neighbourhood at both ends. The scoped
+    /// reasoning reader rechecks visibility before any hop can use these IDs.
+    pub fn plan_seeds(&self, start: i32, goal: i32) -> Vec<i32> {
+        let mut ids = vec![start];
+        if start != goal { ids.push(goal); }
+        for i in 0..48 {
+            let Some(id) = ids.get(i) else { break };
+            if let Some(neighbors) = self.neighbors.get(id) {
+                for &next in neighbors.iter().take(16) {
+                    if !ids.contains(&next) { ids.push(next); }
+                    if ids.len() == 48 { return ids; }
+                }
+            }
+        }
+        ids
+    }
+
+    fn planning_vector(&self, id: i32) -> Option<&[f32]> {
+        let i = *self.index.get(&id)?;
+        Some(if self.kind == ModelKind::FullSpaceResidualMlp {
+            &self.raw_units[i]
+        } else {
+            &self.latents[i]
+        })
+    }
+
+    /// Keep predictions continuous. Nearest visible neighbours ground the
+    /// explanation and proof checks, never replace the model's next state.
+    pub fn plan_trajectory(
+        &self, start: i32, goal: i32, horizon: usize, beam_width: usize,
+        allowed: Option<&[String]>, graph: &crate::reasoning::ReasoningGraph,
+    ) -> Vec<PlannedTrajectory> {
+        if !self.skill.skilled || self.kind == ModelKind::Copy || self.kind != self.skill.candidate {
+            return vec![];
+        }
+        let report = crate::reasoning::evaluate_graph(graph);
+        if report.error.is_some() || report.truncated || report.node(start).is_none() || report.node(goal).is_none() {
+            return vec![];
+        }
+        let (Some(initial), Some(target)) = (self.planning_vector(start), self.planning_vector(goal)) else {
+            return vec![];
+        };
+        let full = self.kind == ModelKind::FullSpaceResidualMlp;
+        let similarity = |x: &[f32], y: &[f32]| {
+            (if full { mlp::inner(x, y) } else { cosine(x, y) }).clamp(-1., 1.)
+        };
+        let candidates: Vec<_> = self.plan_seeds(start, goal).into_iter().filter_map(|id| {
+            let node = graph.nodes.iter().find(|n| n.id == id)?;
+            Some((node, self.planning_vector(id)?, report.contradicts_step(id)))
+        }).collect();
+        let relations: Vec<_> = self.trained_relations.iter().copied()
+            .filter(|&r| allowed.is_none_or(|a| a.contains(&self.relation_name(r)))).collect();
+        if relations.is_empty() { return vec![]; }
+        let horizon = horizon.clamp(1, 5);
+        let width = beam_width.clamp(1, 5);
+        // Share the forward-pass budget evenly across depths and parents.
+        // Rotate the frequency-ordered list so later types also get a turn.
+        let budget = if full { 48 } else { 160 };
+        let mut frontier = vec![(initial.to_vec(), PlannedTrajectory::default())];
+        let mut remaining = budget;
+        for depth in 0..horizon {
+            let mut next = Vec::new();
+            let quota = (remaining / (horizon - depth) / frontier.len()).min(relations.len());
+            for (parent, (state, path)) in frontier.iter().enumerate() {
+                for offset in 0..quota {
+                    let r = relations[((parent + depth) * quota + offset) % relations.len()];
+                    remaining -= 1;
+                    let z = if full {
+                        self.mlp.as_ref().unwrap().predict_unit(state, r)
+                    } else {
+                        self.predict(state.as_slice().try_into().unwrap(), r).to_vec()
+                    };
+                    if !z.iter().all(|v| v.is_finite()) { continue; }
+                    let Some((node, confidence, contradiction)) = candidates.iter()
+                        .map(|&(n, v, c)| (n, similarity(&z, v), c))
+                        .max_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+                    let mut child = path.clone();
+                    let uncertainty = (1. - confidence) * 0.5;
+                    child.hops.push(PlannedHop {
+                        relation: self.relation_name(r), node_id: node.id,
+                        snippet: node.label.chars().take(120).collect(), uncertainty, contradiction,
+                    });
+                    let e = &mut child.energy;
+                    e.goal_alignment = similarity(&z, target);
+                    e.mean_uncertainty += (uncertainty - e.mean_uncertainty) / (depth + 1) as f32;
+                    e.novelty_bonus = (1. - similarity(&z, initial)) * 0.5;
+                    e.contradiction_penalty = e.contradiction_penalty.max(f32::from(contradiction));
+                    let w = &PLAN_WEIGHTS;
+                    e.total = w.goal * e.goal_alignment - w.surprise * e.mean_uncertainty
+                        + w.novelty * e.novelty_bonus - w.contradiction * e.contradiction_penalty;
+                    next.push((z, child));
+                }
+            }
+            if next.is_empty() { return vec![]; }
+            next.sort_by(|a, b| b.1.energy.total.total_cmp(&a.1.energy.total));
+            next.truncate(width);
+            frontier = next;
+        }
+        frontier.into_iter().map(|(_, path)| path).collect()
+    }
 }
 
 /// In-place Cholesky of a symmetric `p × p` matrix; the lower triangle becomes
@@ -636,6 +787,8 @@ impl Model {
             domain_centroids: HashMap::new(),
             edge_types: Vec::new(),
             pairs: HashMap::new(),
+            neighbors: HashMap::new(),
+            trained_relations: BTreeSet::new(),
             relations: 0,
             dynamics: Vec::new(),
             linear: Linear::default(),
@@ -752,7 +905,17 @@ impl Model {
             pairs.entry((e.target, e.source)).or_insert((2 * slot + 1) as u16);
         }
 
+        let mut neighbors = HashMap::<i32, Vec<i32>>::new();
+        for &(from, to) in pairs.keys() {
+            neighbors.entry(from).or_default().push(to);
+        }
+        for list in neighbors.values_mut() {
+            list.sort_unstable();
+            list.truncate(16);
+        }
         let mut model = Model {
+            neighbors,
+            trained_relations: BTreeSet::new(),
             projection: Some(projection),
             ids,
             latents,
@@ -1526,6 +1689,7 @@ struct State {
     /// strictly increasing, so window order is decision order.
     clock: u64,
     actions: HashMap<String, ActionStats>,
+    action_cache: Arc<OnceLock<Arc<action::ActionModel>>>,
     /// Residuals of the window, by observation time; at most [`RESIDUAL_CAP`].
     residuals: Vec<Residual>,
     counters: Counters,
@@ -1549,6 +1713,7 @@ impl State {
             issued: HashMap::new(),
             clock: 0,
             actions: HashMap::new(),
+            action_cache: Arc::default(),
             residuals: Vec::new(),
             counters: Counters::default(),
             walk_control_sum: 0.0,
@@ -1609,6 +1774,7 @@ impl State {
     /// over snapshots of the current projection revision only.
     /// `success: None` stays unscored. Bounded by [`LEDGER_CAP`].
     fn rebuild_evidence(&mut self) {
+        self.action_cache = Arc::default();
         let State { entries, executed, actions, residuals, revision, .. } = self;
         actions.clear();
         residuals.clear();
@@ -2566,6 +2732,7 @@ impl Engine {
     /// residuals, for `GET /diverger`.
     pub fn diagnostics(&self) -> serde_json::Value {
         let model = self.model();
+        let action = self.action_model(model.revision());
         let st = self.lock();
         let mut by_status: HashMap<&'static str, usize> = HashMap::new();
         for t in st.entries.values() {
@@ -2614,6 +2781,7 @@ impl Engine {
         });
         serde_json::json!({
             "mode": self.mode,
+            "effective_mode": self.mode.effective(model.skill.skilled),
             "persona_key": self.persona_key,
             "graph_key": self.graph_key(),
             "durable": durability == "durable",
@@ -2634,6 +2802,8 @@ impl Engine {
             // Motor instrumentation: what followed delivered commands.
             "motor": {
                 "predictors": ["persistence", "action_mean"],
+                "action_mlp": &*action,
+                "effective_mode": self.mode.effective(model.skill.skilled && action.skilled),
                 "action_mean_after": ACTION_MIN_TRANSITIONS,
                 "evidence_window": {
                     "executed": st.executed.len(),

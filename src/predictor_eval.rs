@@ -420,7 +420,7 @@ impl Model {
             candidates: (0..n).step_by(n.div_ceil(RANK_CANDIDATE_CAP).max(1)).collect(),
         };
         let net = if split.train_edges >= 64 {
-            mlp::fit_residual_mlp(&inputs, &split.train, width, self.relations, limit, None, full)
+            mlp::fit_residual_mlp(&inputs, &split.train, width, &self.edge_types, limit, None, full)
         } else {
             None
         };
@@ -542,7 +542,7 @@ impl Model {
                 &projected,
                 &all,
                 d,
-                self.relations,
+                &self.edge_types,
                 limit,
                 Some(self.skill.mlp_steps),
                 false,
@@ -553,6 +553,8 @@ impl Model {
                 return;
             }
         }
+        let served = if self.skill.candidate == ModelKind::FullSpaceResidualMlp { &split.train } else { &all };
+        self.trained_relations = served.iter().map(|q| q.2).collect();
         self.kind = self.skill.candidate;
     }
 }

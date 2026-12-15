@@ -1523,6 +1523,66 @@ async fn render_expression(
 
 // ── Reasoning and learning ─────────────────────────────────────────────────
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PredictorPlanRequest {
+    #[serde(alias = "start", alias = "start_id")]
+    start_node_id: i32,
+    #[serde(alias = "goal", alias = "goal_id")]
+    goal_node_id: i32,
+    horizon: Option<usize>,
+    beam_width: Option<usize>,
+    top_k: Option<usize>,
+    allowed_relations: Option<Vec<String>>,
+}
+
+async fn predictor_plan_endpoint(
+    State(state): State<Arc<AppState>>, Json(req): Json<PredictorPlanRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    predictor_preview(&state.pool, crate::predictor::engine(), req).await
+}
+
+async fn predictor_preview(
+    pool: &PgPool, engine: Option<Arc<crate::predictor::Engine>>, req: PredictorPlanRequest,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::predictor::{JepaMode, MAX_RELATIONS};
+    let now = Instant::now();
+    let mode = engine.as_ref().map_or(JepaMode::Off, |e| e.mode());
+    let model = engine.as_ref().map(|e| e.model());
+    let skilled = model.as_ref().is_some_and(|m| m.skill().skilled);
+    let effective = mode.effective(skilled);
+    let response = |trajectories: Vec<crate::predictor::PlannedTrajectory>, reason: Option<&str>| {
+        Json(serde_json::json!({
+            "mode": mode, "effective_mode": effective, "skilled": skilled,
+            "trajectories": trajectories, "reason": reason, "latency_us": now.elapsed().as_micros(),
+            "nearest_scope": "visible_start_goal_neighborhood",
+            "weights": crate::predictor::PLAN_WEIGHTS
+        }))
+    };
+    if effective != JepaMode::Plan {
+        return Ok(response(vec![], Some(if mode == JepaMode::Plan { "structural_model_unskilled" } else { "planning_disabled" })));
+    }
+    let model = model.unwrap();
+    let (start, goal) = (req.start_node_id, req.goal_node_id);
+    let (horizon, width) = (req.horizon.unwrap_or(3), req.beam_width.unwrap_or(3));
+    let k = req.top_k.unwrap_or(width);
+    if !(1..=5).contains(&horizon) || !(1..=5).contains(&width) || !(1..=width).contains(&k)
+        || req.allowed_relations.as_ref().is_some_and(|a| a.is_empty() || a.len() > MAX_RELATIONS
+            || a.iter().any(|name| model.relation_named(name).is_none())) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid planning bounds or relations"));
+    }
+    let seeds = model.plan_seeds(start, goal);
+    let loaded = db::load_reasoning_graph_for_nodes(pool, &persona_key(), &seeds, DEFAULT_REASONING_HOPS)
+        .await.map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, RequestError::GraphUnavailable))?;
+    if loaded.truncated {
+        return Ok(response(vec![], Some("incomplete_reasoning_graph")));
+    }
+    let mut paths = model.plan_trajectory(start, goal, horizon, width, req.allowed_relations.as_deref(), &loaded.graph);
+    paths.truncate(k);
+    let reason = paths.is_empty().then_some("no_visible_supported_path");
+    Ok(response(paths, reason))
+}
+
 type ApiError = (StatusCode, Json<serde_json::Value>);
 
 fn api_error(status: StatusCode, error: impl std::fmt::Display + Serialize) -> ApiError {
@@ -1706,7 +1766,7 @@ struct PlanRequest {
 ///
 /// Two kinds of learned state are read here. An action without a `utility`
 /// that names an `expression_id` gets the preference this listener's
-/// feedback gave that expression. And while `RGW_JEPA_MODE=observe` has a
+/// feedback gave that expression. And while observe or plan mode has a
 /// model that showed skill, an action that names a `relation` moves the
 /// state the way that model predicts; otherwise, and for every other
 /// action, the effect is the action's own `delta`.
@@ -1738,7 +1798,7 @@ async fn plan_request(
         }
     }
     // One snapshot of the model for the whole request.
-    let model = engine.as_ref().filter(|engine| engine.mode() == JepaMode::Observe).map(|engine| engine.model());
+    let model = engine.as_ref().filter(|engine| engine.mode() != JepaMode::Off).map(|engine| engine.model());
     let latent = |given: Option<Latent>, nodes: &[i32], field: &'static str, nodes_field: &'static str| match given {
         Some(z) => Ok(z),
         None if nodes.is_empty() => Err(refuse(RequestError::MissingLatent { field })),
@@ -3080,6 +3140,7 @@ mod tests {
         for (method, path, key, body, expected) in [
             ("GET", "/self", "test-read-key", "{}", StatusCode::OK),
             ("GET", "/predictor/status", "test-read-key", "{}", StatusCode::OK),
+            ("POST", "/predictor/plan", "test-read-key", r#"{"start":1,"goal":3}"#, StatusCode::OK),
             ("POST", "/outcomes", "test-ingest-key",
                 r#"{"correlation_id":"f0f5b293-7f08-4d2b-8461-5fd76c8ae371","outcome":"completed"}"#, StatusCode::SERVICE_UNAVAILABLE),
             ("POST", "/diverger/outcome", "test-ingest-key",
@@ -3096,7 +3157,7 @@ mod tests {
         for (method, path, scope) in [
             ("GET", "/self", Scope::Read), ("GET", "/stats", Scope::Read),
             ("GET", "/recall", Scope::Read), ("GET", "/metrics", Scope::Read),
-            ("GET", "/predictor/status", Scope::Read),
+            ("GET", "/predictor/status", Scope::Read), ("POST", "/predictor/plan", Scope::Read),
             ("GET", "/diverger", Scope::Read), ("GET", "/learning", Scope::Read),
             ("GET", "/selection/stats", Scope::Read), ("GET", "/metacog/config", Scope::Read),
             ("GET", "/tools", Scope::Read), ("GET", "/music", Scope::Read),
@@ -5098,7 +5159,7 @@ fn route_scope(method: &str, path: &str) -> Scope {
     if method == "POST" && path.starts_with("/motor/proposals/")
         && (path.ends_with("/approve") || path.ends_with("/reject")) {
         Scope::Approve
-    } else if matches!(method, "GET" | "HEAD") && path != "/benchmark" {
+    } else if (matches!(method, "GET" | "HEAD") && path != "/benchmark") || (method == "POST" && path == "/predictor/plan") {
         Scope::Read
     } else if method == "POST" && matches!(path,
         "/ingest/signal" | "/diverger/notify" | "/diverger/outcome" | "/outcomes" | "/tom/record") {
@@ -5289,6 +5350,21 @@ async fn json_errors(req: Request, next: Next) -> Response {
 
 #[cfg(test)]
 mod failure_status_tests {
+    #[tokio::test]
+    async fn pr8_plan_unskilled_never_queries_the_closed_pool() {
+        use crate::predictor::{Engine, JepaMode};
+        let state = state().await;
+        let engine = Arc::new(Engine::new(JepaMode::Plan, "test"));
+        let req = serde_json::from_value(serde_json::json!({"start_node_id":1,"goal_node_id":3})).unwrap();
+        let Json(body) = predictor_preview(&state.pool, Some(engine), req).await.unwrap();
+        assert_eq!(body["mode"], "plan");
+        assert_eq!(body["effective_mode"], "observe");
+        assert_eq!(body["skilled"], false);
+        assert_eq!(body["reason"], "structural_model_unskilled");
+        assert_eq!(body["trajectories"], serde_json::json!([]));
+        assert!(body["latency_us"].is_number());
+    }
+
     use super::*;
     pub(super) async fn state() -> Arc<AppState> {
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://rgw:ci@127.0.0.1:55439/rgw_test").unwrap();
@@ -5368,7 +5444,12 @@ fn app_router_with_persistence(state: Arc<AppState>, persistence: SelfModelPersi
         .route("/stats", get(stats))
         .route("/recall", get(recall))
         .route("/metrics", get(metrics_endpoint))
-        .route("/predictor/status", get(|| async { Json(crate::predictor::diagnostics()) }))
+        .route("/predictor/plan", post(predictor_plan_endpoint))
+        .route("/predictor/status", get(|| async {
+            let mut status = crate::predictor::diagnostics();
+            if status["mode"] == "off" { status["effective_mode"] = "off".into(); }
+            Json(status)
+        }))
         .route("/diverger", get(diverger_stats))
         .route("/learning", get(learning_stats))
         .route("/self", get(self_state))

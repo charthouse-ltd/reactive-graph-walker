@@ -1409,3 +1409,11 @@ mod outcome_learning_tests {
         server.abort();
     }
 }
+
+/// Rank only the scout's existing action vocabulary before metacognitive
+/// validation. Never turn an idle walk into a command or bypass dispatch.
+pub(crate) fn rank_scout_action<'a>(incumbent: &'a str, path: &[i32], goal: &str) -> &'a str {
+    crate::predictor::engine()
+        .and_then(|engine| engine.rank_motor(&[incumbent, "journal", "search", "explore"], path, goal))
+        .unwrap_or(incumbent)
+}

@@ -8,6 +8,9 @@ use std::{fs::File, hint::black_box, io::BufReader, path::PathBuf, time::Instant
 struct Args {
     #[arg(long)]
     snapshot: PathBuf,
+    /// Run only the augmented chrono_next suite.
+    #[arg(long)]
+    chrono_pairs: bool,
 }
 
 #[derive(Deserialize)]
@@ -43,7 +46,8 @@ fn p95(mut call: impl FnMut()) -> f64 {
 }
 
 fn main() -> anyhow::Result<()> {
-    let reader = BufReader::new(File::open(Args::parse().snapshot)?);
+    let args = Args::parse();
+    let reader = BufReader::new(File::open(args.snapshot)?);
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     for record in serde_json::Deserializer::from_reader(reader).into_iter::<Record>() {
@@ -60,6 +64,7 @@ fn main() -> anyhow::Result<()> {
     }
     anyhow::ensure!(!nodes.is_empty() && !edges.is_empty(), "snapshot needs nodes and edges");
     for set in ["all_edges", "dynamics_only", "dynamics+chrono_next"] {
+        if args.chrono_pairs && set != "dynamics+chrono_next" { continue; }
         let width = nodes
             .iter()
             .find(|n| !n.embedding.is_empty())
@@ -91,7 +96,7 @@ fn main() -> anyhow::Result<()> {
             let s = model.skill();
             let z = |v: Option<f32>| v.map_or_else(|| "n/a".into(), |x| format!("{x:.3}"));
             println!(
-                "{set} {label} split={:?} queries={} excluded={} fit_ms={ms:.2} gate={:?} ({}) candidate={:?} MRR={:.4} raw_{width}={:.4} cosine={:.4} l2={:.4} translation={:.4} ridge={:.4} {mlp}={:.4} candidate_Hits@1={:.4} candidate_Hits@5={:.4} effective_rank={:.3} steps={} paired_z_vs_raw={}",
+                "{set} {label} split={:?} queries={} excluded={} fit_ms={ms:.2} gate={:?} ({}) candidate={:?} MRR={:.8} raw_{width}={:.4} cosine={:.4} l2={:.4} translation={:.4} ridge={:.4} {mlp}={:.4} candidate_Hits@1={:.4} candidate_Hits@5={:.4} effective_rank={:.3} steps={} paired_z_vs_raw={}",
                 s.split_mode,
                 s.queries,
                 s.excluded_edges,
@@ -147,6 +152,20 @@ fn main() -> anyhow::Result<()> {
                 .iter()
                 .find_map(|e| Some((e.source, e.target, net.relation_of(e.source, e.target)?)))
             {
+                if full && s.skilled {
+                    use rgw::reasoning::{FactNode, NodeStatus, ReasoningGraph};
+                    let graph = ReasoningGraph {
+                        nodes: model.plan_seeds(from, to).into_iter()
+                            .map(|id| FactNode::new(id, "benchmark", NodeStatus::Unknown)).collect(),
+                        edges: vec![],
+                    };
+                    for (h, b) in [(3, 3), (5, 5)] {
+                        let plan = || model.plan_trajectory(from, to, h, b, None, &graph);
+                        assert_eq!(plan()[0].hops.len(), h);
+                        let us = p95(|| { black_box(plan()); });
+                        println!("  plan_trajectory horizon={h} beam={b} p95_us={us:.3}");
+                    }
+                }
                 let latent = net.latent(from).unwrap();
                 let one = p95(|| {
                     if full {

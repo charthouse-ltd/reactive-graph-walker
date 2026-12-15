@@ -838,7 +838,9 @@ impl Diverger {
                             };
                             if action != "nothing" && !domain.is_empty() {
                                 let mut output = crate::walker::empty_output();
-                                output.recommended_action = action.into();
+                                output.recommended_action = crate::motor::rank_scout_action(
+                                    action, &result.path, jepa_goal.as_deref().unwrap_or(&domain),
+                                ).into();
                                 output.primary_domain = domain.clone();
                                 output.total_hops = hops;
                                 output.walker_count = 1;

@@ -509,6 +509,25 @@ impl SandboxGraph {
         Ok(id)
     }
 
+    /// Distill only into an independently verified dream pair. A prediction
+    /// cannot create another edge or raise the measured coherence. Without a
+    /// consistent arrival, preserve the ordinary unscored dream candidate.
+    pub(crate) fn stage_verified_replay(
+        &mut self, source_node: i32, target_node: i32, coherence: f32,
+        paths: &[crate::predictor::PlannedTrajectory], now: f64,
+    ) -> Result<i64, SandboxError> {
+        let prediction_error = paths.iter().take(5)
+            .filter(|p| (2..=5).contains(&p.hops.len()) && p.energy.total > 0.
+                && p.energy.contradiction_penalty == 0.
+                && p.hops.last().is_some_and(|h| h.node_id == target_node))
+            .max_by(|a, b| a.energy.total.total_cmp(&b.energy.total))
+            .map(|p| p.energy.mean_uncertainty);
+        self.stage_weighted_edge(EdgeCandidate {
+            origin: SandboxOrigin::Dream, source_node, target_node,
+            relation: "analogous_to".into(), coherence, prediction_error, ttl_secs: None,
+        }, now, 0.22, 0.0)
+    }
+
     /// Stage a speculative edge. Deduplicated like [`Self::stage_node`], by
     /// `(origin, source_node, target_node, relation)`.
     pub fn stage_edge(&mut self, candidate: EdgeCandidate, now_secs: f64) -> Result<i64, SandboxError> {

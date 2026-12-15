@@ -398,6 +398,16 @@ pub struct DeductionReport {
 }
 
 impl DeductionReport {
+    /// A planned visit relies on the destination as a prerequisite.
+    pub fn contradicts_step(&self, id: i32) -> bool {
+        let step = PlanAction {
+            action_id: String::new(), delta: [0.; crate::predictor::LATENT_DIM],
+            requires: vec![id], forbidden: vec![], approved: true,
+            utility: None, expression_id: None, relation: None,
+        };
+        !action_is_legal(&step, self) || self.conflicts.iter().any(|c| c.nodes.contains(&id))
+    }
+
     pub fn node(&self, id: i32) -> Option<&NodeState> {
         self.nodes.binary_search_by_key(&id, |n| n.id).ok().map(|i| &self.nodes[i])
     }

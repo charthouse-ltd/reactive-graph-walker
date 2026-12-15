@@ -1,4 +1,4 @@
-//! Numerical kernels for the structural predictor. No motor state enters fitting.
+//! Shared numerical kernels. Structural and action fits own disjoint weights and samples.
 use super::*;
 use rayon::prelude::*;
 
@@ -220,6 +220,7 @@ pub(super) struct ResidualMlp {
     d: usize,
     pub steps: usize,
     full: bool,
+    regression: bool,
 }
 struct Cache {
     u: [f32; H],
@@ -235,7 +236,7 @@ pub(super) fn normalize(x: &[f32]) -> Vec<f32> {
     x.iter().map(|&v| (v as f64 / len) as f32).collect()
 }
 
-fn inner(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn inner(a: &[f32], b: &[f32]) -> f32 {
     // Independent accumulators let LLVM vectorize both 768-wide and 128-wide rows.
     if a.len() >= MAX_D {
         let mut acc = [0.; 8];
@@ -269,8 +270,49 @@ impl ResidualMlp {
             d,
             steps: 0,
             full,
+            regression: false,
         }
     }
+    fn update(&mut self, grad: &[f32], m: &mut [f32], v: &mut [f32], step: usize, lr: f32, clip: f32) -> Option<()> {
+        let b1 = 1. - 0.9f32.powi(step as i32);
+        let b2 = 1. - 0.999f32.powi(step as i32);
+        let wd = if self.full { 0.05 } else { 0.001 };
+        for (i, w) in self.weights.iter_mut().enumerate() {
+            let g = grad[i] * clip;
+            m[i] = 0.9 * m[i] + 0.1 * g;
+            v[i] = 0.999 * v[i] + 0.001 * g * g;
+            *w -= lr * (m[i] / b1 / ((v[i] / b2).sqrt() + 1e-8) + wd * *w);
+            if !w.is_finite() {
+                return None;
+            }
+        }
+        self.steps = step;
+        Some(())
+    }
+
+    /// The ledger stores full 32-D states, including magnitude. Fit a new
+    /// residual network with action FiLM slots and squared-error gradients.
+    pub(super) fn fit_actions(rows: &[(Latent, usize, Latent)], actions: usize) -> Option<Self> {
+        let mut net = Self::init(LATENT_DIM, actions, true);
+        net.regression = true;
+        let mut m = vec![0.; net.weights.len()];
+        let mut v = m.clone();
+        let mut grad = m.clone();
+        let mut rng = SplitMix(0xacc710);
+        for step in 1..=96 {
+            grad.fill(0.);
+            for _ in 0..16 {
+                let (x, action, y) = &rows[rng.next_u64() as usize % rows.len()];
+                let c = net.forward(x, *action);
+                let dy: Latent = std::array::from_fn(|i| (c.out[i] - y[i]) / 16.);
+                net.backward(x, *action, &c, &dy, &mut grad);
+            }
+            let clip = 5. / norm(&grad).max(5.);
+            net.update(&grad, &mut m, &mut v, step, 0.003, clip)?;
+        }
+        Some(net)
+    }
+
     fn offset(&self, r: usize) -> usize {
         2 * self.d * H + r * (2 * H + self.d + usize::from(self.full))
     }
@@ -299,7 +341,7 @@ impl ResidualMlp {
         }
         // Open the gate through its gradient even at identity. Unit inputs must
         // pass through bit-for-bit without a second floating-point normalization.
-        if self.full && self.alpha(b) == 0. {
+        if self.regression || (self.full && self.alpha(b) == 0.) {
             c.length = 1.;
             return c;
         }
@@ -332,7 +374,7 @@ impl ResidualMlp {
     fn backward(&self, z: &[f32], r: usize, c: &Cache, dy: &[f32], g: &mut [f32]) {
         let d = self.d;
         let b = self.offset(r);
-        let radial = if c.length > 1e-8 {
+        let radial = if !self.regression && c.length > 1e-8 {
             inner(&c.out[..d], &dy[..d])
         } else {
             0.
@@ -436,18 +478,23 @@ fn shuffle<T>(xs: &mut [T], rng: &mut SplitMix) {
     }
 }
 
+// A relation and its inverse share the same continuity policy.
+fn hard_self_negative(types: &[String], relation: usize) -> bool {
+    !matches!(types[relation / 2].as_str(), "chrono_next" | "happened_before")
+}
+
 // Refit uses the selected number of updates and the original LR schedule.
 pub(super) fn fit_residual_mlp<T: AsRef<[f32]> + Sync>(
     inputs: &[T],
     queries: &[Query],
     d: usize,
-    relations: usize,
+    types: &[String],
     limit: usize,
     refit: Option<usize>,
     full: bool,
 ) -> Option<ResidualMlp> {
     let z: Vec<_> = inputs.iter().map(|x| &x.as_ref()[..d]).collect();
-    let mut model = ResidualMlp::init(d, relations, full);
+    let mut model = ResidualMlp::init(d, 2 * types.len(), full);
     let tau = if full { 0.07 } else { 0.10 };
     let mut rng = SplitMix(0x5eed);
     // Hold out validation queries from the tail of the training set (unseen late pairs)
@@ -496,9 +543,11 @@ pub(super) fn fit_residual_mlp<T: AsRef<[f32]> + Sync>(
                     let mut max_logit = pos;
                     let mut logits = Vec::with_capacity(val_negs.len() + 2);
                     logits.push(pos);
-                    let self_logit = inner(&p, z[s]) / tau;
-                    max_logit = max_logit.max(self_logit);
-                    logits.push(self_logit);
+                    if hard_self_negative(types, r) {
+                        let self_logit = inner(&p, z[s]) / tau;
+                        max_logit = max_logit.max(self_logit);
+                        logits.push(self_logit);
+                    }
                     for &c in &val_negs {
                         if c != s && c != t && !known.contains(&(s, c, r)) {
                             let l = inner(&p, z[c]) / tau;
@@ -546,8 +595,11 @@ pub(super) fn fit_residual_mlp<T: AsRef<[f32]> + Sync>(
                     let p = &cache[i].out[..d];
                     let mut ids = [0; BATCH + 34];
                     ids[0] = t;
-                    ids[1] = s;
-                    let mut len = 2;
+                    let mut len = 1;
+                    if hard_self_negative(types, r) {
+                        ids[1] = s;
+                        len += 1;
+                    }
                     for c in batch
                         .iter()
                         .map(|q| q.1)
@@ -602,19 +654,7 @@ pub(super) fn fit_residual_mlp<T: AsRef<[f32]> + Sync>(
             let phase = (step - warmup) as f32 / (limit - warmup) as f32;
             0.0001 + 0.00145 * (1. + (std::f32::consts::PI * phase).cos())
         };
-        let b1 = 1. - 0.9f32.powi(step as i32);
-        let b2 = 1. - 0.999f32.powi(step as i32);
-        let wd = if full { 0.05 } else { 0.001 };
-        for (i, w) in model.weights.iter_mut().enumerate() {
-            let g = grad[i] * clip;
-            m[i] = 0.9 * m[i] + 0.1 * g;
-            v[i] = 0.999 * v[i] + 0.001 * g * g;
-            *w -= lr * (m[i] / b1 / ((v[i] / b2).sqrt() + 1e-8) + wd * *w);
-            if !w.is_finite() {
-                return None;
-            }
-        }
-        model.steps = step;
+        model.update(&grad, &mut m, &mut v, step, lr, clip)?;
         if refit.is_none() && (step % 10 == 0 || step == limit) {
             let loss = validation_loss(&model);
             if !loss.is_finite() {
@@ -697,4 +737,12 @@ fn full_space_gate_gradient_opens_from_exact_identity() {
     assert!(grad[gate].abs() > 1e-8);
     assert!(((plus - minus) / 0.002 - grad[gate]).abs() < 1e-6);
     assert_eq!(net.forward(&x, 0).out, x);
+}
+
+#[test]
+fn pr8_self_negative_policy_applies_in_both_directions() {
+    let names = ["analogous_to", "verified_bridge", "chrono_next", "happened_before"].map(String::from);
+    for r in 0..8 {
+        assert_eq!(hard_self_negative(&names, r), r < 4);
+    }
 }

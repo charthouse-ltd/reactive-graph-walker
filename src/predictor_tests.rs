@@ -96,12 +96,12 @@ impl TransitionStore for Exploding {
 // ── Mode and plain data ──
 
 #[test]
-fn mode_defaults_to_off_and_only_observe_opts_in() {
+fn pr8_mode_defaults_to_off_and_requires_explicit_opt_in() {
     assert_eq!(JepaMode::from_env_value(None), JepaMode::Off);
     assert_eq!(JepaMode::from_env_value(Some("")), JepaMode::Off);
     assert_eq!(JepaMode::from_env_value(Some("off")), JepaMode::Off);
     assert_eq!(JepaMode::from_env_value(Some(" Observe ")), JepaMode::Observe);
-    // Modes that would act are not part of this build: they must not enable anything.
+    assert_eq!(JepaMode::from_env_value(Some(" Plan ")), JepaMode::Plan);
     assert_eq!(JepaMode::from_env_value(Some("live")), JepaMode::Off);
     assert_eq!(JepaMode::from_env_value(Some("assist")), JepaMode::Off);
     assert_eq!(JepaMode::Observe.as_str(), "observe");
@@ -2390,4 +2390,108 @@ fn timestamp_ties_fall_back_to_pair_disjoint_canonical_holdout() {
     let train: HashSet<_> = split.train.iter().map(|&(s, t, _)| pair(s, t)).collect();
     assert!(!train.is_empty() && split.eval.len() >= 16);
     assert!(split.eval.iter().all(|&(s, t, _)| !train.contains(&pair(s, t))));
+}
+
+fn planning_graph() -> crate::reasoning::ReasoningGraph {
+    use crate::reasoning::{FactNode, NodeStatus, ReasoningGraph};
+    ReasoningGraph {
+        nodes: (1..=3).map(|id| FactNode::new(id, format!("fact {id}"), NodeStatus::Unknown)).collect(),
+        edges: vec![],
+    }
+}
+
+#[test]
+fn pr8_plan_bounds_visibility_and_symbolic_penalty() {
+    let (model, _) = structured();
+    let mut graph = planning_graph();
+    let paths = model.plan_trajectory(1, 3, 10, 10, None, &graph);
+    assert_eq!(paths.len(), 5);
+    assert_eq!(paths, model.plan_trajectory(1, 3, 5, 5, None, &graph));
+    assert!(paths.iter().all(|p| p.hops.len() == 5 && p.energy.total.abs() <= 1.));
+    assert!(paths.windows(2).all(|p| p[0].energy.total >= p[1].energy.total));
+    assert!(model.plan_trajectory(1, 3, 1, 1, Some(&[]), &graph).is_empty());
+    let allowed = ["contrasts".into()];
+    let preview = |g: &crate::reasoning::ReasoningGraph| model.plan_trajectory(1, 3, 1, 1, Some(&allowed), g).remove(0);
+    let first = preview(&graph);
+    assert_eq!(first.hops[0].relation, "contrasts");
+    assert_eq!(first.hops[0].snippet, "fact 3");
+    graph.nodes[1].status = crate::reasoning::NodeStatus::ObservedFailed;
+    graph.edges.push(crate::reasoning::CausalEdge {
+        from: 3, relation: crate::reasoning::CausalRelation::Requires, to: 2,
+    });
+    let failed = preview(&graph);
+    assert!(failed.hops[0].contradiction);
+    assert!((first.energy.total - failed.energy.total - 0.25).abs() < 1e-6);
+    graph.edges.clear();
+    graph.nodes.pop();
+    assert!(model.plan_trajectory(1, 3, 3, 3, None, &graph).is_empty());
+}
+
+#[test]
+fn pr8_replay_distills_only_consistent_paths_without_host_writes() {
+    use crate::sandbox::{PromotionGate, SandboxGraph};
+    let (model, _) = structured();
+    let graph = planning_graph();
+    let mut paths = model.plan_trajectory(1, 3, 2, 3, None, &graph);
+    let mut sandbox = SandboxGraph::new();
+    sandbox.stage_verified_replay(1, 3, 0.8, &paths, 100.).unwrap();
+    assert!(sandbox.edges()[0].prediction_error.is_some());
+    let report = crate::reasoning::evaluate_graph(&graph);
+    let batch = sandbox.validate_and_promote(&graph, &report, None, &PromotionGate::default(), 101.);
+    assert_eq!((batch.host_writes, batch.llm_calls), (0, 0));
+    for path in &mut paths { path.energy.contradiction_penalty = 1.; }
+    let mut sandbox = SandboxGraph::new();
+    sandbox.stage_verified_replay(1, 3, 0.8, &paths, 100.).unwrap();
+    assert_eq!(sandbox.edges()[0].prediction_error, None);
+}
+
+#[test]
+fn pr8_motor_requires_verified_temporal_skill_and_plan() {
+    let (model, nodes) = structured();
+    let base = observing("motor", &model);
+    let id = decide(&base, 0, "journal", Delivery::Sent);
+    base.resolve(id, Some(&nodes[1].embedding), Some(true));
+    let template = base.transition(id).unwrap();
+    let mut rows: Vec<_> = (0..80).map(|i| {
+        let mut t = template.clone();
+        t.correlation_id = Uuid::new_v4();
+        t.decision_at = 10. * i as f64 + 1.;
+        t.sent_at = Some(t.decision_at + 1.);
+        t.observed_at = Some(t.decision_at + 2.);
+        t.outcome_fingerprint = Some(outcome_fingerprint("verified", None, Some(true)));
+        let (action, domain) = if i % 2 == 0 { ("journal", "gamma") } else { ("search", "beta") };
+        t.action = action.into();
+        t.observed_next = Some(model.domain_centroid(domain).unwrap().to_vec());
+        t
+    }).collect();
+    let engine = Engine::new(JepaMode::Plan, "motor");
+    engine.publish(model.clone());
+    let mut unverified = template;
+    unverified.outcome_fingerprint = None;
+    engine.restore(vec![unverified]);
+    engine.restore(rows[..63].to_vec());
+    let rank = |e: &Engine| e.rank_motor(&["search", "journal"], &[1], "gamma");
+    assert_eq!(engine.diagnostics()["motor"]["action_mlp"]["n"], 63);
+    assert_eq!(rank(&engine), None);
+    engine.restore(rows[63..].to_vec());
+    let status = &engine.diagnostics()["motor"]["action_mlp"];
+    assert_eq!(status["holdout"], 16);
+    assert_eq!(status["skilled"], true, "{status}");
+    assert_eq!(rank(&engine), Some("journal"));
+    base.restore(rows.clone());
+    assert_eq!(base.diagnostics()["motor"]["action_mlp"]["skilled"], true);
+    assert_eq!(rank(&base), None);
+    let stationary = Engine::new(JepaMode::Plan, "motor");
+    stationary.publish(model.clone());
+    stationary.restore(rows.iter().cloned().map(|mut row| {
+        row.observed_next = Some(row.state().to_vec());
+        row
+    }).collect());
+    assert_eq!(stationary.diagnostics()["motor"]["action_mlp"]["skilled"], false);
+    assert_eq!(rank(&stationary), None);
+    let late = observing("motor", &model);
+    for row in &mut rows { row.observed_at = Some(999.); }
+    late.restore(rows);
+    assert_eq!(late.diagnostics()["motor"]["action_mlp"]["train"], 0);
+    assert_eq!(late.diagnostics()["motor"]["action_mlp"]["skilled"], false);
 }

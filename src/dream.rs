@@ -86,11 +86,15 @@ pub async fn dream_with_sandbox(
     if self_model.lock().await.mode != core::CognitiveMode::Autonomous {
         return DreamReport::default();
     }
-    let weights_downscaled = match db::prune_edges(pool, SWS_DOWNSCALE_RATE, MIN_WEIGHT_FLOOR).await {
-        Ok((count, _)) => count,
-        Err(error) => {
-            tracing::warn!(%error, "sleep downscaling skipped");
-            0
+    let weights_downscaled = if sandbox {
+        0
+    } else {
+        match db::prune_edges(pool, SWS_DOWNSCALE_RATE, MIN_WEIGHT_FLOOR).await {
+            Ok((count, _)) => count,
+            Err(error) => {
+                tracing::warn!(%error, "sleep downscaling skipped");
+                0
+            }
         }
     };
     let swr_replay_candidates = sleep_replay_count(pool).await;
@@ -272,13 +276,24 @@ async fn consolidate(
     if sandbox && !verified.is_empty() && config.max_new_edges > 0 {
         let scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
         let key = db::predictor_graph_key(pool, &scope).await?;
+        let planner = crate::predictor::engine()
+            .filter(|e| e.mode() == crate::predictor::JepaMode::Plan && e.graph_key() == Some(key.as_str()))
+            .map(|e| e.model()).filter(|m| m.skill().skilled);
+        let mut replay = Vec::new();
+        for &(pair, coherence) in verified.iter().take(config.max_new_edges.min(4)) {
+            let paths = if let Some(model) = &planner {
+                let seeds = model.plan_seeds(pair.a, pair.b);
+                match db::load_reasoning_graph_for_nodes(pool, &crate::api::persona_key(), &seeds, 2).await {
+                    Ok(loaded) if !loaded.truncated => model.plan_trajectory(pair.a, pair.b, 3, 3, None, &loaded.graph),
+                    _ => Vec::new(),
+                }
+            } else { Vec::new() };
+            replay.push((pair.a, pair.b, coherence, paths));
+        }
+        if self_model.lock().await.mode != core::CognitiveMode::Autonomous { return Ok(report); }
         db::update_sandbox(pool, &crate::api::persona_key(), &key, |graph| {
-            for &(pair, coherence) in verified.iter().take(config.max_new_edges.min(4)) {
-                graph.stage_weighted_edge(crate::sandbox::EdgeCandidate {
-                    origin: crate::sandbox::SandboxOrigin::Dream,
-                    source_node: pair.a, target_node: pair.b, relation: "analogous_to".into(),
-                    coherence, prediction_error: None, ttl_secs: None,
-                }, core::now(), 0.22, 0.0)?;
+            for (a, b, coherence, paths) in replay {
+                graph.stage_verified_replay(a, b, coherence, &paths, core::now())?;
             }
             Ok::<_, crate::sandbox::SandboxError>(())
         }).await?.map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
@@ -862,7 +877,7 @@ pub fn start_dream_loop(
                 crate::metacog::check_rule_regression(&mut sm);
             }
             drop(sm);
-            if energy < 0.3 && core::opt_in(std::env::var("RGW_ENABLE_AUTO_PRUNE").ok().as_deref())
+            if !brain.sandbox_enabled() && energy < 0.3 && core::opt_in(std::env::var("RGW_ENABLE_AUTO_PRUNE").ok().as_deref())
                 && self_model.lock().await.mode == core::CognitiveMode::Autonomous
                 && let Err(error) = db::prune_nodes(&pool, 0.1, 7).await
             {

@@ -244,3 +244,21 @@ async fn observe_mode_records_decisions_without_changing_the_gate() {
 
     server.abort();
 }
+
+#[test]
+fn pr8_plan_status_keeps_structural_and_motor_skill_separate() {
+    let engine = predictor::Engine::new(JepaMode::Plan, "test");
+    assert_eq!(engine.diagnostics()["effective_mode"], "observe");
+    let (nodes, edges) = predictor::synthetic_graph(7, 20, DIM);
+    engine.publish(Model::fit(&nodes, &edges, None));
+    let status = engine.diagnostics();
+    assert_eq!(status["mode"], "plan");
+    assert_eq!(status["effective_mode"], "plan");
+    assert_eq!(status["model"]["skill"]["skilled"], true);
+    assert!(status["model"]["skill"].get("mlp_z_vs_raw").is_some());
+    assert_eq!(status["structural"]["skill"], status["model"]["skill"]);
+    assert_eq!(status["motor"]["action_mlp"]["skilled"], false);
+    assert_eq!(status["motor"]["effective_mode"], "observe");
+    assert_eq!(engine.rank_motor(&["journal", "search"], &PATH, "gamma"), None);
+    assert_eq!(engine.diagnostics(), status);
+}
