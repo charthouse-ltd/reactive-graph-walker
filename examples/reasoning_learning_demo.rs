@@ -6,6 +6,10 @@
 //!   Part B  vocabulary taught by a listener, and proof that the system's
 //!           own output changes nothing it learned from outside
 //!   Part C  the four-arm prequential experiment A / B / C / D
+//!   Part D  the live loop: a rendering recorded by the server, feedback
+//!           attributed from that record, the next choice changed by it, a
+//!           taught cue applied, the learned state restored after a restart,
+//!           and a plan that reads the same preferences
 //!
 //! Part C runs against a synthetic listener defined in this file. Its taste
 //! has a component that depends on the latent state within a context (a
@@ -17,14 +21,15 @@
 //! Run:
 //!   cargo run --release --locked --example reasoning_learning_demo
 
-use rgw::expression::Intent;
+use rgw::expression::{Candidate, ExpressionFrame, Intent, ProsodyControls, Utterance};
 use rgw::learning::{
-    ActionContext, Disposition, ExpressionOutcome, Feedback, LearningEngine, Objective, ObservationOrigin, VocabTarget, preference_context,
+    ActionContext, Disposition, ExpressionOutcome, Feedback, LearningEngine, MAX_LEARNING_PAYLOAD_BYTES, Objective, ObservationOrigin,
+    RenderedExpression, VocabTarget, preference_context,
 };
 use rgw::predictor::{LATENT_DIM, Latent};
 use rgw::reasoning::{
-    CausalEdge, CausalRelation, DerivedFact, FactNode, NodeStatus, PlanAction, PlanConfig, ProofStep, PruneReason, ReasoningGraph,
-    evaluate_graph, plan_toward_goal,
+    CausalEdge, CausalRelation, DerivedFact, FactNode, MAX_LATENT_ABS, NodeStatus, PlanAction, PlanConfig, ProofStep, PruneReason,
+    ReasoningGraph, evaluate_graph, plan_toward_goal, plan_with_model,
 };
 use std::time::Instant;
 use uuid::Uuid;
@@ -129,6 +134,8 @@ fn part_a() {
         forbidden: forbidden.to_vec(),
         approved,
         utility,
+        expression_id: None,
+        relation: None,
     };
     let actions = [
         action("play_on_room_speakers", toward(&[(0, 4.0), (1, 2.0)]), &[3], &[], true, Some(0.9)),
@@ -701,12 +708,134 @@ fn part_c() {
     println!("  This validates the mechanism and the leak-free evaluation. It says nothing yet about a real listener.\n");
 }
 
+// ── Part D: the live loop ──────────────────────────────────────────────────
+
+/// Everything the server does between a rendering and the next choice, in
+/// process: the same calls the HTTP handlers make, without the HTTP.
+fn part_d() {
+    println!("══ Part D: the live loop (render -> attributed feedback -> next choice -> restart) ══\n");
+    let mut engine = LearningEngine::default();
+    let candidate = |id: i64, text: &str| {
+        Candidate::new(Utterance { id, source_nodes: vec![id as i32], text: text.into(), intent: Intent::Recall, approved: true, listener_scope: LISTENER.into() })
+    };
+    let offered = || vec![candidate(1, "The roof sensor is offline."), candidate(2, "Calibration runs at noon.")];
+    let choose = |engine: &LearningEngine| {
+        let mut candidates = offered();
+        let filled = engine.fill_listener_utilities(LISTENER, "evening", &mut candidates);
+        (rgw::expression::plan(ExpressionFrame::from_affect(0.1, 0.4, 0.5), &candidates, &[], LISTENER, None).utterance.id, filled)
+    };
+
+    // 1. Render. The server keeps its own record of what it said, to whom, in which state.
+    let (first, filled) = choose(&engine);
+    let correlation_id = Uuid::from_u128(0xD01);
+    let state = toward(&[(0, 0.5), (1, -0.25)]);
+    let rendered = RenderedExpression {
+        correlation_id,
+        expression_id: first,
+        listener_scope: LISTENER.into(),
+        context: "evening".into(),
+        state_latent: Some(state),
+        projection_revision: Some(1),
+        affect: [0.1, 0.4, 0.5],
+        action_features: vec![1.0, 0.0],
+        rendered_at: chrono::Utc::now(),
+    };
+    engine.record_rendered(rendered).expect("a valid rendering");
+    println!("  rendered utterance {first} ({filled} learned utilities yet), recorded under {correlation_id}");
+
+    // 2. Feedback names only the rendering. Identity, audience, state and
+    //    projection come from the record; the caller cannot supply another.
+    let reply = toward(&[(0, -1.0), (2, 0.75)]);
+    let report = |engine: &mut LearningEngine, scope_claim: &str| {
+        let mut outcome = engine.rendered(correlation_id).expect("the server remembers").outcome(ObservationOrigin::ExternalListener, Some(Feedback::Reject), Some(reply), Objective::ListenerResponse);
+        assert_eq!((outcome.expression_id, outcome.listener_scope.as_str(), outcome.projection_revision), (first, LISTENER, 1), "{scope_claim}");
+        outcome.correlation_id = correlation_id;
+        engine.record(&outcome).expect("valid outcome")
+    };
+    let receipt = report(&mut engine, "first report");
+    assert!(receipt.disposition == Disposition::Applied && receipt.prediction_update_applied && receipt.preference_update_applied);
+    let retry = report(&mut engine, "the same rendering, reported again");
+    assert_eq!(retry.disposition, Disposition::Duplicate);
+    let stats = engine.stats();
+    assert_eq!((stats.preference_feedback, stats.external_observations), (1, 1), "one rendering, one vote");
+    println!("  listener: \"reject\" + a reply -> applied once (prediction and preference); the retry is a duplicate");
+
+    // 3. The next choice reads what was learned.
+    let (second, filled) = choose(&engine);
+    println!("  next choice: utterance {second} ({filled} learned utility, {:+.2} for utterance {first})", engine.bandit().utility(&preference_context(LISTENER, "evening"), first).unwrap());
+    assert_eq!((first, second, filled), (1, 2, 1), "the rejected utterance is no longer first");
+
+    // 4. A cue in the listener's own words.
+    engine.teach(ObservationOrigin::ExternalListener, LISTENER, "Aurora", VocabTarget::Motif(7), None).expect("a listener may teach");
+    engine.teach(ObservationOrigin::ExternalListener, LISTENER, "calmer", VocabTarget::ProsodyAdjust { delta_tempo: -20.0, delta_velocity: -0.2 }, None).expect("a listener may teach");
+    let (mut motif, base) = (None, ProsodyControls::default());
+    let mut prosody = base;
+    for entry in engine.resolve_all(LISTENER, "Play aurora, calmer") {
+        match entry.current.target {
+            VocabTarget::Motif(id) => motif = Some(id),
+            VocabTarget::ProsodyAdjust { delta_tempo, delta_velocity } => prosody = prosody.adjusted(delta_tempo, delta_velocity),
+            _ => {}
+        }
+    }
+    println!("  cue \"Play aurora, calmer\" -> motif {motif:?}, rate {} -> {} wpm, intensity {:.2} -> {:.2}", base.rate_wpm, prosody.rate_wpm, base.intensity, prosody.intensity);
+    assert_eq!(motif, Some(7));
+    assert!(prosody.rate_wpm < base.rate_wpm && prosody.intensity < base.intensity);
+    assert!(engine.resolve_all("office", "Play aurora, calmer").is_empty(), "another listener's words resolve to nothing");
+
+    // 5. Restart. The stored document brings back the same engine; a damaged one is refused whole.
+    let payload = engine.to_payload().expect("serializable");
+    let restored = LearningEngine::from_payload(&payload).expect("our own document");
+    assert_eq!(restored.to_payload().unwrap(), payload, "bit for bit");
+    assert_eq!(choose(&restored), (2, 1), "the learned choice survives the restart");
+    assert_eq!(restored.rendered(correlation_id), engine.rendered(correlation_id));
+    let damaged = payload.replacen("\"version\":1", "\"version\":9", 1);
+    assert!(LearningEngine::from_payload(&damaged).is_err() && LearningEngine::from_payload(&payload[..payload.len() / 2]).is_err());
+    assert!(LearningEngine::from_payload(&" ".repeat(MAX_LEARNING_PAYLOAD_BYTES + 1)).is_err());
+    println!("  restart: {} bytes of JSON restore the engine exactly; wrong version, truncated and oversized documents are refused", payload.len());
+
+    // 6. The planner reads the same preferences, and a transition model that
+    //    throws one branch out of range costs that branch, not the plan.
+    let action = |id: &str, expression_id: Option<i64>| PlanAction {
+        action_id: id.into(),
+        delta: toward(&[(0, 1.0)]),
+        requires: vec![],
+        forbidden: vec![],
+        approved: true,
+        utility: None,
+        expression_id,
+        relation: None,
+    };
+    let mut actions = [action("say_sensor_offline", Some(1)), action("say_calibration_noon", Some(2)), action("overshoot", None)];
+    // The state sits at the edge of the valid range on one axis; this
+    // action's (valid) displacement carries it over.
+    actions[2].delta = toward(&[(3, 1000.0)]);
+    let filled = restored.fill_action_utilities(LISTENER, "evening", &mut actions);
+    let report = evaluate_graph(&evening_graph());
+    // A stand-in for the live predictor: it answers for the utterances and
+    // has no opinion about the third action, which falls back to its delta.
+    let model = |z: &Latent, action: &PlanAction| {
+        action.expression_id.map(|_| {
+            let mut next = *z;
+            next[0] += 1.0;
+            next
+        })
+    };
+    let config = PlanConfig { horizon: 1, ..PlanConfig::default() };
+    let (start, goal) = (toward(&[(3, MAX_LATENT_ABS)]), toward(&[(0, 1.0), (3, MAX_LATENT_ABS)]));
+    let outcome = plan_with_model(&start, &goal, &actions, &report, config, &model).expect("one wild branch does not abort the plan");
+    let best = outcome.best.as_ref().expect("a legal plan exists");
+    println!("  plan: {} learned utility; best step {} (preference {:+.2}); the out-of-range branch was skipped\n", filled, best.steps[0].action_id, best.steps[0].utility);
+    assert_eq!((filled, best.steps[0].action_id.as_str()), (1, "say_calibration_noon"));
+    assert!(outcome.ranked.iter().all(|plan| plan.steps.iter().all(|s| s.action_id != "overshoot")));
+}
+
 fn main() {
     let started = Instant::now();
     println!("RGW reasoning and learning demo: zero LLM, zero network, world seed {WORLD_SEED}\n");
     part_a();
     part_b();
     part_c();
+    part_d();
     println!("── resources ──");
     println!("  elapsed {} µs total", started.elapsed().as_micros());
     match peak_rss_bytes() {

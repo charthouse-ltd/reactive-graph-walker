@@ -1207,6 +1207,12 @@ impl Model {
         }
     }
 
+    /// The directed relation with this readable name (`type`, or `type~`
+    /// against the edge), if the model was fitted with it.
+    pub fn relation_named(&self, name: &str) -> Option<usize> {
+        (!name.is_empty()).then(|| (0..self.relations).find(|relation| self.relation_name(*relation) == name)).flatten()
+    }
+
     /// The same weights on another rung of the ladder, for benchmarks and
     /// ablations. `None` when the model is gated or that rung was not fitted.
     pub fn as_kind(&self, kind: ModelKind) -> Option<Model> {
@@ -2508,6 +2514,28 @@ impl Engine {
         }
         let embedder = self.embedder.read().unwrap_or_else(|e| e.into_inner()).clone();
         tokio::task::spawn_blocking(move || embedder(&text)).await.ok().flatten()
+    }
+
+    /// Embed a listener's reply and project it into the current latent
+    /// space, for outcome learning outside the transition ledger. Inference
+    /// runs on a blocking thread, one at a time like every other embedding
+    /// here. Returns the latent with the revision of the projection that
+    /// produced it; `None` when the mode is off, nothing is fitted, or the
+    /// text cannot be embedded. Reads the model; changes nothing.
+    pub async fn project_text(&self, text: String) -> Option<(Latent, i64)> {
+        if self.mode == JepaMode::Off || text.trim().is_empty() || !self.model().is_fitted() {
+            return None;
+        }
+        let embedding = {
+            let _one = self.embedding.lock().await;
+            let embedder = self.embedder.read().unwrap_or_else(|e| e.into_inner()).clone();
+            tokio::task::spawn_blocking(move || embedder(&text)).await.ok().flatten()?
+        };
+        // Projected with the model current after inference: the revision
+        // returned is the one the latent belongs to.
+        let model = self.model();
+        let projection = model.projection()?;
+        Some((projection.project(&embedding)?, projection.revision()))
     }
 
     /// Resolve from outcome text. Returns at once. See [`Engine::resolve_outcome`].

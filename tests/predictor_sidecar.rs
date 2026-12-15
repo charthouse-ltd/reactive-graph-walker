@@ -360,7 +360,317 @@ async fn observed_decision_is_resolved_by_a_verified_callback() -> anyhow::Resul
     assert_eq!(rebooted.counters().restored, 1);
     assert_eq!(rebooted.counters().outcomes_resolved, 0, "a restart replays nothing");
 
+    live_loop_through_the_router(&state, &pool, &engine).await?;
+
     server.abort();
+    Ok(())
+}
+
+async fn post(state: &Arc<AppState>, path: &str, body: Value) -> anyhow::Result<(StatusCode, Value)> {
+    let post = Request::post(path)
+        .header("content-type", "application/json")
+        .header("X-RGW-Key", "test-jepa-key")
+        .body(Body::from(body.to_string()))?;
+    request(state.clone(), post).await
+}
+
+/// The whole loop over real tables and the process-wide observing engine:
+/// the graph and the candidates come from Postgres, the rendering is
+/// recorded by the server, a reply in plain text is embedded and projected
+/// by the server, and what was learned changes the next choice and is still
+/// there after a reload. Runs inside the one test that owns the router's
+/// authentication environment and the installed engine.
+async fn live_loop_through_the_router(state: &Arc<AppState>, pool: &sqlx::PgPool, engine: &Arc<Engine>) -> anyhow::Result<()> {
+    // The routes use the default namespace (RGW_JEPA_PERSONA_KEY is unset here).
+    let persona = "default";
+    insert_edge(pool, A2, A1, "requires").await?;
+    for (node_id, status, approved, text) in [
+        (A1, rgw::reasoning::NodeStatus::ObservedFailed, true, "The roof sensor is offline."),
+        (A2, rgw::reasoning::NodeStatus::Unknown, true, "Calibration runs at noon."),
+        (A3, rgw::reasoning::NodeStatus::ObservedActive, false, "The safe code is 4471."),
+    ] {
+        let meta = db::NodeMeta { node_id, status, approved, listener_scope: "household".into(), utterance_text: Some(text.into()) };
+        db::save_node_meta(pool, persona, &meta).await?;
+    }
+
+    // Deduction over the stored graph: calibration requires the sensor, the sensor failed.
+    let (status, body) = post(state, "/reasoning/evaluate", json!({ "seed_node_ids": [A2], "max_hops": 1 })).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["graph"]["nodes"].as_array().map(Vec::len), Some(2), "associative `related` edges are not followed: {body}");
+    assert_eq!(body["graph"]["nodes"][0]["status"], "observed_failed");
+    assert_eq!(body["graph"]["edges"], json!([{ "from": A2, "relation": "requires", "to": A1 }]));
+    assert_eq!((body["report"]["deductions"][0]["node"].as_i64(), body["report"]["deductions"][0]["fact"].as_str()), (Some(A2 as i64), Some("blocked")));
+    assert_eq!(body["graph_truncated"], false);
+
+    // Planning over it, with state and goal named by node: no caller-made latent anywhere.
+    let plan = json!({
+        "seed_node_ids": [A2], "max_hops": 1, "state_nodes": [HUB], "goal_nodes": [A2],
+        "actions": [
+            { "action_id": "calibrate", "requires": [A2], "approved": true },
+            { "action_id": "wait", "approved": true },
+        ],
+    });
+    let (status, body) = post(state, "/reasoning/plan", plan).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["pruned"][0]["action_id"].as_str(), body["pruned"][0]["reason"]["kind"].as_str()), (Some("calibrate"), Some("prerequisite_blocked")));
+    assert!(body["initial_distance"].as_f64().unwrap() > 0.0);
+
+    // Candidates from the node metadata, through the same gates as any other.
+    let express = json!({ "listener_scope": "household", "context": "noon", "seed_node_ids": [A1, A2, A3] });
+    let (status, body) = post(state, "/expression/preview", express.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["utterance"]["id"].as_i64(), body["utterance"]["text"].as_str()), (Some(A1 as i64), Some("The roof sensor is offline.")));
+    assert_eq!(body["packet"]["rejected"], json!([{ "utterance_id": A3, "reason": "not_approved" }]));
+    assert!(!body.to_string().contains("4471"), "unapproved text never leaves");
+
+    // Render, then the listener answers in words. The server does the rest.
+    let (status, rendered) = post(state, "/expression/render", express.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    let report = json!({
+        "correlation_id": rendered["correlation_id"], "origin": "external_listener",
+        "feedback": "reject", "reply_text": "I know. Tell me something else.",
+    });
+    let (status, receipt) = post(state, "/learning/feedback", report.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!((receipt["attributed"].as_bool(), receipt["reply_projected"].as_bool()), (Some(true), Some(true)), "{receipt}");
+    assert_eq!((receipt["prediction_update_applied"].as_bool(), receipt["preference_update_applied"].as_bool()), (Some(true), Some(true)));
+    assert!(receipt["prediction"]["persistence_error"].as_f64().unwrap() > 0.0);
+    assert_eq!(post(state, "/learning/feedback", report).await?.1["disposition"], "duplicate");
+
+    // The next choice is the other approved utterance.
+    let (_, body) = post(state, "/expression/preview", express).await?;
+    assert_eq!((body["utterance"]["id"].as_i64(), body["learned_utilities"].as_u64()), (Some(A2 as i64), Some(1)));
+
+    // And it is durable: saved as `serve` saves it, loaded as `serve` loads it.
+    let graph_key = engine.graph_key().expect("a booted engine knows its graph").to_string();
+    let (store, _) = db::LearningStore::open(pool.clone(), "router", &graph_key).await;
+    assert!(store.save_if_changed(&state.learning).await?);
+    assert!(!store.save_if_changed(&state.learning).await?, "unchanged: nothing to write");
+    let restored = db::load_learning_state(pool, "router", &graph_key).await?.expect("stored learning state");
+    let live = state.learning.lock().unwrap();
+    assert_eq!(serde_json::to_value(restored.stats())?, serde_json::to_value(live.stats())?);
+    let evening = rgw::learning::preference_context("household", "noon");
+    assert_eq!(restored.bandit().utility(&evening, A1 as i64), Some(-1.0));
+    let id: Uuid = serde_json::from_value(rendered["correlation_id"].clone())?;
+    assert_eq!(restored.rendered(id), live.rendered(id));
+    assert_eq!(restored.rendered(id).and_then(|r| r.projection_revision), Some(engine.model().revision()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn learning_state_is_saved_lazily_survives_restart_and_fails_closed() -> anyhow::Result<()> {
+    use rgw::learning::{ExpressionOutcome, Feedback, LearningEngine, Objective, ObservationOrigin, RenderedExpression, VocabTarget};
+    let pool = common::fixture::fixture_pool("jepa_learning").await?;
+    let table = "SELECT count(*) FROM pg_tables WHERE schemaname = 'jepa_learning' AND tablename = 'rgw_world_learning'";
+
+    // Nothing stored, and reading creates nothing.
+    assert!(db::load_learning_state(&pool, "one", "graph").await?.is_none());
+    let (store, engine) = db::LearningStore::open(pool.clone(), "one", "graph").await;
+    let learning = std::sync::Mutex::new(engine);
+    assert!(store.writable());
+    assert!(!store.save_if_changed(&learning).await?, "an engine nobody taught is not written");
+    assert_eq!(count(&pool, table).await?, 0, "and no table is created for it");
+
+    // Learn something of every kind.
+    let rendered_id = Uuid::from_u128(7);
+    let mut state = [0.0f32; predictor::LATENT_DIM];
+    state[1] = 0.5;
+    let outcome = |id: u128, feedback| ExpressionOutcome {
+        correlation_id: Uuid::from_u128(id),
+        projection_revision: 3,
+        expression_id: 41,
+        action_features: vec![1.0, 0.0],
+        source_nodes: vec![],
+        origin: ObservationOrigin::ExternalListener,
+        observed_embedding: Some(vec![0.25; predictor::LATENT_DIM]),
+        feedback,
+        objective: Objective::ListenerResponse,
+        state: Some(state.to_vec()),
+        previous_state: None,
+        affect: [0.1, 0.5, 0.9],
+        listener_scope: "household".into(),
+        context: "evening".into(),
+    };
+    {
+        let mut engine = learning.lock().unwrap();
+        for id in 1..=5 {
+            engine.record(&outcome(id, Some(Feedback::Accept))).unwrap();
+        }
+        engine.teach(ObservationOrigin::ExternalListener, "household", "Aurora", VocabTarget::Motif(7), None).unwrap();
+        engine
+            .record_rendered(RenderedExpression {
+                correlation_id: rendered_id,
+                expression_id: 87,
+                listener_scope: "household".into(),
+                context: "evening".into(),
+                state_latent: Some(state),
+                projection_revision: Some(3),
+                affect: [0.1, 0.5, 0.9],
+                action_features: vec![0.0, 1.0],
+                rendered_at: chrono::Utc::now(),
+            })
+            .unwrap();
+    }
+    assert!(store.save_if_changed(&learning).await?);
+    assert_eq!(count(&pool, table).await?, 1);
+    assert!(!store.save_if_changed(&learning).await?);
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_learning").await?, 1);
+    // The host's tables are untouched.
+    db::schema_ready(&pool).await?;
+
+    // Restart: the same engine comes back, down to the retry windows and the ledger.
+    let (reopened, restored) = db::LearningStore::open(pool.clone(), "one", "graph").await;
+    assert!(reopened.writable());
+    let before = learning.lock().unwrap().to_payload().unwrap();
+    assert_eq!(restored.to_payload().unwrap(), before, "bit for bit");
+    assert_eq!(restored.resolve("household", "play aurora").unwrap().current.target, VocabTarget::Motif(7));
+    assert_eq!(restored.bandit().utility(&rgw::learning::preference_context("household", "evening"), 41), Some(1.0));
+    assert_eq!(restored.rendered(rendered_id).map(|r| r.expression_id), Some(87));
+    let restored = std::sync::Mutex::new(restored);
+    assert_eq!(restored.lock().unwrap().record(&outcome(1, Some(Feedback::Accept))).unwrap().disposition, rgw::learning::Disposition::Duplicate);
+    assert!(!reopened.save_if_changed(&restored).await?, "a duplicate changes nothing worth saving");
+    // It keeps learning, and that is saved over the old document.
+    restored.lock().unwrap().record(&outcome(6, Some(Feedback::Stop))).unwrap();
+    assert!(reopened.save_if_changed(&restored).await?);
+    let again = db::load_learning_state(&pool, "one", "graph").await?.unwrap();
+    assert_eq!(again.stats().preference_feedback, 6);
+    assert_eq!(count(&pool, "SELECT count(*) FROM rgw_world_learning").await?, 1);
+
+    // Namespaces and graphs do not share learning.
+    assert!(db::load_learning_state(&pool, "two", "graph").await?.is_none());
+    assert!(db::load_learning_state(&pool, "one", "another graph").await?.is_none());
+    db::save_learning_state(&pool, "two", "graph", &LearningEngine::default()).await?;
+    assert_eq!(db::load_learning_state(&pool, "two", "graph").await?.unwrap().stats().preference_feedback, 0);
+    assert_eq!(db::load_learning_state(&pool, "one", "graph").await?.unwrap().stats().preference_feedback, 6);
+
+    // A corrupted document is refused whole. The process starts empty, and
+    // never writes over what it could not read.
+    let corrupt = "UPDATE rgw_world_learning SET payload = $1::jsonb WHERE persona_key = 'one'";
+    for broken in [r#"{"version":1,"engine":{"predictor":5}}"#, r#"{"version":9,"engine":{}}"#, "[1,2,3]", r#"{"version":1,"engine":{"bandit":{"contexts":[["s","c",{"1":{"pulls":1,"utility":9.0}}]],"feedback":1,"accepted":0}}}"#] {
+        sqlx::query(corrupt).bind(broken).execute(&pool).await?;
+        assert!(db::load_learning_state(&pool, "one", "graph").await.is_err(), "{broken}");
+        let (closed, empty) = db::LearningStore::open(pool.clone(), "one", "graph").await;
+        assert!(!closed.writable());
+        assert_eq!(empty.stats().preference_feedback, 0);
+        let empty = std::sync::Mutex::new(empty);
+        empty.lock().unwrap().teach(ObservationOrigin::ExternalListener, "household", "nova", VocabTarget::Motif(1), None).unwrap();
+        assert!(!closed.save_if_changed(&empty).await?);
+        let kept: String = sqlx::query_scalar("SELECT payload::text FROM rgw_world_learning WHERE persona_key = 'one'").fetch_one(&pool).await?;
+        assert_eq!(serde_json::from_str::<Value>(&kept)?, serde_json::from_str::<Value>(broken)?, "left as found");
+    }
+    // An oversized document is refused by size, before it is fetched.
+    sqlx::query("UPDATE rgw_world_learning SET payload = jsonb_build_object('version', 1, 'engine', '{}'::jsonb, 'pad', repeat('x', $1)) WHERE persona_key = 'one'")
+        .bind(rgw::learning::MAX_LEARNING_PAYLOAD_BYTES as i32)
+        .execute(&pool)
+        .await?;
+    let oversized = db::load_learning_state(&pool, "one", "graph").await.unwrap_err();
+    assert!(oversized.to_string().contains("bytes"), "{oversized}");
+    // The other namespace is unaffected by its neighbour's corruption.
+    assert!(db::load_learning_state(&pool, "two", "graph").await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reasoning_graph_and_utterances_load_from_host_tables_and_node_meta() -> anyhow::Result<()> {
+    use common::fixture::{B1, B2, B3, B4, LONE};
+    use rgw::reasoning::{CausalEdge, CausalRelation, MAX_REASONING_EDGES, MAX_REASONING_NODES, NodeStatus, evaluate_graph};
+    let pool = common::fixture::fixture_pool("jepa_live_graph").await?;
+    let edge = |from, relation, to| CausalEdge { from, relation, to };
+    let ids = |loaded: &db::LoadedReasoningGraph| loaded.graph.nodes.iter().map(|n| n.id).collect::<Vec<_>>();
+
+    // The fixture's own edges are associative (`related`, `reinforces`): none is causal.
+    let bare = db::load_reasoning_graph_for_nodes(&pool, "one", &[HUB, 9999, HUB], 3).await?;
+    assert_eq!((ids(&bare), bare.graph.edges.len(), bare.truncated), (vec![HUB], 0, false), "unknown seeds are dropped, nothing is followed");
+    assert_eq!(bare.graph.nodes[0].status, NodeStatus::Unknown, "no metadata table yet: nothing is observed");
+    assert!(bare.graph.nodes[0].label.starts_with("fixture node"));
+
+    // Typed edges, in every spelling the table allows, and one self edge.
+    insert_edge(&pool, A2, A1, "requires").await?;
+    insert_edge(&pool, A3, A2, " Requires ").await?;
+    insert_edge(&pool, B1, A3, "BLOCKS").await?;
+    insert_edge(&pool, A1, B2, "causes").await?;
+    insert_edge(&pool, B3, B4, "supersedes").await?;
+    insert_edge(&pool, B4, LONE, "contradicts").await?;
+    insert_edge(&pool, B2, B3, "supports").await?;
+    insert_edge(&pool, HUB, A1, "happened_before").await?;
+    insert_edge(&pool, A1, A1, "requires").await?;
+    insert_edge(&pool, A1, LONE, "mentions").await?;
+
+    // No hops: the seeds and the edges among them.
+    let seeds_only = db::load_reasoning_graph_for_nodes(&pool, "one", &[A2, A1], 0).await?;
+    assert_eq!((ids(&seeds_only), seeds_only.graph.edges.clone()), (vec![A1, A2], vec![edge(A2, CausalRelation::Requires, A1)]));
+    // One hop from A2, in both directions; the neighbourhood is closed.
+    let one = db::load_reasoning_graph_for_nodes(&pool, "one", &[A2], 1).await?;
+    assert_eq!(ids(&one), vec![A1, A2, A3]);
+    assert_eq!(one.graph.edges, vec![edge(A2, CausalRelation::Requires, A1), edge(A3, CausalRelation::Requires, A2)]);
+    one.graph.validate().expect("a loaded graph is a valid graph");
+    // Far enough, everything causal is there and nothing associative.
+    let all = db::load_reasoning_graph_for_nodes(&pool, "one", &[A2], db::MAX_REASONING_HOPS + 50).await?;
+    assert_eq!(ids(&all), vec![HUB, A1, A2, A3, B1, B2, B3, B4, LONE]);
+    assert_eq!(all.graph.edges.len(), 8);
+    assert!(!all.truncated);
+    for relation in CausalRelation::ALL {
+        assert_eq!(all.graph.edges.iter().filter(|e| e.relation == relation).count(), if relation == CausalRelation::Requires { 2 } else { 1 }, "{relation:?}");
+    }
+    assert_eq!(db::load_reasoning_graph_for_nodes(&pool, "one", &[A2], 99).await?, all, "deterministic");
+
+    // Statuses come from the sidecar, per namespace. The host tables are not altered.
+    db::ensure_predictor_schema(&pool).await?;
+    let meta = |node_id, status, approved, scope: &str, text: Option<&str>| db::NodeMeta {
+        node_id, status, approved, listener_scope: scope.into(), utterance_text: text.map(str::to_owned),
+    };
+    db::save_node_meta(&pool, "one", &meta(A1, NodeStatus::ObservedActive, false, "", None)).await?;
+    db::save_node_meta(&pool, "one", &meta(A1, NodeStatus::ObservedFailed, true, "household", Some("The roof sensor is offline."))).await?;
+    db::save_node_meta(&pool, "one", &meta(B1, NodeStatus::ObservedActive, true, "office", Some("The audit found a shortfall."))).await?;
+    db::save_node_meta(&pool, "one", &meta(A2, NodeStatus::Unknown, false, "household", Some("The safe code is 4471."))).await?;
+    db::save_node_meta(&pool, "one", &meta(A3, NodeStatus::Resolved, true, "household", Some(&"x".repeat(5000)))).await?;
+    db::save_node_meta(&pool, "two", &meta(A1, NodeStatus::Resolved, true, "household", Some("Another namespace."))).await?;
+    sqlx::query("INSERT INTO rgw_world_node_meta (persona_key, node_id) VALUES ('one', $1)").bind(B2).execute(&pool).await?;
+    sqlx::query("INSERT INTO rgw_world_node_meta (persona_key, node_id, status) VALUES ('one', $1, 'no such status')").bind(B3).execute(&pool).await?;
+    db::schema_ready(&pool).await?;
+    assert_eq!(count(&pool, "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'jepa_live_graph' \
+        AND table_name IN ('memory_vectors', 'memory_edges') AND column_name IN ('status', 'approved', 'listener_scope', 'utterance_text')").await?, 0);
+
+    let known = db::load_reasoning_graph_for_nodes(&pool, "one", &[A2], 99).await?;
+    let status = |loaded: &db::LoadedReasoningGraph, id: i32| loaded.graph.nodes.iter().find(|n| n.id == id).unwrap().status;
+    assert_eq!((status(&known, A1), status(&known, B1), status(&known, A3)), (NodeStatus::ObservedFailed, NodeStatus::ObservedActive, NodeStatus::Resolved));
+    assert_eq!(status(&known, B2), NodeStatus::ObservedActive, "the column default");
+    assert_eq!((status(&known, B3), status(&known, HUB)), (NodeStatus::Unknown, NodeStatus::Unknown), "unreadable or absent: unknown");
+    assert_eq!(status(&db::load_reasoning_graph_for_nodes(&pool, "two", &[A1], 0).await?, A1), NodeStatus::Resolved);
+    assert_eq!(status(&db::load_reasoning_graph_for_nodes(&pool, "three", &[A1], 0).await?, A1), NodeStatus::Unknown);
+    // The deduction over the stored graph: A2 requires the failed A1.
+    let report = evaluate_graph(&known.graph);
+    assert!(report.node(A2).unwrap().blocked && report.error.is_none());
+    assert!(report.conflicts.iter().any(|c| c.nodes == [B4, LONE]));
+
+    // Utterance candidates: stored approval and scope, decided by the usual gates.
+    let candidates = db::load_utterance_candidates(&pool, "one", &[A3, A2, A1, B1, B2, 9999]).await?;
+    assert_eq!(candidates.iter().map(|c| c.utterance.id).collect::<Vec<_>>(), [A1 as i64, A2 as i64, A3 as i64, B1 as i64], "ascending; a node without text offers nothing");
+    assert!(candidates.iter().all(|c| c.utterance.source_nodes == [c.utterance.id as i32] && c.listener_utility.is_none()));
+    assert_eq!(candidates[2].utterance.text.chars().count(), rgw::expression::MAX_UTTERANCE_CHARS + 1, "cut just past the limit");
+    let plan = rgw::expression::plan(rgw::expression::ExpressionFrame::from_affect(0.0, 0.5, 0.5), &candidates, &[], "household", None);
+    assert_eq!(plan.utterance.text, "The roof sensor is offline.");
+    let rejected: Vec<(i64, rgw::expression::RejectionReason)> = plan.packet.rejected.iter().map(|r| (r.utterance_id, r.reason)).collect();
+    use rgw::expression::RejectionReason::{NotApproved, OutOfScope, TooLong};
+    assert_eq!(rejected, [(A2 as i64, NotApproved), (A3 as i64, TooLong), (B1 as i64, OutOfScope)]);
+    assert!(db::load_utterance_candidates(&pool, "three", &[A1]).await?.is_empty());
+    assert!(db::load_utterance_candidates(&pool, "one", &[]).await?.is_empty());
+
+    // Bounds: a hub with more causal neighbours than a graph may hold.
+    let star = 1000;
+    insert_memory(&pool, star, "", "star", &common::fixture::axis(5)).await?;
+    for i in 1..=(MAX_REASONING_NODES as i32 + 20) {
+        insert_memory(&pool, star + i, "", "star", &common::fixture::axis(5)).await?;
+        insert_edge(&pool, star + i, star, "supports").await?;
+    }
+    let capped = db::load_reasoning_graph_for_nodes(&pool, "one", &[star], 2).await?;
+    assert_eq!((capped.graph.nodes.len(), capped.graph.edges.len(), capped.truncated), (MAX_REASONING_NODES, MAX_REASONING_NODES - 1, true));
+    capped.graph.validate().expect("still a valid graph");
+    assert!(capped.graph.edges.len() <= MAX_REASONING_EDGES);
+    let seeds: Vec<i32> = (star..=star + MAX_REASONING_NODES as i32 + 20).collect();
+    let many = db::load_reasoning_graph_for_nodes(&pool, "one", &seeds, 0).await?;
+    assert_eq!((many.graph.nodes.len(), many.truncated), (MAX_REASONING_NODES, true));
+    many.graph.validate().expect("still a valid graph");
     Ok(())
 }
 

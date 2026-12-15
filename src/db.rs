@@ -1063,7 +1063,405 @@ async fn bounded<T>(
 /// Create the sidecar tables if they are missing. Safe to run on every boot.
 pub async fn ensure_predictor_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(PREDICTOR_DDL).execute(pool).await?;
+    ensure_live_loop_schema(pool).await
+}
+
+// ── Live loop sidecar: durable learning and node metadata ────────
+// Two more tables owned by RGW. `rgw_world_learning` holds the learning
+// engine as one validated JSON document per (persona_key, graph_key).
+// `rgw_world_node_meta` holds what RGW needs to know about a host node and
+// the host schema has no column for: its reasoning status, and whether a
+// text may be spoken to which listener. Host tables are read, never altered.
+
+const LIVE_LOOP_DDL: &str = "
+CREATE TABLE IF NOT EXISTS rgw_world_learning (
+    persona_key TEXT NOT NULL,
+    graph_key   TEXT NOT NULL,
+    payload     JSONB NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (persona_key, graph_key)
+);
+CREATE TABLE IF NOT EXISTS rgw_world_node_meta (
+    persona_key    TEXT NOT NULL,
+    node_id        INT NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'observed_active',
+    approved       BOOLEAN NOT NULL DEFAULT FALSE,
+    listener_scope TEXT NOT NULL DEFAULT '',
+    utterance_text TEXT,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (persona_key, node_id)
+);
+";
+
+/// Only the two live-loop tables. This is what a first save creates when the
+/// predictor is off and [`ensure_predictor_schema`] never ran.
+pub async fn ensure_live_loop_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(LIVE_LOOP_DDL).execute(pool).await?;
     Ok(())
+}
+
+async fn table_exists(pool: &PgPool, table: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL").bind(table).fetch_one(pool).await
+}
+
+/// The stored learning engine of this namespace and graph. `Ok(None)` when
+/// nothing was ever saved (including: the table does not exist yet).
+///
+/// Fails closed: a document that is too large is not fetched, and one that
+/// does not decode or breaks a bound of the engine is an `Err`, never a
+/// partly loaded engine and never mistaken for "nothing stored".
+pub async fn load_learning_state(
+    pool: &PgPool,
+    persona_key: &str,
+    graph_key: &str,
+) -> Result<Option<crate::learning::LearningEngine>, sqlx::Error> {
+    if !table_exists(pool, "rgw_world_learning").await? {
+        return Ok(None);
+    }
+    let limit = crate::learning::MAX_LEARNING_PAYLOAD_BYTES as i64;
+    // The size is decided by the server, so an oversized row never crosses the wire.
+    let row = sqlx::query(
+        "SELECT s.bytes, CASE WHEN s.bytes <= $3 THEN s.body END AS body \
+         FROM (SELECT octet_length(payload::text)::bigint AS bytes, payload::text AS body \
+               FROM rgw_world_learning WHERE persona_key = $1 AND graph_key = $2) s",
+    )
+    .bind(persona_key)
+    .bind(graph_key)
+    .bind(limit)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let bytes: i64 = row.try_get("bytes")?;
+    let body: Option<String> = row.try_get("body")?;
+    let refused = |error: crate::learning::PersistError| sqlx::Error::Decode(Box::new(error));
+    let Some(body) = body else {
+        return Err(refused(crate::learning::PersistError::TooLarge { bytes: bytes.max(0) as usize, limit: limit as usize }));
+    };
+    crate::learning::LearningEngine::from_payload(&body).map(Some).map_err(refused)
+}
+
+/// Store an already serialized engine ([`LearningEngine::to_payload`]),
+/// replacing the previous document of this namespace and graph.
+///
+/// [`LearningEngine::to_payload`]: crate::learning::LearningEngine::to_payload
+pub async fn save_learning_payload(pool: &PgPool, persona_key: &str, graph_key: &str, payload: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO rgw_world_learning (persona_key, graph_key, payload, updated_at) \
+         VALUES ($1, $2, $3::jsonb, NOW()) \
+         ON CONFLICT (persona_key, graph_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()",
+    )
+    .bind(persona_key)
+    .bind(graph_key)
+    .bind(payload)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Store the engine. Serialized before anything is awaited; a caller that
+/// holds the engine behind a lock should serialize under the lock and call
+/// [`save_learning_payload`] instead of holding the lock across this.
+pub async fn save_learning_state(
+    pool: &PgPool,
+    persona_key: &str,
+    graph_key: &str,
+    engine: &crate::learning::LearningEngine,
+) -> Result<(), sqlx::Error> {
+    let payload = engine.to_payload().map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+    save_learning_payload(pool, persona_key, graph_key, &payload).await
+}
+
+/// Where the running learning engine is kept, and whether it may be written.
+///
+/// It is written only after it changed, so an instance nobody teaches never
+/// creates a table or a row. And it is never written after a failed load:
+/// state that could not be read (database error, oversized or invalid
+/// document) is left exactly as it is for an operator to look at, instead of
+/// being replaced by the empty engine the process then started with.
+pub struct LearningStore {
+    pool: PgPool,
+    persona_key: String,
+    graph_key: String,
+    writable: bool,
+    schema_ready: std::sync::atomic::AtomicBool,
+    saved_generation: std::sync::atomic::AtomicU64,
+}
+
+impl LearningStore {
+    /// Load the stored engine, or start empty. Never fails the boot: an
+    /// unreadable state is reported and the store becomes read-only.
+    pub async fn open(pool: PgPool, persona_key: &str, graph_key: &str) -> (LearningStore, crate::learning::LearningEngine) {
+        let loaded = bounded(PREDICTOR_STEP_TIMEOUT, load_learning_state(&pool, persona_key, graph_key)).await;
+        let (engine, writable) = match loaded {
+            Ok(Some(engine)) => {
+                tracing::info!(observations = engine.stats().external_observations, vocabulary = engine.stats().vocabulary_entries,
+                    rendered = engine.stats().rendered_expressions, "[learning] state restored");
+                (engine, true)
+            }
+            Ok(None) => (Default::default(), true),
+            Err(error) => {
+                tracing::error!(%error, "[learning] stored state could not be loaded; starting empty and NOT saving over it \
+                    (repair or delete the rgw_world_learning row, then restart)");
+                (Default::default(), false)
+            }
+        };
+        let store = LearningStore {
+            pool,
+            persona_key: persona_key.to_string(),
+            graph_key: graph_key.to_string(),
+            writable,
+            schema_ready: Default::default(),
+            saved_generation: std::sync::atomic::AtomicU64::new(engine.generation()),
+        };
+        (store, engine)
+    }
+
+    pub fn writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Save the engine if it changed since the last save. `Ok(true)` when a
+    /// document was written. The lock is held only to serialize.
+    pub async fn save_if_changed(&self, learning: &std::sync::Mutex<crate::learning::LearningEngine>) -> Result<bool, sqlx::Error> {
+        use std::sync::atomic::Ordering;
+        if !self.writable {
+            return Ok(false);
+        }
+        let (generation, payload) = {
+            let engine = learning.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if engine.generation() == self.saved_generation.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            (engine.generation(), engine.to_payload().map_err(|e| sqlx::Error::Encode(Box::new(e)))?)
+        };
+        if !self.schema_ready.load(Ordering::SeqCst) {
+            bounded(PREDICTOR_STEP_TIMEOUT, ensure_live_loop_schema(&self.pool)).await?;
+            self.schema_ready.store(true, Ordering::SeqCst);
+        }
+        bounded(PREDICTOR_STEP_TIMEOUT, save_learning_payload(&self.pool, &self.persona_key, &self.graph_key, &payload)).await?;
+        self.saved_generation.store(generation, Ordering::SeqCst);
+        Ok(true)
+    }
+}
+
+/// What RGW records about one host node. The row is RGW's; the node is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeMeta {
+    pub node_id: i32,
+    pub status: crate::reasoning::NodeStatus,
+    /// Whether `utterance_text` may be spoken at all. Closed by default.
+    pub approved: bool,
+    /// The one listener scope it may be spoken to.
+    pub listener_scope: String,
+    pub utterance_text: Option<String>,
+}
+
+/// Insert or replace the metadata of one node in this namespace.
+pub async fn save_node_meta(pool: &PgPool, persona_key: &str, meta: &NodeMeta) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO rgw_world_node_meta (persona_key, node_id, status, approved, listener_scope, utterance_text, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, NOW()) \
+         ON CONFLICT (persona_key, node_id) DO UPDATE SET status = EXCLUDED.status, approved = EXCLUDED.approved, \
+            listener_scope = EXCLUDED.listener_scope, utterance_text = EXCLUDED.utterance_text, updated_at = NOW()",
+    )
+    .bind(persona_key)
+    .bind(meta.node_id)
+    .bind(meta.status.as_str())
+    .bind(meta.approved)
+    .bind(&meta.listener_scope)
+    .bind(&meta.utterance_text)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Most hops [`load_reasoning_graph_for_nodes`] follows from its seeds.
+pub const MAX_REASONING_HOPS: u32 = 8;
+
+/// A graph loaded from the database, and whether it is all there is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedReasoningGraph {
+    pub graph: crate::reasoning::ReasoningGraph,
+    /// A node or edge within reach was left out because a size limit was
+    /// hit. A deduction over such a graph may miss a blocker, so a caller
+    /// that decides legality from it must not treat it as complete.
+    pub truncated: bool,
+}
+
+/// The typed neighbourhood of `seed_node_ids`: every node reachable in at
+/// most `max_hops` steps along a causal edge, in either direction, with the
+/// causal edges among those nodes. At most
+/// [`MAX_REASONING_NODES`](crate::reasoning::MAX_REASONING_NODES) nodes and
+/// [`MAX_REASONING_EDGES`](crate::reasoning::MAX_REASONING_EDGES) edges.
+///
+/// Nodes come from `memory_vectors`, edges from `memory_edges`, and the
+/// status of a node from `rgw_world_node_meta` in `persona_key`'s namespace:
+/// a node without a row there is `unknown`. An edge counts only if its
+/// `edge_type` is one of the seven names of
+/// [`CausalRelation::from_edge_type`](crate::reasoning::CausalRelation::from_edge_type),
+/// read as `source relation target`; any other edge type is associative and
+/// is not followed. Deterministic: nodes ascending by id, edges by hop and id.
+pub async fn load_reasoning_graph_for_nodes(
+    pool: &PgPool,
+    persona_key: &str,
+    seed_node_ids: &[i32],
+    max_hops: u32,
+) -> Result<LoadedReasoningGraph, sqlx::Error> {
+    use crate::reasoning::{CausalEdge, CausalRelation, FactNode, MAX_NODE_LABEL_CHARS, MAX_REASONING_EDGES, MAX_REASONING_NODES, NodeStatus, ReasoningGraph};
+    use std::collections::BTreeSet;
+
+    let mut truncated = false;
+    let mut seeds: Vec<i32> = seed_node_ids.to_vec();
+    seeds.sort_unstable();
+    seeds.dedup();
+    // Only nodes that exist: an id nobody stored is not a fact.
+    let mut admitted: BTreeSet<i32> =
+        sqlx::query_scalar::<_, i32>("SELECT id FROM memory_vectors WHERE id = ANY($1) ORDER BY id LIMIT $2")
+            .bind(&seeds)
+            .bind(MAX_REASONING_NODES as i64 + 1)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+    while admitted.len() > MAX_REASONING_NODES {
+        admitted.pop_last();
+        truncated = true;
+    }
+
+    let causal: Vec<String> = CausalRelation::ALL.iter().map(|relation| relation.as_str().to_string()).collect();
+    let mut edges: Vec<CausalEdge> = Vec::new();
+    let mut seen_edges: Vec<i32> = Vec::new();
+    let mut frontier: Vec<i32> = admitted.iter().copied().collect();
+    for _ in 0..max_hops.min(MAX_REASONING_HOPS) {
+        if frontier.is_empty() || edges.len() >= MAX_REASONING_EDGES {
+            break;
+        }
+        let budget = MAX_REASONING_EDGES - edges.len();
+        let rows = sqlx::query(
+            "SELECT id, source_id, target_id, edge_type FROM memory_edges \
+             WHERE (source_id = ANY($1) OR target_id = ANY($1)) AND source_id <> target_id \
+               AND lower(btrim(edge_type)) = ANY($2) AND id <> ALL($3) \
+             ORDER BY id LIMIT $4",
+        )
+        .bind(&frontier)
+        .bind(&causal)
+        .bind(&seen_edges)
+        .bind(budget as i64 + 1)
+        .fetch_all(pool)
+        .await?;
+        truncated |= rows.len() > budget;
+        let mut next = Vec::new();
+        for row in rows.iter().take(budget) {
+            let (id, from, to): (i32, i32, i32) = (row.try_get("id")?, row.try_get("source_id")?, row.try_get("target_id")?);
+            let edge_type: String = row.try_get("edge_type")?;
+            let Some(relation) = CausalRelation::from_edge_type(&edge_type) else { continue };
+            let new: Vec<i32> = [from, to].into_iter().filter(|node| !admitted.contains(node)).collect();
+            if admitted.len() + new.len() > MAX_REASONING_NODES {
+                truncated = true;
+                continue;
+            }
+            for node in new {
+                admitted.insert(node);
+                next.push(node);
+            }
+            seen_edges.push(id);
+            edges.push(CausalEdge { from, relation, to });
+        }
+        frontier = next;
+    }
+    // Close the neighbourhood: the nodes reached last have not been expanded,
+    // so the edges between two of them (or among the seeds, with no hops)
+    // are still missing. This admits no new node.
+    let ids: Vec<i32> = admitted.iter().copied().collect();
+    if !frontier.is_empty() {
+        let budget = MAX_REASONING_EDGES - edges.len();
+        let rows = sqlx::query(
+            "SELECT source_id, target_id, edge_type FROM memory_edges \
+             WHERE source_id = ANY($1) AND target_id = ANY($1) AND source_id <> target_id \
+               AND lower(btrim(edge_type)) = ANY($2) AND id <> ALL($3) \
+             ORDER BY id LIMIT $4",
+        )
+        .bind(&ids)
+        .bind(&causal)
+        .bind(&seen_edges)
+        .bind(budget as i64 + 1)
+        .fetch_all(pool)
+        .await?;
+        truncated |= rows.len() > budget;
+        for row in rows.iter().take(budget) {
+            let edge_type: String = row.try_get("edge_type")?;
+            if let Some(relation) = CausalRelation::from_edge_type(&edge_type) {
+                edges.push(CausalEdge { from: row.try_get("source_id")?, relation, to: row.try_get("target_id")? });
+            }
+        }
+    }
+
+    // Labels and statuses in one read. The metadata table may not exist yet.
+    let node_sql = if table_exists(pool, "rgw_world_node_meta").await? {
+        "SELECT v.id, left(COALESCE(v.document, ''), $3) AS label, m.status \
+         FROM memory_vectors v LEFT JOIN rgw_world_node_meta m ON m.persona_key = $2 AND m.node_id = v.id \
+         WHERE v.id = ANY($1) ORDER BY v.id"
+    } else {
+        "SELECT v.id, left(COALESCE(v.document, ''), $3) AS label, NULL::text AS status \
+         FROM memory_vectors v WHERE v.id = ANY($1) AND $2::text IS NOT NULL ORDER BY v.id"
+    };
+    let rows = sqlx::query(node_sql).bind(&ids).bind(persona_key).bind(MAX_NODE_LABEL_CHARS as i32).fetch_all(pool).await?;
+    let mut nodes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let status: Option<String> = row.try_get("status")?;
+        nodes.push(FactNode {
+            id: row.try_get("id")?,
+            label: row.try_get("label")?,
+            status: status.as_deref().map_or(NodeStatus::Unknown, NodeStatus::from_stored),
+        });
+    }
+    // A node deleted while the graph was being read takes its edges with it.
+    let present: BTreeSet<i32> = nodes.iter().map(|node| node.id).collect();
+    edges.retain(|edge| present.contains(&edge.from) && present.contains(&edge.to));
+    Ok(LoadedReasoningGraph { graph: ReasoningGraph { nodes, edges }, truncated })
+}
+
+/// Utterance candidates recorded for these nodes in `persona_key`'s
+/// namespace: one per node that has an `utterance_text`, grounded in that
+/// node, ascending by id. `approved` and `listener_scope` are returned as
+/// stored, so the expression gate decides and reports as for any candidate;
+/// loading never approves anything. Text longer than an utterance may be is
+/// cut one character past the limit, which is enough for the gate to refuse
+/// it as too long without loading the rest.
+pub async fn load_utterance_candidates(
+    pool: &PgPool,
+    persona_key: &str,
+    seed_node_ids: &[i32],
+) -> Result<Vec<crate::expression::Candidate>, sqlx::Error> {
+    use crate::expression::{Candidate, Intent, MAX_CANDIDATES, MAX_UTTERANCE_CHARS, Utterance};
+    if seed_node_ids.is_empty() || !table_exists(pool, "rgw_world_node_meta").await? {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT m.node_id, left(m.utterance_text, $3) AS text, m.approved, m.listener_scope \
+         FROM rgw_world_node_meta m JOIN memory_vectors v ON v.id = m.node_id \
+         WHERE m.persona_key = $1 AND m.node_id = ANY($2) AND m.utterance_text IS NOT NULL \
+         ORDER BY m.node_id LIMIT $4",
+    )
+    .bind(persona_key)
+    .bind(seed_node_ids)
+    .bind(MAX_UTTERANCE_CHARS as i32 + 1)
+    .bind(MAX_CANDIDATES as i64 + 1)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let node: i32 = row.try_get("node_id")?;
+            Ok(Candidate::new(Utterance {
+                id: node as i64,
+                source_nodes: vec![node],
+                text: row.try_get("text")?,
+                intent: Intent::Recall,
+                approved: row.try_get("approved")?,
+                listener_scope: row.try_get("listener_scope")?,
+            }))
+        })
+        .collect()
 }
 
 /// Stable identity of the graph a model is fitted on: database, schema and

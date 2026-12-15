@@ -223,7 +223,8 @@ pub enum FactStatus {
     Predicted,
 }
 
-/// An utterance offered for selection, with its ranking features (each 0..1).
+/// An utterance offered for selection, with its ranking features (each 0..1,
+/// except `listener_utility`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
     #[serde(flatten)]
@@ -236,8 +237,11 @@ pub struct Candidate {
     pub relevance: f32,
     #[serde(default)]
     pub predicted_proximity: f32,
+    /// How this listener values the utterance, in `-1..=1`: liked above
+    /// zero, disliked below. `None` is no evidence and ranks as zero. When
+    /// the caller leaves it out, the routes fill it from learned preference.
     #[serde(default)]
-    pub listener_utility: f32,
+    pub listener_utility: Option<f32>,
     #[serde(default)]
     pub repetition: f32,
 }
@@ -250,7 +254,7 @@ impl Candidate {
             consensus: 0.0,
             relevance: 0.0,
             predicted_proximity: 0.0,
-            listener_utility: 0.0,
+            listener_utility: None,
             repetition: 0.0,
         }
     }
@@ -373,7 +377,7 @@ pub fn rank_score(candidate: &Candidate) -> f32 {
     W_CONSENSUS * unit(candidate.consensus)
         + W_RELEVANCE * unit(candidate.relevance)
         + W_PREDICTED_PROXIMITY * unit(candidate.predicted_proximity)
-        + W_LISTENER_UTILITY * unit(candidate.listener_utility)
+        + W_LISTENER_UTILITY * bounded(candidate.listener_utility.unwrap_or(0.0), -1.0, 1.0, 0.0)
         - W_REPETITION * unit(candidate.repetition)
 }
 
@@ -586,6 +590,21 @@ impl ProsodyControls {
         .clamped()
     }
 
+    /// A taught delivery adjustment ("calmer"): `delta_tempo` moves the
+    /// speaking rate, `delta_velocity` the intensity. Bounded like any other
+    /// delivery; an adjustment that is not finite changes nothing.
+    pub fn adjusted(self, delta_tempo: f32, delta_velocity: f32) -> ProsodyControls {
+        if !(delta_tempo.is_finite() && delta_velocity.is_finite()) {
+            return self.clamped();
+        }
+        ProsodyControls {
+            rate_wpm: (self.rate_wpm as f32 + delta_tempo).round().clamp(0.0, u16::MAX as f32) as u16,
+            intensity: self.intensity + delta_velocity,
+            ..self
+        }
+        .clamped()
+    }
+
     pub fn clamped(self) -> ProsodyControls {
         ProsodyControls {
             rate_wpm: self.rate_wpm.clamp(MIN_RATE_WPM, MAX_RATE_WPM),
@@ -621,6 +640,36 @@ pub struct ExpressionPlan {
     pub utterance: Utterance,
     pub prosody: ProsodyControls,
     pub music: MusicParams,
+}
+
+/// Features of an expression as an action, for outcome learning.
+pub const PLAN_ACTION_FEATURES: usize = 8;
+
+impl ExpressionPlan {
+    /// What kind of act this expression is and how it is delivered, as
+    /// numbers in `-1..=1`: asking, asserting, hedging, staying silent; then
+    /// pace, register, intensity and pause. Derived from the plan alone, so
+    /// the server can attribute an outcome without asking the reporter.
+    pub fn action_features(&self) -> [f32; PLAN_ACTION_FEATURES] {
+        let intent = self.utterance.intent;
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        let p = self.prosody.clamped();
+        [
+            flag(matches!(intent, Intent::Ask | Intent::Clarify)),
+            flag(matches!(intent, Intent::Recall | Intent::Confirm | Intent::AcknowledgeCorrection)),
+            flag(matches!(intent, Intent::Uncertainty | Intent::Conflict)),
+            flag(intent == Intent::Silence),
+            (p.rate_wpm as f32 - 170.0) / 90.0,
+            p.pitch_shift / MAX_PITCH_SHIFT,
+            p.intensity,
+            p.pause_ms as f32 / MAX_PAUSE_MS as f32,
+        ]
+    }
+
+    /// Valence, arousal, energy of the frame this plan was made from.
+    pub fn affect(&self) -> [f32; 3] {
+        [self.frame.valence, self.frame.arousal, self.frame.energy]
+    }
 }
 
 /// Decide what to express. With `utterance_id` the caller asks for one
@@ -856,7 +905,7 @@ mod tests {
     #[test]
     fn unapproved_and_out_of_scope_utterances_are_dropped_before_ranking() {
         let best = |mut c: Candidate| {
-            (c.consensus, c.relevance, c.predicted_proximity, c.listener_utility) = (1.0, 1.0, 1.0, 1.0);
+            (c.consensus, c.relevance, c.predicted_proximity, c.listener_utility) = (1.0, 1.0, 1.0, Some(1.0));
             c
         };
         let mut private = best(candidate(1, "The safe code is 4471.", 1.0));

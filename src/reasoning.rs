@@ -63,6 +63,28 @@ pub enum NodeStatus {
     Unknown,
 }
 
+impl NodeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ObservedActive => "observed_active",
+            Self::ObservedFailed => "observed_failed",
+            Self::Resolved => "resolved",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// A stored status. Anything that is not one of the four names is
+    /// `Unknown`, the closed default: an unreadable record observes nothing.
+    pub fn from_stored(text: &str) -> NodeStatus {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "observed_active" => Self::ObservedActive,
+            "observed_failed" => Self::ObservedFailed,
+            "resolved" => Self::Resolved,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactNode {
     pub id: i32,
@@ -83,6 +105,32 @@ pub enum CausalRelation {
     Contradicts,
     Supports,
     HappenedBefore,
+}
+
+impl CausalRelation {
+    pub const ALL: [CausalRelation; 7] =
+        [Self::Requires, Self::Causes, Self::Blocks, Self::Supersedes, Self::Contradicts, Self::Supports, Self::HappenedBefore];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requires => "requires",
+            Self::Causes => "causes",
+            Self::Blocks => "blocks",
+            Self::Supersedes => "supersedes",
+            Self::Contradicts => "contradicts",
+            Self::Supports => "supports",
+            Self::HappenedBefore => "happened_before",
+        }
+    }
+
+    /// The relation a stored graph edge type stands for. The table is the
+    /// seven names above and nothing else (case and surrounding whitespace
+    /// aside): an associative edge type such as `similar` or `mentions` has
+    /// no causal reading and maps to `None`, never to a guess.
+    pub fn from_edge_type(edge_type: &str) -> Option<CausalRelation> {
+        let name = edge_type.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|relation| relation.as_str() == name)
+    }
 }
 
 /// `from relation to`: `from` requires `to`, `from` blocks `to`, `from`
@@ -604,6 +652,15 @@ pub struct PlanAction {
     /// Learned listener preference in `-1..=1`; `None` without evidence.
     #[serde(default)]
     pub utility: Option<f32>,
+    /// The expression this action would render: the preference arm a missing
+    /// `utility` is read from. `None` when the action expresses nothing.
+    #[serde(default)]
+    pub expression_id: Option<i64>,
+    /// Directed relation of the latent transition model this action follows
+    /// (an edge type, or `type~` against its direction). Without it, or
+    /// without a skilled model, the action's effect is its `delta`.
+    #[serde(default)]
+    pub relation: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -763,6 +820,11 @@ pub fn plan_toward_goal(
 /// actions that survived symbolic pruning; it cannot make an illegal action
 /// legal.
 ///
+/// The initial state, the goal and every action's delta are checked up front
+/// and refuse the whole request. A state reached *during the search* that
+/// leaves `±MAX_LATENT_ABS` is another matter: the inputs were valid and one
+/// branch overshot, so that branch is dropped and the search goes on.
+///
 /// Pruning is decided first, from `report` alone. Legal actions are then
 /// searched with a beam of `config.beam_width` over sequences of up to
 /// `config.horizon` distinct actions, scored by distance reduction toward
@@ -841,18 +903,20 @@ pub fn plan_with_model(
                     next.iter_mut().zip(&action.delta).for_each(|(x, d)| *x += d);
                     next
                 });
+                // The inputs were valid and this one branch overshot: drop
+                // the branch, keep the plan.
                 if !valid_latent(&state) {
-                    return Err(PlanError::NonFiniteLatent);
+                    continue;
                 }
-                let after = distance(&state, z_goal).ok_or(PlanError::NonFiniteLatent)?;
+                let Some(after) = distance(&state, z_goal) else { continue };
                 let total = path.utility + utility(action);
                 let mut actions = path.actions.clone();
                 actions.push(index);
                 let mut distances = path.distances.clone();
                 distances.push(after);
                 let score = initial_distance - after + weight as f64 * total as f64;
-                if !score.is_finite() || score.abs() > f32::MAX as f64 {
-                    return Err(PlanError::NonFiniteLatent);
+                if !score.is_finite() {
+                    continue;
                 }
                 grown.push(Path { actions, state, distances, utility: total, score });
             }
@@ -1113,7 +1177,7 @@ mod tests {
     }
 
     fn action(id: &str, step: f32) -> PlanAction {
-        PlanAction { action_id: id.into(), delta: latent(step), requires: vec![], forbidden: vec![], approved: true, utility: None }
+        PlanAction { action_id: id.into(), delta: latent(step), requires: vec![], forbidden: vec![], approved: true, utility: None, expression_id: None, relation: None }
     }
 
     #[test]
@@ -1238,6 +1302,39 @@ mod tests {
         let broken = |_: &Latent, _: &PlanAction| Some([f32::NAN; LATENT_DIM]);
         let fallback = plan_with_model(&latent(0.0), &latent(5.0), &actions, &report, PlanConfig::default(), &broken).unwrap();
         assert_eq!(fallback.ranked[0].final_distance, 5.0);
+    }
+
+    #[test]
+    fn a_branch_that_leaves_the_latent_range_is_skipped_and_the_plan_survives() {
+        let report = evaluate_graph(&ReasoningGraph::default());
+        // Each delta is valid on its own; "far" then "farther" is not.
+        let actions = [action("far", MAX_LATENT_ABS), action("farther", MAX_LATENT_ABS), action("near", 1.0)];
+        let outcome = plan_toward_goal(&latent(0.0), &latent(2.0), &actions, &report, PlanConfig::default()).unwrap();
+        let ids = |plan: &RankedPlan| plan.steps.iter().map(|s| s.action_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(outcome.best.as_ref().unwrap()), ["near"]);
+        assert!(!outcome.ranked.is_empty());
+        for plan in &outcome.ranked {
+            let ids = ids(plan);
+            assert!(!(ids.contains(&"far".to_string()) && ids.contains(&"farther".to_string())), "{ids:?}");
+            assert!(plan.final_distance.is_finite() && plan.score.is_finite());
+        }
+        // A model that overshoots on one action costs that branch only.
+        let overshoot = |state: &Latent, action: &PlanAction| (action.action_id == "near").then(|| state.map(|x| x + 2.0 * MAX_LATENT_ABS));
+        let fallback = plan_with_model(&latent(0.0), &latent(2.0), &actions, &report, PlanConfig::default(), &overshoot).unwrap();
+        assert_eq!(ids(fallback.best.as_ref().unwrap()), ["near"], "an out-of-range prediction falls back to the delta");
+
+        assert_eq!(CausalRelation::from_edge_type(" Happened_Before "), Some(HappenedBefore));
+        for relation in CausalRelation::ALL {
+            assert_eq!(CausalRelation::from_edge_type(relation.as_str()), Some(relation));
+            assert_eq!(serde_json::to_value(relation).unwrap(), relation.as_str());
+        }
+        for associative in ["similar", "mentions", "", "cause", "requires "] {
+            assert_eq!(CausalRelation::from_edge_type(associative).is_some(), associative == "requires ", "{associative:?}");
+        }
+        for status in [ObservedActive, ObservedFailed, Resolved, Unknown] {
+            assert_eq!(NodeStatus::from_stored(status.as_str()), status);
+        }
+        assert_eq!(NodeStatus::from_stored("approved"), Unknown);
     }
 
     #[test]

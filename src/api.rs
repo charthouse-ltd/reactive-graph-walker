@@ -36,8 +36,9 @@ pub struct AppState {
     pub provider: Option<crate::provider::Provider>,
     /// The single gate for outbound motor actions (RGW_MOTOR_MODE).
     pub motor_gate: Arc<crate::motor::MotorGate>,
-    /// Online learning from attributed outcomes: bounded, in memory, lost on
-    /// restart, and never written to a table or a graph edge.
+    /// Online learning from attributed outcomes: bounded, and never written
+    /// to a graph node or edge. `serve` restores it from, and saves it to,
+    /// the `rgw_world_learning` sidecar table.
     pub learning: Arc<std::sync::Mutex<crate::learning::LearningEngine>>,
 }
 
@@ -158,6 +159,23 @@ pub async fn serve(
         }
     };
 
+    // What was learned from listeners survives a restart: one document per
+    // (persona_key, graph_key) in an RGW-owned sidecar table, on the small
+    // pool with statement timeouts. Loading reads only (and nothing at all
+    // if the table was never created); the first write happens once there
+    // is something learned to keep. It never fails the boot.
+    let learning_pool = db::predictor_pool(&pool);
+    let learning_scope = crate::predictor::GraphScope::from_env_value(std::env::var("RGW_JEPA_GRAPH_PERSONA").ok().as_deref());
+    let learning_graph = match db::predictor_graph_key(&learning_pool, &learning_scope).await {
+        Ok(key) => key,
+        Err(error) => {
+            tracing::warn!(%error, "[learning] graph identity unavailable; using the scope label alone");
+            learning_scope.label()
+        }
+    };
+    let (learning_store, restored_learning) = db::LearningStore::open(learning_pool, &jepa_key, &learning_graph).await;
+    let learning_store = Arc::new(learning_store);
+
     let state = Arc::new(AppState {
         admission,
         pool,
@@ -168,7 +186,7 @@ pub async fn serve(
         julian_url: julian_url.to_string(),
         provider,
         motor_gate: motor_gate.clone(),
-        learning: Default::default(),
+        learning: Arc::new(std::sync::Mutex::new(restored_learning)),
     });
 
     // RGW_API_KEY is validated in main() before startup (refuse to start without
@@ -176,9 +194,11 @@ pub async fn serve(
 
     let app = app_router(state.clone());
 
-    // Auto-save self-model every 60 seconds (consciousness persistence)
+    // Auto-save self-model every 60 seconds (consciousness persistence),
+    // and the learning engine with it when it changed since the last save.
     {
         let save_state = state.clone();
+        let learning_store = learning_store.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
@@ -189,6 +209,11 @@ pub async fn serve(
                         Ok(_) => tracing::debug!("[rgw] Self-model saved ({} signals)", sm.total_signals_processed),
                         Err(e) => tracing::debug!("[rgw] Self-model save failed: {}", e),
                     }
+                }
+                match learning_store.save_if_changed(&save_state.learning).await {
+                    Ok(true) => tracing::debug!("[learning] state saved"),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, "[learning] periodic save failed; retried at the next tick"),
                 }
             }
         });
@@ -207,6 +232,13 @@ pub async fn serve(
     match db::save_self_model(&state.pool, &sm).await {
         Ok(_) => tracing::info!("[rgw] shutdown: self-model saved ({} signals)", sm.total_signals_processed),
         Err(e) => tracing::error!("[rgw] shutdown: self-model save FAILED: {}", e),
+    }
+    // In-flight requests have drained, so this is the final learning state.
+    match learning_store.save_if_changed(&state.learning).await {
+        Ok(true) => tracing::info!("[learning] shutdown: state saved"),
+        Ok(false) if learning_store.writable() => {}
+        Ok(false) => tracing::warn!("[learning] shutdown: state NOT saved (the stored state could not be read at boot)"),
+        Err(error) => tracing::error!(%error, "[learning] shutdown: save FAILED; up to 60 s of learning is lost"),
     }
     // Let the latent predictor apply the outcomes it is still embedding and
     // its writer finish what it accepted (no-op when off). A false answer is
@@ -1033,14 +1065,43 @@ struct ExpressionRequest {
     /// Render only: also speak the utterance through the configured TTS.
     #[serde(default)]
     speak: bool,
+    /// The situation within the listener scope (a time of day, a room).
+    /// Learned preferences are kept and read per scope and context.
+    #[serde(default)]
+    context: String,
+    /// What the listener asked for, in their own taught words: "Play
+    /// aurora, calmer". Resolved against the vocabulary of `listener_scope`.
+    #[serde(default)]
+    cue_text: Option<String>,
+    /// Also offer the utterances recorded for these nodes in
+    /// `rgw_world_node_meta`. They pass the same gates as inline candidates.
+    #[serde(default)]
+    seed_node_ids: Vec<i32>,
     #[serde(flatten)]
     compose: ComposeRequest,
+}
+
+/// A taught label found in the cue text, and what it did to this expression.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+struct AppliedCue {
+    label: String,
+    target: crate::learning::VocabTarget,
+    /// `motif`, `prosody`, `utterance`, or `none` when it changed nothing.
+    effect: &'static str,
 }
 
 #[derive(Serialize)]
 struct ExpressionResponse {
     #[serde(flatten)]
     plan: crate::expression::ExpressionPlan,
+    /// Candidates whose `listener_utility` came from learned preference.
+    learned_utilities: usize,
+    /// Present when the request carried a `cue_text`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cues: Option<Vec<AppliedCue>>,
+    /// The taught motif the music is composed from, when a cue named one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    motif: Option<i64>,
     jepa_mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     correlation_id: Option<uuid::Uuid>,
@@ -1059,16 +1120,98 @@ struct ExpressionResponse {
 
 const MAX_LISTENER_SCOPE_CHARS: usize = 128;
 
-async fn expression_plan(state: &AppState, req: &ExpressionRequest) -> Result<crate::expression::ExpressionPlan, StatusCode> {
-    // Sizes first, from lengths alone: nothing is ranked, composed or cloned
-    // for a request with too many candidates, relations or provenance ids.
+/// The sidecar namespace of this instance (`RGW_JEPA_PERSONA_KEY`).
+fn persona_key() -> String {
+    std::env::var("RGW_JEPA_PERSONA_KEY").ok().filter(|k| !k.trim().is_empty()).unwrap_or_else(|| "default".to_string())
+}
+
+/// An expression as decided, with what learning contributed to the decision.
+struct PlannedExpression {
+    plan: crate::expression::ExpressionPlan,
+    learned_utilities: usize,
+    cues: Option<Vec<AppliedCue>>,
+    motif: Option<i64>,
+}
+
+/// Decide what to express. This is where learned state reaches a choice:
+///
+///   * a candidate without an explicit `listener_utility` gets the utility
+///     this listener's feedback gave it in this context, so preference
+///     changes the ranking (never the gates: approval and scope come first);
+///   * a `cue_text` is resolved against the listener's taught vocabulary. A
+///     node label asks for the utterance grounded in that node, softly: if
+///     it is not admissible the ordinary ranking stands. A delivery
+///     adjustment changes the prosody. A motif is reported for the composer.
+///
+/// Reads the learning engine and, for `seed_node_ids`, the node metadata
+/// table. Writes nothing.
+async fn expression_plan(state: &AppState, req: &mut ExpressionRequest) -> Result<PlannedExpression, StatusCode> {
+    use crate::expression::{ExpressionStatus, MAX_CANDIDATES};
+    use crate::learning::{MAX_CONTEXT_CHARS, MAX_RESOLVE_CHARS, VocabTarget};
+    // Sizes first, from lengths alone: nothing is loaded, ranked, composed or
+    // cloned for a request with too many candidates, relations or provenance ids.
     if req.listener_scope.chars().count() > MAX_LISTENER_SCOPE_CHARS
+        || req.context.chars().count() > MAX_CONTEXT_CHARS
+        || req.cue_text.as_ref().is_some_and(|cue| cue.chars().count() > MAX_RESOLVE_CHARS)
+        || req.seed_node_ids.len() > MAX_CANDIDATES
         || crate::expression::check_bounds(&req.candidates, &req.relations).is_err()
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if !req.seed_node_ids.is_empty() {
+        let stored = db::load_utterance_candidates(&state.pool, &persona_key(), &req.seed_node_ids).await.map_err(|error| {
+            tracing::warn!(%error, "utterance candidates unavailable");
+            StatusCode::SERVICE_UNAVAILABLE
+        })?;
+        req.candidates.extend(stored);
+        if crate::expression::check_bounds(&req.candidates, &req.relations).is_err() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let (learned_utilities, taught) = {
+        let learning = learning(state);
+        let filled = learning.fill_listener_utilities(&req.listener_scope, &req.context, &mut req.candidates);
+        let taught: Option<Vec<crate::learning::VocabEntry>> =
+            req.cue_text.as_deref().map(|cue| learning.resolve_all(&req.listener_scope, cue).into_iter().cloned().collect());
+        (filled, taught)
+    };
     let frame = request_frame(state, req.compose.frame).await;
-    Ok(crate::expression::plan(frame, &req.candidates, &req.relations, &req.listener_scope, req.utterance_id))
+
+    // An explicit utterance_id is a demand and may be refused. A cue is a
+    // wish: it is tried, and dropped if the gates do not admit it.
+    let wished = taught.iter().flatten().find_map(|entry| match entry.current.target {
+        VocabTarget::Node(node) => req.candidates.iter().find(|c| c.utterance.source_nodes.contains(&node)).map(|c| c.utterance.id),
+        _ => None,
+    });
+    let mut plan = crate::expression::plan(frame, &req.candidates, &req.relations, &req.listener_scope, req.utterance_id.or(wished));
+    let mut wish_granted = req.utterance_id.is_none() && wished.is_some();
+    if wish_granted && plan.status == ExpressionStatus::Refused {
+        plan = crate::expression::plan(frame, &req.candidates, &req.relations, &req.listener_scope, None);
+        wish_granted = false;
+    }
+
+    let mut motif = None;
+    let cues = taught.map(|entries| {
+        entries
+            .into_iter()
+            .map(|entry| {
+                let effect = match entry.current.target {
+                    VocabTarget::Motif(id) if motif.is_none() => {
+                        motif = Some(id);
+                        "motif"
+                    }
+                    VocabTarget::ProsodyAdjust { delta_tempo, delta_velocity } => {
+                        plan.prosody = plan.prosody.adjusted(delta_tempo, delta_velocity);
+                        "prosody"
+                    }
+                    VocabTarget::Node(node) if wish_granted && plan.utterance.source_nodes.contains(&node) => "utterance",
+                    _ => "none",
+                };
+                AppliedCue { label: entry.label, target: entry.current.target, effect }
+            })
+            .collect()
+    });
+    Ok(PlannedExpression { plan, learned_utilities, cues, motif })
 }
 
 fn jepa_mode() -> &'static str {
@@ -1076,15 +1219,20 @@ fn jepa_mode() -> &'static str {
 }
 
 /// POST /expression/preview — what would be expressed, and how. Renders
-/// nothing and has no side effects: no database, no learning, no affect.
+/// nothing and changes nothing: no learning, no affect, no write. It reads
+/// what was learned (preferences, taught vocabulary) and, when asked for
+/// `seed_node_ids`, the node metadata table.
 async fn expression_preview_endpoint(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ExpressionRequest>,
+    Json(mut req): Json<ExpressionRequest>,
 ) -> Result<Json<ExpressionResponse>, StatusCode> {
     let started = Instant::now();
-    let plan = expression_plan(&state, &req).await?;
+    let PlannedExpression { plan, learned_utilities, cues, motif } = expression_plan(&state, &mut req).await?;
     Ok(Json(ExpressionResponse {
         plan,
+        learned_utilities,
+        cues,
+        motif,
         jepa_mode: jepa_mode(),
         correlation_id: None,
         midi_base64: None,
@@ -1099,18 +1247,52 @@ async fn expression_preview_endpoint(
 /// POST /expression/render — render an expression under a correlation id.
 /// Speech is produced only for an utterance that passed approval and scope;
 /// a refused request gets 403 and no audio at all. Music carries no facts and
-/// accompanies silence as well. Rendering proves nothing about a listener,
-/// so nothing is learned or stored here.
+/// accompanies silence as well.
+///
+/// Rendering proves nothing about a listener, so nothing is learned here.
+/// What was rendered is remembered, though: the server records the id with
+/// the expression, the listener, the context and the latent state of the
+/// moment, so that later feedback naming the id is attributed from the
+/// server's own record and not from the reporter's account of it.
 async fn expression_render_endpoint(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExpressionRequest>,
 ) -> Result<(StatusCode, Json<ExpressionResponse>), StatusCode> {
+    render_expression(&state, crate::predictor::engine(), req).await
+}
+
+/// The latent state an expression was chosen in, with the revision of the
+/// projection it belongs to: where the trajectory currently is, or failing
+/// that where the nodes being spoken about lie. `(None, None)` without a
+/// fitted projection.
+fn render_state(engine: Option<&Arc<crate::predictor::Engine>>, source_nodes: &[i32]) -> (Option<crate::predictor::Latent>, Option<i64>) {
+    let Some(engine) = engine else { return (None, None) };
+    let model = engine.model();
+    let Some(revision) = model.projection().map(|projection| projection.revision()) else { return (None, None) };
+    let state = engine
+        .trajectory_observation()
+        .filter(|observation| observation.revision == revision)
+        .and_then(|observation| observation.states.last().copied())
+        .or_else(|| model.encode_path(source_nodes))
+        .filter(crate::reasoning::valid_latent);
+    (state, Some(revision))
+}
+
+async fn render_expression(
+    state: &AppState,
+    engine: Option<Arc<crate::predictor::Engine>>,
+    mut req: ExpressionRequest,
+) -> Result<(StatusCode, Json<ExpressionResponse>), StatusCode> {
     use crate::expression::{ExpressionStatus, ResourceMetrics, base64, speakable};
     let started = Instant::now();
-    let plan = expression_plan(&state, &req).await?;
+    let PlannedExpression { plan, learned_utilities, cues, motif } = expression_plan(state, &mut req).await?;
+    let correlation_id = uuid::Uuid::new_v4();
     let mut response = ExpressionResponse {
+        learned_utilities,
+        cues,
+        motif,
         jepa_mode: jepa_mode(),
-        correlation_id: Some(uuid::Uuid::new_v4()),
+        correlation_id: Some(correlation_id),
         midi_base64: None,
         wav_base64: None,
         speech_wav_base64: None,
@@ -1120,7 +1302,33 @@ async fn expression_render_endpoint(
         plan,
     };
     if response.plan.status == ExpressionStatus::Refused {
+        // Nothing was expressed, so there is nothing to attribute feedback to.
         return Ok((StatusCode::FORBIDDEN, Json(response)));
+    }
+    let (state_latent, projection_revision) = render_state(engine.as_ref(), &response.plan.utterance.source_nodes);
+    let rendered = crate::learning::RenderedExpression {
+        correlation_id,
+        expression_id: response.plan.utterance.id,
+        listener_scope: req.listener_scope.clone(),
+        context: req.context.clone(),
+        state_latent,
+        projection_revision,
+        affect: response.plan.affect(),
+        action_features: response.plan.action_features().to_vec(),
+        rendered_at: chrono::Utc::now(),
+    };
+    if let Err(error) = learning(state).record_rendered(rendered) {
+        // Every field was bounded above, so this is a bug, not a bad request.
+        tracing::error!(%error, "rendering could not be recorded for attribution");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    // A taught motif is the composer's seed: the same label, the same motif.
+    if let Some(motif) = response.motif {
+        req.compose.seed = Some(motif as u64);
+        if let Some(composer) = req.compose.composer.as_mut() {
+            composer.motif.clear();
+            composer.seed = motif as u64;
+        }
     }
     let (mut midi_bytes, mut wav_bytes) = (0, 0);
     if req.audio != AudioFormat::None {
@@ -1128,7 +1336,7 @@ async fn expression_render_endpoint(
         let (composition, composer) = compose(
             &state.admission.limits,
             &response.plan.frame,
-            req.compose,
+            std::mem::take(&mut req.compose),
             req.audio == AudioFormat::Wav,
         )?;
         response.composer_state = Some(composer);
@@ -1172,30 +1380,140 @@ fn learning(state: &AppState) -> std::sync::MutexGuard<'_, crate::learning::Lear
     state.learning.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// POST /reasoning/evaluate — deduce over a typed graph of facts. The graph
-/// comes with the request and is bounded before anything is evaluated (400).
-/// No side effects: no database, no learning, no affect.
-async fn reasoning_evaluate_endpoint(
-    Json(graph): Json<crate::reasoning::ReasoningGraph>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let started = Instant::now();
-    graph.validate().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
-    let report = crate::reasoning::evaluate_graph(&graph);
-    Ok(Json(serde_json::json!({
-        "report": report,
-        "resources": crate::expression::ResourceMetrics::since(started, 0, 0),
-    })))
-}
-
-#[derive(Deserialize)]
-struct PlanRequest {
+/// Where the graph of a reasoning request comes from: inline, or loaded.
+#[derive(Deserialize, Default)]
+struct GraphSource {
+    /// Inline graph, as top-level `nodes` and `edges`...
     #[serde(default)]
     nodes: Vec<crate::reasoning::FactNode>,
     #[serde(default)]
     edges: Vec<crate::reasoning::CausalEdge>,
-    /// Current latent state and the state to move toward.
-    state: crate::predictor::Latent,
-    goal: crate::predictor::Latent,
+    /// ...or as one `graph` object.
+    #[serde(default)]
+    graph: Option<crate::reasoning::ReasoningGraph>,
+    /// Instead of an inline graph: load the typed neighbourhood of these
+    /// nodes from the database (`memory_vectors`, `memory_edges`, and
+    /// statuses from `rgw_world_node_meta`).
+    #[serde(default)]
+    seed_node_ids: Option<Vec<i32>>,
+    /// How far to follow causal edges from the seeds (default 2).
+    #[serde(default)]
+    max_hops: Option<u32>,
+}
+
+/// Why a reasoning or feedback request was refused before any work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RequestError {
+    /// Both an inline graph and `seed_node_ids` were given.
+    AmbiguousGraph,
+    TooManySeeds { limit: usize },
+    GraphUnavailable,
+    /// The loaded neighbourhood hit a size limit, so a blocker may be
+    /// missing from it: nothing is planned from an incomplete graph.
+    GraphTruncated,
+    MissingLatent { field: &'static str },
+    /// `state_nodes` / `goal_nodes` need a fitted latent model that knows them.
+    UnknownLatentNodes { field: &'static str },
+    TooManyLatentNodes { field: &'static str, limit: usize },
+    ReplyTooLong { limit: usize },
+    /// `reply_text` can only be attributed to an expression this server rendered.
+    UnknownCorrelationId,
+    MissingExpressionId,
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AmbiguousGraph => write!(f, "give either an inline graph or seed_node_ids, not both"),
+            Self::TooManySeeds { limit } => write!(f, "more than {limit} seed_node_ids"),
+            Self::GraphUnavailable => write!(f, "the graph could not be loaded"),
+            Self::GraphTruncated => write!(f, "the loaded graph hit a size limit and is incomplete; use fewer seeds or hops"),
+            Self::MissingLatent { field } => write!(f, "{field} is required, as a latent or as node ids"),
+            Self::UnknownLatentNodes { field } => write!(f, "{field} needs a fitted latent model that knows at least one of the nodes"),
+            Self::TooManyLatentNodes { field, limit } => write!(f, "{field} names more than {limit} nodes"),
+            Self::ReplyTooLong { limit } => write!(f, "reply_text is longer than {limit} characters"),
+            Self::UnknownCorrelationId => write!(f, "reply_text needs the correlation_id of an expression this server rendered"),
+            Self::MissingExpressionId => write!(f, "expression_id is required when correlation_id is not one this server rendered"),
+        }
+    }
+}
+
+const DEFAULT_REASONING_HOPS: u32 = 2;
+
+/// The graph a request reasons over, whether it was loaded from the
+/// database, and whether loading cut it short. Bounded before any work.
+async fn request_graph(state: &AppState, source: GraphSource) -> Result<(crate::reasoning::ReasoningGraph, bool, bool), ApiError> {
+    use crate::reasoning::{MAX_REASONING_NODES, ReasoningGraph};
+    let inline = !source.nodes.is_empty() || !source.edges.is_empty() || source.graph.is_some();
+    let Some(seeds) = source.seed_node_ids else {
+        if source.graph.is_some() && (!source.nodes.is_empty() || !source.edges.is_empty()) {
+            return Err(api_error(StatusCode::BAD_REQUEST, RequestError::AmbiguousGraph));
+        }
+        let graph = source.graph.unwrap_or(ReasoningGraph { nodes: source.nodes, edges: source.edges });
+        graph.validate().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+        return Ok((graph, false, false));
+    };
+    if inline {
+        return Err(api_error(StatusCode::BAD_REQUEST, RequestError::AmbiguousGraph));
+    }
+    if seeds.len() > MAX_REASONING_NODES {
+        return Err(api_error(StatusCode::BAD_REQUEST, RequestError::TooManySeeds { limit: MAX_REASONING_NODES }));
+    }
+    let hops = source.max_hops.unwrap_or(DEFAULT_REASONING_HOPS);
+    let loaded = db::load_reasoning_graph_for_nodes(&state.pool, &persona_key(), &seeds, hops).await.map_err(|error| {
+        // Database errors are logged, not echoed.
+        tracing::warn!(%error, "reasoning graph unavailable");
+        api_error(StatusCode::SERVICE_UNAVAILABLE, RequestError::GraphUnavailable)
+    })?;
+    loaded.graph.validate().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    Ok((loaded.graph, true, loaded.truncated))
+}
+
+/// POST /reasoning/evaluate — deduce over a typed graph of facts. The graph
+/// comes with the request, or is loaded from the database for
+/// `seed_node_ids`; either way it is bounded before anything is evaluated
+/// (400). Changes nothing: no write, no learning, no affect.
+///
+/// A loaded graph is returned with the report, because proofs cite edges by
+/// their position in it.
+async fn reasoning_evaluate_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(source): Json<GraphSource>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let started = Instant::now();
+    let (graph, loaded, truncated) = request_graph(&state, source).await?;
+    let report = crate::reasoning::evaluate_graph(&graph);
+    let mut body = serde_json::json!({
+        "report": report,
+        "resources": crate::expression::ResourceMetrics::since(started, 0, 0),
+    });
+    if loaded {
+        body["graph"] = serde_json::json!(graph);
+        body["graph_truncated"] = truncated.into();
+    }
+    Ok(Json(body))
+}
+
+/// Most node ids `state_nodes` or `goal_nodes` may name.
+const MAX_LATENT_NODES: usize = 32;
+
+#[derive(Deserialize)]
+struct PlanRequest {
+    #[serde(flatten)]
+    source: GraphSource,
+    /// Current latent state and the state to move toward. Each is given
+    /// either as a latent, or as node ids the live latent model encodes
+    /// (`state_nodes`, `goal_nodes`): a caller without access to the
+    /// projection cannot produce a latent, but it knows which nodes it means.
+    #[serde(default)]
+    state: Option<crate::predictor::Latent>,
+    #[serde(default)]
+    goal: Option<crate::predictor::Latent>,
+    #[serde(default)]
+    state_nodes: Vec<i32>,
+    #[serde(default)]
+    goal_nodes: Vec<i32>,
     #[serde(default)]
     actions: Vec<crate::reasoning::PlanAction>,
     #[serde(default)]
@@ -1204,19 +1522,64 @@ struct PlanRequest {
     beam_width: Option<usize>,
     #[serde(default)]
     utility_weight: Option<f32>,
+    /// Whose learned preferences fill a missing action `utility`.
+    #[serde(default)]
+    listener_scope: String,
+    #[serde(default)]
+    context: String,
 }
 
 /// POST /reasoning/plan — deduce, prune every action the deduction rules
 /// out, then rank what is left by progress toward the goal. Planning is not
 /// acting: nothing is executed, stored or learned.
-async fn reasoning_plan_endpoint(Json(req): Json<PlanRequest>) -> Result<Json<serde_json::Value>, ApiError> {
-    use crate::reasoning::{MAX_PLAN_ACTIONS, PlanConfig, PlanError, ReasoningGraph};
+///
+/// Two kinds of learned state are read here. An action without a `utility`
+/// that names an `expression_id` gets the preference this listener's
+/// feedback gave that expression. And while `RGW_JEPA_MODE=observe` has a
+/// model that showed skill, an action that names a `relation` moves the
+/// state the way that model predicts; otherwise, and for every other
+/// action, the effect is the action's own `delta`.
+async fn reasoning_plan_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PlanRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    plan_request(&state, crate::predictor::engine(), req).await
+}
+
+async fn plan_request(
+    state: &AppState,
+    engine: Option<Arc<crate::predictor::Engine>>,
+    mut req: PlanRequest,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::predictor::{JepaMode, Latent, ModelKind};
+    use crate::reasoning::{MAX_PLAN_ACTIONS, PlanAction, PlanConfig, PlanError};
     let started = Instant::now();
+    let refuse = |error: RequestError| api_error(StatusCode::BAD_REQUEST, error);
     if req.actions.len() > MAX_PLAN_ACTIONS {
         return Err(api_error(StatusCode::BAD_REQUEST, PlanError::TooManyActions { limit: MAX_PLAN_ACTIONS }));
     }
-    let graph = ReasoningGraph { nodes: req.nodes, edges: req.edges };
-    graph.validate().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    if req.listener_scope.chars().count() > crate::learning::MAX_CONTEXT_CHARS || req.context.chars().count() > crate::learning::MAX_CONTEXT_CHARS {
+        return Err(api_error(StatusCode::BAD_REQUEST, crate::learning::LearnError::InvalidContext { limit: crate::learning::MAX_CONTEXT_CHARS }));
+    }
+    for (field, nodes) in [("state_nodes", &req.state_nodes), ("goal_nodes", &req.goal_nodes)] {
+        if nodes.len() > MAX_LATENT_NODES {
+            return Err(refuse(RequestError::TooManyLatentNodes { field, limit: MAX_LATENT_NODES }));
+        }
+    }
+    // One snapshot of the model for the whole request.
+    let model = engine.as_ref().filter(|engine| engine.mode() == JepaMode::Observe).map(|engine| engine.model());
+    let latent = |given: Option<Latent>, nodes: &[i32], field: &'static str, nodes_field: &'static str| match given {
+        Some(z) => Ok(z),
+        None if nodes.is_empty() => Err(refuse(RequestError::MissingLatent { field })),
+        None => model.as_ref().and_then(|m| m.encode_path(nodes)).ok_or_else(|| refuse(RequestError::UnknownLatentNodes { field: nodes_field })),
+    };
+    let z_state = latent(req.state, &req.state_nodes, "state", "state_nodes")?;
+    let z_goal = latent(req.goal, &req.goal_nodes, "goal", "goal_nodes")?;
+
+    let (graph, loaded, truncated) = request_graph(state, std::mem::take(&mut req.source)).await?;
+    if truncated {
+        return Err(refuse(RequestError::GraphTruncated));
+    }
     let report = crate::reasoning::evaluate_graph(&graph);
     let defaults = PlanConfig::default();
     let config = PlanConfig {
@@ -1224,17 +1587,42 @@ async fn reasoning_plan_endpoint(Json(req): Json<PlanRequest>) -> Result<Json<se
         beam_width: req.beam_width.unwrap_or(defaults.beam_width),
         utility_weight: req.utility_weight.unwrap_or(defaults.utility_weight),
     };
-    let plan = crate::reasoning::plan_toward_goal(&req.state, &req.goal, &req.actions, &report, config)
+    let learned_utilities = learning(state).fill_action_utilities(&req.listener_scope, &req.context, &mut req.actions);
+
+    // The live transition model, only once it has shown skill. A gated model
+    // predicts "no change", which would silently replace every delta.
+    let skilled = model.filter(|m| m.skill().skilled && m.kind() != ModelKind::Copy);
+    let relations: std::collections::HashMap<&str, usize> = skilled
+        .iter()
+        .flat_map(|m| req.actions.iter().filter_map(move |a| Some((a.action_id.as_str(), m.relation_named(a.relation.as_deref()?)?))))
+        .collect();
+    let transition = |z: &Latent, action: &PlanAction| {
+        let relation = *relations.get(action.action_id.as_str())?;
+        skilled.as_ref().map(|m| m.predict(z, relation))
+    };
+    let plan = crate::reasoning::plan_with_model(&z_state, &z_goal, &req.actions, &report, config, &transition)
         // A deduction cut short cannot rule an action in: that is the graph's fault, not the server's.
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
-    Ok(Json(serde_json::json!({
+    let transition_model = match skilled.as_ref().filter(|_| !relations.is_empty()).map(|m| m.kind()) {
+        Some(ModelKind::Translation) => "translation",
+        Some(ModelKind::Ridge) => "ridge",
+        _ => "delta",
+    };
+    let mut body = serde_json::json!({
         "best": plan.best,
         "ranked": plan.ranked,
         "pruned": plan.pruned,
         "initial_distance": plan.initial_distance,
         "report": report,
+        "transition_model": transition_model,
+        "predicted_actions": relations.len(),
+        "learned_utilities": learned_utilities,
         "resources": crate::expression::ResourceMetrics::since(started, 0, 0),
-    })))
+    });
+    if loaded {
+        body["graph"] = serde_json::json!(graph);
+    }
+    Ok(Json(body))
 }
 
 #[derive(Serialize)]
@@ -1245,14 +1633,62 @@ struct FeedbackResponse {
     update_applied: bool,
     /// Self-generated: counted as a diagnostic and kept away from learning.
     quarantined: bool,
+    /// The expression, listener, context and state came from the server's
+    /// record of the rendering, not from this request.
+    attributed: bool,
+    /// `reply_text` was embedded and projected into the latent space.
+    reply_projected: bool,
     resources: crate::expression::ResourceMetrics,
 }
 
+/// Longest reply that is embedded.
+const MAX_REPLY_CHARS: usize = 2000;
+
+/// What a reporter observed after an expression.
+///
+/// For an expression this server rendered, four fields are the whole
+/// report: `correlation_id`, `origin`, `feedback` and `reply_text`. The
+/// rest is the server's: which expression it was, for whom, in which
+/// context and latent state, under which projection. A reporter cannot
+/// produce a latent and is not asked to.
+///
+/// The remaining fields describe an expression the server has no record of
+/// (rendered elsewhere, or in a test) and are ignored for one it has.
 #[derive(Deserialize)]
 struct FeedbackRequest {
-    #[serde(flatten)]
-    outcome: crate::learning::ExpressionOutcome,
+    correlation_id: uuid::Uuid,
+    origin: crate::learning::ObservationOrigin,
+    #[serde(default)]
+    feedback: Option<crate::learning::Feedback>,
+    /// What the listener said in return. Embedded and projected here.
+    #[serde(default)]
+    reply_text: Option<String>,
+    #[serde(default)]
+    expression_id: Option<i64>,
+    #[serde(default)]
+    projection_revision: i64,
+    #[serde(default)]
+    action_features: Vec<f32>,
+    #[serde(default)]
+    source_nodes: Vec<i32>,
+    /// An already projected observation, when there is no `reply_text`.
+    #[serde(default)]
+    observed_embedding: Option<Vec<f32>>,
+    #[serde(default)]
+    objective: crate::learning::Objective,
+    #[serde(default)]
+    state: Option<Vec<f32>>,
+    #[serde(default)]
+    previous_state: Option<Vec<f32>>,
+    #[serde(default)]
+    affect: [f32; crate::learning::AFFECT_DIM],
+    #[serde(default)]
+    listener_scope: String,
+    #[serde(default)]
+    context: String,
     /// Admin-only compare-and-swap when there is no fitted PR 1 projection.
+    /// Not honoured for a server-rendered expression.
+    #[serde(default)]
     previous_projection_revision: Option<i64>,
 }
 
@@ -1264,15 +1700,76 @@ async fn learning_feedback_endpoint(
     State(state): State<Arc<AppState>>,
     Json(request): Json<FeedbackRequest>,
 ) -> Result<Json<FeedbackResponse>, ApiError> {
-    use crate::learning::Disposition;
+    record_feedback(&state, crate::predictor::engine(), request).await
+}
+
+async fn record_feedback(
+    state: &AppState,
+    engine: Option<Arc<crate::predictor::Engine>>,
+    request: FeedbackRequest,
+) -> Result<Json<FeedbackResponse>, ApiError> {
+    use crate::learning::{Disposition, ExpressionOutcome, Objective};
     let started = Instant::now();
-    let mut learning = learning(&state);
-    let active = crate::predictor::engine().and_then(|engine| engine.model().projection().map(|p| p.revision()));
-    let receipt = learning.record_with_projection(&request.outcome, active, request.previous_projection_revision)
+    let reply = request.reply_text.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    if reply.is_some_and(|text| text.chars().count() > MAX_REPLY_CHARS) {
+        return Err(api_error(StatusCode::BAD_REQUEST, RequestError::ReplyTooLong { limit: MAX_REPLY_CHARS }));
+    }
+    // The lock is not held while the reply is embedded.
+    let rendered = learning(state).rendered(request.correlation_id).cloned();
+    let active = engine.as_ref().and_then(|engine| engine.model().projection().map(|p| p.revision()));
+    let mut reply_projected = false;
+    let (outcome, replace) = match &rendered {
+        Some(rendered) => {
+            let (observed, objective) = match reply {
+                Some(text) => {
+                    // Only worth embedding when there is a state to predict
+                    // from, and only usable in that state's projection.
+                    let projected = match (&engine, rendered.state_latent, rendered.projection_revision) {
+                        (Some(engine), Some(_), Some(revision)) if active == Some(revision) => engine.project_text(text.to_string()).await,
+                        _ => None,
+                    };
+                    let observed = projected.filter(|(z, revision)| rendered.projection_revision == Some(*revision) && crate::reasoning::valid_latent(z)).map(|(z, _)| z);
+                    reply_projected = observed.is_some();
+                    (observed, Objective::ListenerResponse)
+                }
+                None => {
+                    let observed = request.observed_embedding.as_deref().map(<[f32]>::to_vec);
+                    let observed = observed.map(|v| crate::predictor::Latent::try_from(v).map_err(|_| crate::learning::LearnError::InvalidVector { field: "observed_embedding" }));
+                    (observed.transpose().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?, request.objective)
+                }
+            };
+            (rendered.outcome(request.origin, request.feedback, observed, objective), None)
+        }
+        None if reply.is_some() => return Err(api_error(StatusCode::NOT_FOUND, RequestError::UnknownCorrelationId)),
+        None => {
+            let expression_id = request.expression_id.ok_or_else(|| api_error(StatusCode::BAD_REQUEST, RequestError::MissingExpressionId))?;
+            let outcome = ExpressionOutcome {
+                correlation_id: request.correlation_id,
+                projection_revision: request.projection_revision,
+                expression_id,
+                action_features: request.action_features,
+                source_nodes: request.source_nodes,
+                origin: request.origin,
+                observed_embedding: request.observed_embedding,
+                feedback: request.feedback,
+                objective: request.objective,
+                state: request.state,
+                previous_state: request.previous_state,
+                affect: request.affect,
+                listener_scope: request.listener_scope,
+                context: request.context,
+            };
+            (outcome, request.previous_projection_revision)
+        }
+    };
+    let receipt = learning(state)
+        .record_with_projection(&outcome, active, replace)
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
     Ok(Json(FeedbackResponse {
         update_applied: receipt.disposition == Disposition::Applied,
         quarantined: receipt.disposition == Disposition::Quarantined,
+        attributed: rendered.is_some(),
+        reply_projected,
         receipt,
         resources: crate::expression::ResourceMetrics::since(started, 0, 0),
     }))
@@ -2272,6 +2769,373 @@ mod tests {
             assert_eq!(json(&post(event.clone()).await.2)["prediction_update_applied"], true);
             assert_eq!(learning(&state).stats().projection_revision, Some(to));
         }
+    }
+
+    fn two_utterances() -> serde_json::Value {
+        serde_json::json!({
+            "listener_scope": "household",
+            "context": "evening",
+            "candidates": [
+                {"id": 41, "source_nodes": [41], "text": "The meeting is on Friday.",
+                 "approved": true, "listener_scope": "household", "relevance": 0.5},
+                {"id": 87, "source_nodes": [87], "text": "The plan is to leave at nine.",
+                 "approved": true, "listener_scope": "household", "relevance": 0.5},
+            ],
+        })
+    }
+
+    #[tokio::test]
+    async fn rendered_feedback_without_caller_latents_flips_the_next_ranking() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let _env = EnvGuard::set(&[("RGW_TTS_ENGINE", None)]);
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let request = two_utterances();
+        let preview = |body: serde_json::Value| async { json(&send(&app, "POST", "/expression/preview", body).await.2) };
+
+        // Before any feedback the two tie, and the lower id leads.
+        let before = preview(request.clone()).await;
+        assert_eq!((before["utterance"]["id"].as_i64(), before["learned_utilities"].as_u64()), (Some(41), Some(0)));
+        assert_eq!(before["utterance"]["text"], "The meeting is on Friday.");
+
+        // Render it. The server records what it rendered; nothing is learned yet.
+        let (status, _, body) = send(&app, "POST", "/expression/render", request.clone()).await;
+        let rendered = json(&body);
+        assert_eq!((status, rendered["utterance"]["id"].as_i64()), (StatusCode::OK, Some(41)));
+        let correlation_id = rendered["correlation_id"].clone();
+        let stats = learning(&state).stats();
+        assert_eq!((stats.rendered_expressions, stats.external_observations, stats.preference_feedback), (1, 0, 0));
+
+        // The listener did not want that one. The whole report is four fields.
+        let report = serde_json::json!({
+            "correlation_id": correlation_id, "origin": "external_listener",
+            "feedback": "reject", "reply_text": "No, not that one.",
+        });
+        let (status, _, body) = send(&app, "POST", "/learning/feedback", report.clone()).await;
+        let receipt = json(&body);
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!((receipt["attributed"].as_bool(), receipt["disposition"].as_str()), (Some(true), Some("applied")));
+        assert_eq!((receipt["preference_update_applied"].as_bool(), receipt["preference_utility"].as_f64()), (Some(true), Some(-1.0)));
+        // No projection is fitted (JEPA off): the reply is not turned into a latent, and nothing pretends it was.
+        assert_eq!((receipt["reply_projected"].as_bool(), receipt["prediction_update_applied"].as_bool()), (Some(false), Some(false)));
+        assert_eq!(learning(&state).bandit().utility(&crate::learning::preference_context("household", "evening"), 41), Some(-1.0));
+
+        // The next choice is different, because of what was learned.
+        let after = preview(request.clone()).await;
+        assert_eq!((after["utterance"]["id"].as_i64(), after["learned_utilities"].as_u64()), (Some(87), Some(1)));
+        assert_eq!(after["utterance"]["text"], "The plan is to leave at nine.");
+        assert_eq!(after["packet"]["facts"][1]["utterance"]["id"], 41);
+        assert!(after["packet"]["facts"][1]["score"].as_f64().unwrap() < after["packet"]["facts"][0]["score"].as_f64().unwrap());
+        let rerendered = json(&send(&app, "POST", "/expression/render", request.clone()).await.2);
+        assert_eq!(rerendered["utterance"]["id"], 87);
+        // Learned per situation: the morning knows nothing of the evening.
+        let mut morning = request.clone();
+        morning["context"] = "morning".into();
+        assert_eq!(preview(morning).await["utterance"]["id"], 41);
+        // An explicit value from the caller is not overridden by learning.
+        let mut explicit = request.clone();
+        explicit["candidates"][0]["listener_utility"] = 1.0.into();
+        let overridden = preview(explicit).await;
+        assert_eq!((overridden["utterance"]["id"].as_i64(), overridden["learned_utilities"].as_u64()), (Some(41), Some(0)));
+        // Learning never opens a gate: an unapproved favourite stays out.
+        let mut gated = request.clone();
+        gated["candidates"][1]["approved"] = false.into();
+        gated["candidates"][1]["listener_utility"] = 1.0.into();
+        assert_eq!(preview(gated).await["utterance"]["id"], 41);
+
+        // The rendering voted once. A replay, and the same id dressed up as
+        // another scope, expression and verdict, are duplicates.
+        let mut spoofed = report.clone();
+        spoofed["feedback"] = "accept".into();
+        spoofed["listener_scope"] = "office".into();
+        spoofed["expression_id"] = 87.into();
+        for retry in [report.clone(), spoofed] {
+            let again = json(&send(&app, "POST", "/learning/feedback", retry).await.2);
+            assert_eq!((again["disposition"].as_str(), again["update_applied"].as_bool()), (Some("duplicate"), Some(false)));
+        }
+        let stats = learning(&state).stats();
+        assert_eq!((stats.preference_feedback, stats.external_observations, stats.duplicate_observations), (1, 1, 2));
+        assert_eq!(learning(&state).bandit().utility(&crate::learning::preference_context("office", ""), 87), None);
+
+        // A reply can only be attributed to something this server rendered.
+        let mut unknown = report.clone();
+        unknown["correlation_id"] = serde_json::json!(uuid::Uuid::new_v4());
+        let (status, _, body) = send(&app, "POST", "/learning/feedback", unknown.clone()).await;
+        assert_eq!((status, json(&body)["reason"]["kind"].as_str()), (StatusCode::NOT_FOUND, Some("unknown_correlation_id")));
+        unknown["reply_text"] = serde_json::Value::Null;
+        let (status, _, body) = send(&app, "POST", "/learning/feedback", unknown).await;
+        assert_eq!((status, json(&body)["reason"]["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("missing_expression_id")));
+        let mut long = report.clone();
+        long["reply_text"] = "x".repeat(MAX_REPLY_CHARS + 1).into();
+        assert_eq!(send(&app, "POST", "/learning/feedback", long).await.0, StatusCode::BAD_REQUEST);
+        // A refusal rendered nothing, so its id attributes nothing.
+        let mut refused = request.clone();
+        refused["utterance_id"] = 999.into();
+        let (status, _, body) = send(&app, "POST", "/expression/render", refused).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let mut about_refusal = report.clone();
+        about_refusal["correlation_id"] = json(&body)["correlation_id"].clone();
+        assert_eq!(send(&app, "POST", "/learning/feedback", about_refusal).await.0, StatusCode::NOT_FOUND);
+        // The system's own account of a rendering is quarantined like any other.
+        let third = json(&send(&app, "POST", "/expression/render", request.clone()).await.2);
+        let own = serde_json::json!({"correlation_id": third["correlation_id"], "origin": "self_heard", "feedback": "accept", "reply_text": "lovely"});
+        let own = json(&send(&app, "POST", "/learning/feedback", own).await.2);
+        assert_eq!((own["quarantined"].as_bool(), own["preference_update_applied"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(learning(&state).stats().preference_feedback, 1);
+        assert!(crate::predictor::engine().is_none(), "RGW_JEPA_MODE stays off by default");
+    }
+
+    /// An observing engine of its own (not the process-wide one) over the
+    /// synthetic graph, which is structured enough for the model to show skill.
+    fn local_engine(seed: u64) -> (Arc<crate::predictor::Engine>, Vec<crate::predictor::NodeInput>) {
+        let (nodes, edges) = crate::predictor::synthetic_graph(seed, 20, 64);
+        let engine = Arc::new(crate::predictor::Engine::new(crate::predictor::JepaMode::Observe, "live-loop-test"));
+        engine.publish(crate::predictor::Model::fit(&nodes, &edges, None));
+        (engine, nodes)
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_embedded_and_projected_by_the_server_when_a_projection_is_fitted() {
+        let state = super::failure_status_tests::state().await;
+        let (engine, nodes) = local_engine(7);
+        let revision = engine.model().revision();
+        assert!(revision != 0);
+        // The reply embeds to the neighbourhood of node 5. This test's runtime
+        // has one thread, the one running this function: inference must
+        // happen on another (the blocking pool), never on the reactor.
+        let reply_embedding = nodes[4].embedding.clone();
+        let reactor = std::thread::current().id();
+        let off_reactor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = off_reactor.clone();
+        engine.set_embedder(Arc::new(move |text: &str| {
+            if std::thread::current().id() != reactor {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            (!text.is_empty()).then(|| reply_embedding.clone())
+        }));
+        let mut request = two_utterances();
+        // Grounded in nodes the latent model knows.
+        request["candidates"][0]["source_nodes"] = serde_json::json!([1]);
+        request["candidates"][1]["source_nodes"] = serde_json::json!([2]);
+        let render = |engine: Arc<crate::predictor::Engine>| {
+            let request: ExpressionRequest = serde_json::from_value(request.clone()).unwrap();
+            let state = state.clone();
+            async move { render_expression(&state, Some(engine), request).await.ok().unwrap().1.0.correlation_id.unwrap() }
+        };
+        let feedback = |engine: Arc<crate::predictor::Engine>, id: uuid::Uuid, verdict: &str| {
+            let request: FeedbackRequest = serde_json::from_value(serde_json::json!({
+                "correlation_id": id, "origin": "external_listener", "feedback": verdict, "reply_text": "Friday works for me.",
+            })).unwrap();
+            let state = state.clone();
+            async move { record_feedback(&state, Some(engine), request).await.unwrap().0 }
+        };
+
+        let first = render(engine.clone()).await;
+        let record = learning(&state).rendered(first).unwrap().clone();
+        assert_eq!((record.expression_id, record.listener_scope.as_str(), record.context.as_str()), (41, "household", "evening"));
+        assert_eq!(record.projection_revision, Some(revision));
+        assert_eq!(record.state_latent, engine.model().encode_path(&[1]), "the state is the server's, from the live model");
+        assert_eq!(record.action_features.len(), crate::expression::PLAN_ACTION_FEATURES);
+
+        let receipt = feedback(engine.clone(), first, "accept").await;
+        assert!(receipt.attributed && receipt.reply_projected);
+        assert_eq!(off_reactor.load(std::sync::atomic::Ordering::SeqCst), 1, "embedded once, off the reactor");
+        assert!(receipt.receipt.prediction_update_applied && receipt.receipt.preference_update_applied);
+        let score = receipt.receipt.prediction.unwrap();
+        let expected = crate::reasoning::distance(&record.state_latent.unwrap(), &engine.model().project(&nodes[4].embedding).unwrap()).unwrap() as f32;
+        assert_eq!(score.persistence_error, expected, "scored against the projected reply, before the update");
+        let stats = learning(&state).stats();
+        assert_eq!((stats.listener_response.scored, stats.projection_revision, stats.stale_projection_observations), (1, Some(revision), 0));
+
+        // Rendered under one projection, answered under another: the verdict
+        // still counts, the latents are not compared across projections.
+        let second = render(engine.clone()).await;
+        let (other, _) = crate::predictor::synthetic_graph(8, 20, 64);
+        let (_, edges) = crate::predictor::synthetic_graph(8, 20, 64);
+        engine.publish(crate::predictor::Model::fit(&other, &edges, None));
+        assert_ne!(engine.model().revision(), revision);
+        let late = feedback(engine.clone(), second, "reject").await;
+        assert!(late.attributed && !late.reply_projected && !late.receipt.prediction_update_applied && late.receipt.preference_update_applied);
+        assert_eq!(learning(&state).stats().listener_response.scored, 1);
+        assert_eq!(learning(&state).stats().projection_resets, 0, "a reply never resets the predictor");
+    }
+
+    #[tokio::test]
+    async fn a_cue_in_taught_words_changes_motif_prosody_and_utterance() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let _env = EnvGuard::set(&[("RGW_TTS_ENGINE", None)]);
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        let teach = |label: &str, target: serde_json::Value| {
+            let body = serde_json::json!({"listener_scope": "household", "label": label, "target": target, "origin": "external_listener"});
+            async { send(&app, "POST", "/learning/teach", body).await.0 }
+        };
+        let calmer = serde_json::json!({"kind": "prosody_adjust", "value": {"delta_tempo": -20.0, "delta_velocity": -0.2}});
+        assert_eq!(teach("aurora", serde_json::json!({"kind": "motif", "value": 7})).await, StatusCode::OK);
+        assert_eq!(teach("calmer", calmer.clone()).await, StatusCode::OK);
+        assert_eq!(teach("the plan", serde_json::json!({"kind": "node", "value": 87})).await, StatusCode::OK);
+
+        let request = two_utterances();
+        let preview = |body: serde_json::Value| async { json(&send(&app, "POST", "/expression/preview", body).await.2) };
+        let plain = preview(request.clone()).await;
+        assert!(plain.get("cues").is_none() && plain.get("motif").is_none());
+        let (rate, intensity) = (plain["prosody"]["rate_wpm"].as_i64().unwrap(), plain["prosody"]["intensity"].as_f64().unwrap());
+
+        let mut cued = request.clone();
+        cued["cue_text"] = "Play aurora, calmer".into();
+        let heard = preview(cued.clone()).await;
+        assert_eq!(heard["cues"], serde_json::json!([
+            {"label": "aurora", "target": {"kind": "motif", "value": 7}, "effect": "motif"},
+            {"label": "calmer", "target": calmer, "effect": "prosody"},
+        ]));
+        assert_eq!(heard["motif"], 7);
+        assert_eq!(heard["prosody"]["rate_wpm"].as_i64(), Some(rate - 20));
+        assert!((heard["prosody"]["intensity"].as_f64().unwrap() - (intensity - 0.2)).abs() < 1e-6);
+        assert_eq!(heard["utterance"], plain["utterance"], "a cue about delivery changes how, not what");
+        assert_eq!(preview(cued.clone()).await["prosody"], heard["prosody"], "deterministic");
+
+        // Rendered: the taught motif is the composer's seed, the same every time.
+        let mut render = cued.clone();
+        render["audio"] = "midi".into();
+        render["bars"] = 2.into();
+        let composed = json(&send(&app, "POST", "/expression/render", render.clone()).await.2);
+        assert_eq!(composed["motif"], 7);
+        assert_eq!(json(&send(&app, "POST", "/expression/render", render.clone()).await.2)["midi_base64"], composed["midi_base64"]);
+        // It is the piece a composer seeded with 7 writes, whatever seed the request carried...
+        let mut seeded = request.clone();
+        seeded["audio"] = "midi".into();
+        seeded["bars"] = 2.into();
+        seeded["seed"] = 7.into();
+        let by_seed = json(&send(&app, "POST", "/expression/render", seeded.clone()).await.2);
+        assert_eq!(composed["midi_base64"], by_seed["midi_base64"]);
+        assert_eq!(composed["composer_state"], by_seed["composer_state"]);
+        render["seed"] = 1234.into();
+        assert_eq!(json(&send(&app, "POST", "/expression/render", render.clone()).await.2)["composer_state"], by_seed["composer_state"]);
+        // ...and not the piece the same request gets without the cue.
+        seeded["seed"] = 1234.into();
+        assert_ne!(json(&send(&app, "POST", "/expression/render", seeded).await.2)["composer_state"]["motif"], composed["composer_state"]["motif"]);
+
+        // A label that names a node asks for the utterance grounded there.
+        let mut wish = request.clone();
+        wish["cue_text"] = "tell me the plan, calmer".into();
+        let granted = preview(wish.clone()).await;
+        assert_eq!((granted["utterance"]["id"].as_i64(), granted["cues"][0]["effect"].as_str()), (Some(87), Some("utterance")));
+        assert_eq!(granted["prosody"]["rate_wpm"].as_i64(), Some(rate - 20));
+        // A wish is not a demand: when the gates do not admit it, the ranking stands.
+        wish["candidates"][1]["approved"] = false.into();
+        let denied = preview(wish).await;
+        assert_eq!((denied["status"].as_str(), denied["utterance"]["id"].as_i64(), denied["cues"][0]["effect"].as_str()), (Some("approved"), Some(41), Some("none")));
+
+        // Another listener never taught these words.
+        let mut office = cued.clone();
+        office["listener_scope"] = "office".into();
+        let stranger = preview(office).await;
+        assert_eq!((stranger["cues"].as_array().map(Vec::len), stranger.get("motif").is_none()), (Some(0), true));
+        let mut long = request.clone();
+        long["cue_text"] = "x".repeat(crate::learning::MAX_RESOLVE_CHARS + 1).into();
+        assert_eq!(send(&app, "POST", "/expression/preview", long).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(learning(&state).stats().vocabulary_entries, 3, "resolving reads only");
+    }
+
+    #[tokio::test]
+    async fn the_planner_reads_learned_preference_and_the_live_transition_model() {
+        let _guard = ApiKeyGuard::set(Some("test-admin-key"));
+        let state = super::failure_status_tests::state().await;
+        let app = app_router(state.clone());
+        // The household came to like expression 5 and to dislike expression 6, in the evening.
+        for (id, expression_id, verdict) in [(1u128, 5, "accept"), (2, 6, "stop")] {
+            let body = serde_json::json!({"correlation_id": uuid::Uuid::from_u128(id), "expression_id": expression_id,
+                "origin": "external_listener", "feedback": verdict, "listener_scope": "household", "context": "evening"});
+            assert_eq!(send(&app, "POST", "/learning/feedback", body).await.0, StatusCode::OK);
+        }
+        let limit = crate::reasoning::MAX_LATENT_ABS;
+        let mut request = serde_json::json!({
+            "state": latent_json(0.0), "goal": latent_json(2.0), "horizon": 1,
+            "listener_scope": "household", "context": "evening",
+            "actions": [
+                // Equal progress: only preference can tell these apart.
+                {"action_id": "a_disliked", "delta": latent_json(1.0), "approved": true, "expression_id": 6},
+                {"action_id": "b_liked", "delta": latent_json(1.0), "approved": true, "expression_id": 5},
+                {"action_id": "c_unknown", "delta": latent_json(1.0), "approved": true, "expression_id": 9},
+                {"action_id": "d_explicit", "delta": latent_json(1.0), "approved": true, "expression_id": 5, "utility": -0.5},
+                // Valid deltas whose sum leaves the latent range.
+                {"action_id": "far", "delta": latent_json(limit), "approved": true},
+                {"action_id": "farther", "delta": latent_json(limit), "approved": true},
+            ],
+        });
+        let (status, _, body) = send(&app, "POST", "/reasoning/plan", request.clone()).await;
+        let plan = json(&body);
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!((plan["best"]["steps"][0]["action_id"].as_str(), plan["best"]["steps"][0]["utility"].as_f64()), (Some("b_liked"), Some(1.0)));
+        assert_eq!((plan["learned_utilities"].as_u64(), plan["transition_model"].as_str(), plan["predicted_actions"].as_u64()), (Some(2), Some("delta"), Some(0)));
+        let order: Vec<&str> = plan["ranked"].as_array().unwrap().iter().map(|p| p["steps"][0]["action_id"].as_str().unwrap()).take(4).collect();
+        assert_eq!(order, ["b_liked", "c_unknown", "d_explicit", "a_disliked"], "liked, no evidence, the caller's own -0.5, disliked");
+        // Without a listener there is nothing learned to read: the tie goes to the lower id.
+        let mut anonymous = request.clone();
+        anonymous["listener_scope"] = "".into();
+        let plain = json(&send(&app, "POST", "/reasoning/plan", anonymous).await.2);
+        assert_eq!((plain["best"]["steps"][0]["action_id"].as_str(), plain["learned_utilities"].as_u64()), (Some("a_disliked"), Some(0)));
+
+        // A longer horizon walks into the out-of-range branch and the plan survives it.
+        request["horizon"] = 3.into();
+        let (status, _, body) = send(&app, "POST", "/reasoning/plan", request.clone()).await;
+        let deep = json(&body);
+        assert_eq!(status, StatusCode::OK, "{deep}");
+        assert_eq!(deep["best"]["final_distance"].as_f64(), Some(0.0));
+        for ranked in deep["ranked"].as_array().unwrap() {
+            let steps: Vec<&str> = ranked["steps"].as_array().unwrap().iter().map(|s| s["action_id"].as_str().unwrap()).collect();
+            assert!(!(steps.contains(&"far") && steps.contains(&"farther")), "{steps:?}");
+        }
+        // Invalid inputs are still refused up front.
+        let mut invalid = request.clone();
+        invalid["actions"][4]["delta"] = latent_json(limit * 2.0);
+        assert_eq!(send(&app, "POST", "/reasoning/plan", invalid).await.0, StatusCode::BAD_REQUEST);
+
+        // Graph and latent sources are checked before any work.
+        let reason = |body: serde_json::Value| async { let (status, _, body) = send(&app, "POST", "/reasoning/plan", body).await; (status, json(&body)["reason"]["kind"].as_str().map(str::to_owned)) };
+        let mut by_nodes = request.clone();
+        by_nodes["state"] = serde_json::Value::Null;
+        assert_eq!(reason(by_nodes.clone()).await, (StatusCode::BAD_REQUEST, Some("missing_latent".into())));
+        by_nodes["state_nodes"] = serde_json::json!([1]);
+        assert_eq!(reason(by_nodes.clone()).await, (StatusCode::BAD_REQUEST, Some("unknown_latent_nodes".into())), "no fitted model while JEPA is off");
+        let mut both = request.clone();
+        both["seed_node_ids"] = serde_json::json!([1]);
+        both["nodes"] = serde_json::json!([{"id": 1}]);
+        assert_eq!(reason(both).await, (StatusCode::BAD_REQUEST, Some("ambiguous_graph".into())));
+        let mut seeded = request.clone();
+        seeded["seed_node_ids"] = serde_json::json!([1, 2]);
+        assert_eq!(reason(seeded.clone()).await, (StatusCode::SERVICE_UNAVAILABLE, Some("graph_unavailable".into())), "this test has no database");
+        seeded["seed_node_ids"] = serde_json::json!((0..=crate::reasoning::MAX_REASONING_NODES as i32).collect::<Vec<_>>());
+        assert_eq!(reason(seeded).await, (StatusCode::BAD_REQUEST, Some("too_many_seeds".into())));
+        let wrapped = serde_json::json!({"graph": {"nodes": [{"id": 1, "status": "observed_failed"}, {"id": 2}],
+            "edges": [{"from": 2, "relation": "requires", "to": 1}]}});
+        let evaluated = json(&send(&app, "POST", "/reasoning/evaluate", wrapped).await.2);
+        assert_eq!(evaluated["report"]["deductions"][0]["fact"], "blocked");
+        assert!(evaluated.get("graph").is_none(), "an inline graph is not echoed");
+        let mut meta = two_utterances();
+        meta["seed_node_ids"] = serde_json::json!([41]);
+        assert_eq!(send(&app, "POST", "/expression/preview", meta).await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+        // With an observing engine whose model showed skill, an action that
+        // names a relation moves the state the way that model predicts.
+        let (engine, _) = local_engine(7);
+        let model = engine.model();
+        assert!(model.skill().skilled);
+        let live: PlanRequest = serde_json::from_value(serde_json::json!({
+            "state_nodes": [1], "goal_nodes": [2], "horizon": 1,
+            "actions": [
+                {"action_id": "follow", "relation": "leads_to", "approved": true},
+                {"action_id": "guess", "relation": "no_such_relation", "delta": latent_json(0.0), "approved": true},
+            ],
+        })).unwrap();
+        let planned = plan_request(&state, Some(engine.clone()), live).await.unwrap().0;
+        let (start, goal) = (model.encode_path(&[1]).unwrap(), model.encode_path(&[2]).unwrap());
+        let predicted = model.predict(&start, model.relation_named("leads_to").unwrap());
+        let expected = crate::reasoning::distance(&predicted, &goal).unwrap() as f32;
+        assert_eq!((planned["best"]["steps"][0]["action_id"].as_str(), planned["predicted_actions"].as_u64()), (Some("follow"), Some(1)));
+        assert_eq!(planned["best"]["final_distance"].as_f64(), Some(expected as f64), "the step is the live model's prediction");
+        assert!(expected < planned["initial_distance"].as_f64().unwrap() as f32 * 0.5, "and the model is good at this graph");
+        assert_ne!(planned["transition_model"], "delta");
     }
 
     #[tokio::test]
@@ -3389,7 +4253,7 @@ pub fn app_router(state: Arc<AppState>) -> Router {
         .route("/music/render", post(music_render_endpoint))
         .route("/expression/preview", post(expression_preview_endpoint))
         .route("/expression/render", post(expression_render_endpoint))
-        // Typed reasoning and planning (pure), attributed learning (in memory)
+        // Typed reasoning and planning (read-only), attributed learning (durable sidecar)
         .route("/reasoning/evaluate", post(reasoning_evaluate_endpoint))
         .route("/reasoning/plan", post(reasoning_plan_endpoint))
         .route("/learning/feedback", post(learning_feedback_endpoint))
