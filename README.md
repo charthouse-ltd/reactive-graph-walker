@@ -17,7 +17,7 @@ The default bind address is `127.0.0.1:11435`. Send credentials in `X-RGW-Key`. 
 
 Startup restores the saved self-model before starting writers. A database or snapshot decoding error stops startup; it never substitutes a fresh model for an unreadable saved row. An absent row permits a fresh model. The configured cognitive mode overrides the saved mode at startup. Self-state is saved periodically and on graceful shutdown.
 
-Production defaults are **compliant cognition**, **dream loop disabled**, **critic application disabled**, **motor shadow**, and **tension observe**. These prevent autonomous background graph writes. Explicit requests such as walks, edge creation and pruning can still mutate graph dynamics; compliant mode is not a database read-only role. Walk edge deltas are flushed at the end of that walk.
+Production defaults are **compliant cognition**, **dream loop disabled**, **critic application disabled**, **motor shadow**, **tension observe**, and **latent predictor off**. These prevent autonomous background graph writes. Explicit requests such as walks, edge creation and pruning can still mutate graph dynamics; compliant mode is not a database read-only role. Walk edge deltas are flushed at the end of that walk.
 
 ## HTTP API and scopes
 
@@ -35,7 +35,7 @@ The existing `RGW_API_KEY` remains a full-access **admin** key. It also approves
 | GET | `/stats` | read | Graph statistics |
 | GET | `/metrics` | read | Runtime and LLM metrics |
 | GET | `/recall` | read | Episodes by date/place |
-| GET | `/diverger` | read | Reactor and tension statistics |
+| GET | `/diverger` | read | Reactor, tension and latent predictor (`jepa`) statistics |
 | GET | `/learning` | read | Seeding statistics |
 | GET | `/selection/stats` | read | Selection/trial state |
 | GET | `/metacog/config` | read | Metacognitive configuration |
@@ -126,6 +126,8 @@ The learning receipt is committed before reflection, while self-state retains it
 | `RGW_JULIAN_KEY` | unset | Outgoing X-RGW-Key credential, for both motor targets |
 | `RGW_TENSION_MODE` | `observe` | `off`, `observe`, `brakes`, `live` |
 | `RGW_SEED_MODE` | `shadow` | `fixed`, `shadow`, `query` |
+| `RGW_JEPA_MODE` | `off` | `off` or `observe`; unknown values are `off`. See "Latent predictor" |
+| `RGW_JEPA_PERSONA_KEY` | `default` | Namespace of the predictor's stored snapshots and projection |
 | `RGW_ENABLE_AUTO_PRUNE` | off | Opt-in destructive node pruning in the dream loop |
 | `RGW_EVAL` | off | `1` enables per-request evaluation arms |
 | `RGW_DETERMINISTIC` | off | `1` enables deterministic walker execution |
@@ -160,6 +162,31 @@ The learning receipt is committed before reflection, while self-state retains it
 
 Dream/critic booleans accept `true`/`false` or `1`/`0`; invalid values stop startup. Spend limits are estimates within one process, not distributed hard quotas.
 
+## Latent predictor (observe-only)
+
+`RGW_JEPA_MODE=observe` enables a small next-embedding predictor in `src/predictor.rs`. It is pure Rust with no additional crates, runs on the CPU, and makes no LLM calls. It never changes a walk, a motor decision, a dispatch or affect: this build has no mode that does. With the default `off`, nothing is fitted, queried, written or recorded.
+
+**Encoder.** Existing memory embeddings are centred and reduced to 32 dimensions by a PCA projection fitted once per namespace and then frozen, so stored latents stay comparable across restarts. It is refitted only when it is missing, malformed, of another width, or when the graph has doubled since it was fitted.
+
+**Predictor ladder.** At startup, in the background, every `(source, edge_type, target)` in `memory_edges` becomes a training triple in both directions. Three rungs are compared: copy (cosine nearest neighbour, the control), one translation vector per directed edge type, and ridge regression on state and edge type.
+
+**Self-gate.** Each edge is held out in turn and its target is ranked among all nodes. The better of translation and ridge is used only if its mean reciprocal rank beats the cosine baseline by at least 10 % and by more than three standard errors, on at least 20 ranking queries and 8 nodes. Otherwise the model reports no skill and stays a no-op: predictions equal their input, no rollout is computed, and only the cosine control is reported. Expect this outcome on small graphs and on graphs whose edges mostly join similar nodes.
+
+**Decision snapshots.** When the diverger dispatches a motor command, the predictor records the latent state of the walk (a recency-weighted centroid of its last eight distinct nodes), the two states before it, affect, the goal vector, and what it expects next. Until 20 outcomes have been encoded the expectation is persistence (next = current); after that it is the shrunk mean change observed for that action. An active model also records a three-step, beam-three shadow rollout. Only commands that were actually delivered can become learning samples: dropped, shadowed, failed and rejected commands are excluded, as is a proposal approved more than 15 minutes after its snapshot.
+
+**Residuals.** After a verified outcome has been durably stored by the existing callback path, its text is embedded on a blocking thread and compared with the expectation. The snapshot keeps the L2 prediction error, the same error for the persistence baseline, and a robustly calibrated surprise value that is recorded but not applied. A repeated or corrected callback replaces the earlier evidence. `success: null` stays unscored. An outcome that cannot be embedded is recorded without a residual.
+
+**Storage.** In `observe` mode RGW creates two tables of its own if they are missing, `rgw_world_transitions` and `rgw_world_models`, keyed by `RGW_JEPA_PERSONA_KEY`. This is the one place where RGW issues DDL; it is idempotent, touches no host table, and `rgw_episodes` remains the authoritative outcome record. If the tables cannot be created the predictor keeps its ledger in memory (2,048 snapshots). Writes go through one background task with a 750 ms budget; a failed write increments a counter and changes nothing else. Namespaces never share models, projections or histories.
+
+**Diagnostics.** `GET /diverger` gains a `jepa` object: mode, the model rung in use, `skill` (`baseline_mrr`, `predictor_mrr`, `translation_mrr`, `ridge_mrr`, the per-query gain and its standard error, `skilled`, `reason`), walk surprise beside the cosine control, snapshot counts by status, and residuals (`mean_prediction_error`, `mean_baseline_error`, `skill_vs_persistence`, the ten most recent). With the predictor off it is `{"mode":"off"}`.
+
+**Limits.** The model is fitted at startup only and sees at most 8,192 nodes and 65,536 edges. Surprise along edges the model was fitted on shrinks towards zero by construction, so it must not be used as a reward. The shadow rollout scores trajectories by goal alignment only and is not a plan.
+
+```sh
+cargo run --release --example predictor_bench     # fit time, 1-step and 3-step latency
+cargo test --lib predictor -- --nocapture         # unit tests, including the microbenchmark line
+```
+
 ## Admission control
 
 Concurrency saturation returns **503 JSON** with `Retry-After: 1`, without waiting for a slot. A benchmark occupies both a benchmark slot and a walk slot. Permits cover the full handler, including downstream calls; disconnecting does not release a slot while admitted work is still running. Background dream/diverger activity retains its existing controls; these HTTP caps do not constitute a global background-work budget.
@@ -178,7 +205,7 @@ The new configuration values are positive integers, read once at startup; zero, 
 
 ## Schema contract and tests
 
-Host database migrations remain authoritative. RGW does not migrate production databases. `RGW_SCHEMA_CONTRACT = "julian-rgw-1"` identifies the subset checked by readiness, not a full host migration revision.
+Host database migrations remain authoritative. RGW does not migrate host tables. The only DDL it issues is the optional predictor sidecar (`RGW_JEPA_MODE=observe`, see "Latent predictor"), which is not part of the readiness contract. `RGW_SCHEMA_CONTRACT = "julian-rgw-1"` identifies the subset checked by readiness, not a full host migration revision.
 
 Required tables are `memory_vectors` (including `document` and `embedding vector(768)`), `memory_edges`, `runtime_settings` (`value TEXT`, `description`, `category`), and `rgw_episodes`. `tests/schema.sql` mirrors the required baseline and episode schema, including NOT NULL columns and cascading edge foreign keys. ORM-only defaults are deliberately absent. Optional knowledge grounding reads `knowledge_vectors`.
 

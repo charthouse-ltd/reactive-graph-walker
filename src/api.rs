@@ -104,8 +104,16 @@ pub async fn serve(
     let tension_engine = crate::tension::install(crate::tension::TensionMode::from_env_value(
         std::env::var("RGW_TENSION_MODE").ok().as_deref(),
     ));
+    // Latent next-embedding predictor. Default off: nothing is fitted, queried or
+    // written. `observe` fits in the background and records; it changes no decision.
+    let jepa_mode = crate::predictor::JepaMode::from_env_value(std::env::var("RGW_JEPA_MODE").ok().as_deref());
+    let jepa_key = std::env::var("RGW_JEPA_PERSONA_KEY").ok().filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    if let Some(jepa) = crate::predictor::install(jepa_mode, &jepa_key) {
+        db::start_predictor(pool.clone(), jepa);
+    }
     tracing::info!(motor_mode = motor_gate.mode().as_str(), tension_mode = ?crate::tension::mode(),
-        seed_mode = ?crate::seeding::seed_mode(), "Effective graph and motor modes");
+        seed_mode = ?crate::seeding::seed_mode(), jepa_mode = jepa_mode.as_str(), "Effective graph and motor modes");
     if crate::motor::missing_send_credential(motor_gate.mode(),
         std::env::var("RGW_JULIAN_BEARER").ok().as_deref(), std::env::var("RGW_JULIAN_KEY").ok().as_deref()) {
         tracing::warn!(motor_mode = motor_gate.mode().as_str(),
@@ -1005,6 +1013,7 @@ async fn diverger_stats(
     };
     Json(serde_json::json!({
         "tension": tension,
+        "jepa": crate::predictor::diagnostics(),
         "status": if stats.alive { "alive" } else { "stopped" },
         "active_nodes": stats.active_nodes,
         "total_energy": stats.total_energy,

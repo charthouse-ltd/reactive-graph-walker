@@ -32,6 +32,7 @@ mod api;
 mod admission;
 mod tension;
 mod seeding;
+mod predictor;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;

@@ -424,6 +424,8 @@ impl MotorGate {
         p.decided_at = Some(now);
         p.note = note;
         self.counters.rejected.fetch_add(1, Ordering::Relaxed);
+        // Latent predictor (observe-only): a rejected proposal is never a learning sample.
+        crate::predictor::on_rejected(p.correlation_id);
         Ok(p.clone())
     }
 
@@ -1040,6 +1042,9 @@ impl MotorGate {
             action: cmd.action.clone(), domain: cmd.domain.clone(), target: target.to_string(),
         }));
         while origins.len() > PROPOSAL_CAP { origins.pop_front(); }
+        drop(origins);
+        // Latent predictor (observe-only): an approved proposal's snapshot is now executed.
+        crate::predictor::on_sent(cmd.correlation_id);
     }
 
     fn origin(&self, id: uuid::Uuid) -> Option<MotorOrigin> {
@@ -1181,6 +1186,9 @@ impl MotorGate {
             _ => {}
         }
         persisted.map_err(|e| OutcomeError::Storage(e.into()))??;
+        // Latent predictor (observe-only): resolve the decision snapshot against this
+        // verified, durably stored outcome. Returns at once; encoding runs elsewhere.
+        crate::predictor::on_outcome(&record.callback);
         self.retain_outcome(record);
         Ok(())
     }

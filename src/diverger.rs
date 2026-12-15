@@ -551,6 +551,9 @@ impl Diverger {
                     let sm_walk = self_model.clone();
                     let julian_url = julian_url_outer.clone();
                     let audience_id_for_walk = active_audience_id.clone();
+                    // Decision context for the latent predictor (observe-only; unused when off).
+                    let jepa_affect = [emo.valence, emo.arousal, emo.energy];
+                    let jepa_goal = goal_domain.clone();
                         let kd = knowledge_domains.clone();
                         let stim_meta = stim.clone();
                         let feedback_tx = feedback_tx_outer.clone();
@@ -687,6 +690,8 @@ impl Diverger {
                             let surprises = result.surprises;
                             let domains = result.domains_visited.clone();
                             crate::metrics::record_cascade_depth(hops as u32);
+                            // Per-hop latent surprise, beside the walk's own novelty. Diagnostics only.
+                            crate::predictor::on_walk(&result.path);
 
                             tracing::debug!(
                                 "[diverger] Spontaneous walk from node {}: {} hops, {} surprises, domains: {:?}",
@@ -729,7 +734,11 @@ impl Diverger {
                                         params: None,
                                         audience_id: audience_id_for_walk.clone(),
                                     };
-                                    crate::motor::gate().dispatch("diverger", &julian_url, cmd).await;
+                                    // Snapshot what is expected before acting, then record how
+                                    // dispatch went. The command and its dispatch are unchanged.
+                                    let jepa = crate::predictor::capture(&cmd, &result.path, jepa_affect, jepa_goal.as_deref());
+                                    let dispatched = crate::motor::gate().dispatch("diverger", &julian_url, cmd).await;
+                                    crate::predictor::on_dispatch(jepa, &dispatched);
                                 }
                             }
                         }
