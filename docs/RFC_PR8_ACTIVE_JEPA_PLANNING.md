@@ -37,4 +37,4 @@ However, in PR 1–7, `RGW_JEPA_MODE` only supports `off` and `observe`. JEPA lo
 ## Verification & Release Gates (`$0.00` CI)
 1. `cargo test --locked --lib --test predictor_wiring` passes `100%` with `0` new crates (`Cargo.toml` / `Cargo.lock` untouched).
 2. Real-graph benchmark (`jepa_real_graph_bench --snapshot <snapshot.json>`) maintains or beats PR 7 (`MRR >= 0.1143`, `paired_z >= 3.0`, `effective_rank >= 4.0`, `3-step beam-3 p95 < 2.5 ms`).
-3. Live local integration test against `127.0.0.1:55433/julian_local` and `http://127.0.0.1:11436/predictor/plan` proves deterministic, bounded multi-step trajectories with zero side effects and fail-closed fallback when `skilled == false`.
+3. Live local integration test against `localhost:5432/rgw_test` and `http://localhost:8080/predictor/plan` proves deterministic, bounded multi-step trajectories with zero side effects and fail-closed fallback when `skilled == false`.
