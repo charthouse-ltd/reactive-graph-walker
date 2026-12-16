@@ -581,6 +581,12 @@ async fn walk(
                 .chain(output.context_chains.iter().flatten()).copied().collect();
             traces.register(eligibility_trace_id, session, &residues,
                 &model.refractory_nodes(crate::core::now()), &surfaced);
+            // Latent predictor: the backend acts on `recommended_action` under this
+            // trace, so its first outcome (`POST /outcomes`) resolves the snapshot.
+            let emotion = model.emotional_state();
+            crate::predictor::on_walk_dispatch(eligibility_trace_id, &output.recommended_action,
+                &output.primary_domain, &walk_state_path(&output, &walker_results),
+                [emotion.valence, emotion.arousal, emotion.energy]);
         } else {
             traces.register_noop(eligibility_trace_id);
         }
@@ -624,6 +630,16 @@ async fn walk(
     }
 
     Ok(Json(WalkResponse { output, eligibility_trace_id }))
+}
+
+/// The nodes whose latent centroid is the decision state of a walk: the
+/// ranked nodes, strongest last (the encoder weighs the last node most), or
+/// the longest walker path when nothing was ranked.
+fn walk_state_path(output: &WalkOutput, results: &[crate::graph::WalkerResult]) -> Vec<i32> {
+    if output.ranked_nodes.is_empty() {
+        return results.iter().max_by_key(|r| r.path.len()).map(|r| r.path.clone()).unwrap_or_default();
+    }
+    output.ranked_nodes.iter().rev().map(|&(id, _)| id).collect()
 }
 
 pub(crate) async fn visible_dream_residues(
@@ -3178,7 +3194,7 @@ mod tests {
             ("GET", "/v1/models", Scope::Read), ("GET", "/motor/proposals", Scope::Read),
             ("POST", "/ingest/signal", Scope::Ingest), ("POST", "/diverger/notify", Scope::Ingest),
             ("POST", "/tom/record", Scope::Ingest), ("POST", "/outcomes", Scope::Ingest),
-            ("POST", "/diverger/outcome", Scope::Ingest),
+            ("POST", "/outcomes/pin", Scope::Ingest), ("POST", "/diverger/outcome", Scope::Ingest),
             ("POST", "/motor/proposals/1/approve", Scope::Approve),
             ("POST", "/motor/proposals/1/reject", Scope::Approve),
             ("POST", "/walk", Scope::Admin), ("POST", "/prune", Scope::Admin),
@@ -5111,7 +5127,7 @@ mod scope_tests {
             ingest: Some("test-ingest-key".into()), approve: Some("test-approve-key".into()) };
         let routes = [("GET", "/self", Scope::Read), ("POST", "/benchmark", Scope::Admin),
             ("POST", "/ingest/signal", Scope::Ingest), ("POST", "/outcomes", Scope::Ingest),
-            ("POST", "/diverger/outcome", Scope::Ingest), ("POST", "/tom/record", Scope::Ingest),
+            ("POST", "/outcomes/pin", Scope::Ingest), ("POST", "/diverger/outcome", Scope::Ingest), ("POST", "/tom/record", Scope::Ingest),
             ("POST", "/motor/proposals/1/approve", Scope::Approve),
             ("POST", "/motor/proposals/1/reject", Scope::Approve),
             ("POST", "/self/mode", Scope::Admin), ("POST", "/walk", Scope::Admin)];
@@ -5175,7 +5191,7 @@ fn route_scope(method: &str, path: &str) -> Scope {
     } else if (matches!(method, "GET" | "HEAD") && path != "/benchmark") || (method == "POST" && path == "/predictor/plan") {
         Scope::Read
     } else if method == "POST" && matches!(path,
-        "/ingest/signal" | "/diverger/notify" | "/diverger/outcome" | "/outcomes" | "/tom/record") {
+        "/ingest/signal" | "/diverger/notify" | "/diverger/outcome" | "/outcomes" | "/outcomes/pin" | "/tom/record") {
         Scope::Ingest
     } else { Scope::Admin }
 }
@@ -5270,6 +5286,68 @@ mod outcome_tests {
         }
         assert_eq!(gate.snapshot()["outcomes"].as_array().unwrap().len(), 0);
     }
+
+    fn register(state: &AppState, id: uuid::Uuid) {
+        let session = crate::branching::Session {
+            pool_generation: 0, trails: Vec::new(), collective: crate::graph::WalkerCollective::new() };
+        let empty = std::collections::HashSet::new();
+        state.motor_gate.eligibility.lock().unwrap().register(id, &session, &[], &empty, &empty);
+    }
+
+    fn walk_outcome(id: uuid::Uuid, kind: Option<crate::consolidation::ErrorKind>, offending: Vec<i32>) -> OutcomeRequest {
+        OutcomeRequest { correlation_id: None, trace_id: Some(id), outcome: "beats: b1 0.94".into(), lesson: None,
+            success: Some(kind.is_none()), error_kind: kind, offending_node_ids: offending }
+    }
+
+    #[tokio::test]
+    async fn pin_keeps_a_published_trace_for_late_outcomes() {
+        use crate::consolidation::{ErrorKind, PINNED_TRACE_TTL};
+        let state = super::failure_status_tests::state().await;
+        let pin = |id| outcome_pin_endpoint(State(state.clone()), Json(PinRequest { trace_id: id }));
+        let (status, body) = pin(uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body.0["error"], "eligibility trace is missing or expired");
+        assert_eq!(pin(uuid::Uuid::nil()).await.0, StatusCode::BAD_REQUEST);
+        assert!(serde_json::from_value::<PinRequest>(serde_json::json!({"trace_id":"invalid"})).is_err());
+
+        let (pinned, unpinned) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        register(&state, pinned);
+        register(&state, unpinned);
+        let (status, body) = pin(pinned).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.0, serde_json::json!({"pinned": true, "trace_id": pinned, "ttl_seconds": 604800}));
+        // Three days later the unpinned trace is gone; the pinned one still
+        // takes a late, non-penalty outcome.
+        state.motor_gate.eligibility.lock().unwrap().elapse(std::time::Duration::from_secs(3 * 24 * 60 * 60));
+        let late = outcome_endpoint(State(state.clone()), Json(walk_outcome(pinned, Some(ErrorKind::AudienceFlat), vec![]))).await;
+        assert_eq!(late.0, StatusCode::ACCEPTED);
+        assert_eq!(late.1.0["correlation_id"], serde_json::json!(pinned));
+        let expired = outcome_endpoint(State(state.clone()), Json(walk_outcome(unpinned, None, vec![]))).await;
+        assert_ne!(expired.0, StatusCode::ACCEPTED);
+        assert_eq!(pin(unpinned).await.0, StatusCode::NOT_FOUND);
+        state.motor_gate.eligibility.lock().unwrap().elapse(PINNED_TRACE_TTL);
+        assert_eq!(pin(pinned).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn walk_state_path_puts_the_strongest_ranked_node_last() {
+        let mut output = crate::walker::empty_output();
+        assert!(walk_state_path(&output, &[]).is_empty());
+        output.ranked_nodes = vec![(7, 0.6), (3, 0.3), (9, 0.1)];
+        assert_eq!(walk_state_path(&output, &[]), vec![9, 3, 7]);
+    }
+
+    #[tokio::test]
+    async fn audience_flat_rejects_offending_nodes() {
+        use crate::consolidation::ErrorKind;
+        let state = super::failure_status_tests::state().await;
+        let id = uuid::Uuid::new_v4();
+        register(&state, id);
+        let req = walk_outcome(id, Some(ErrorKind::AudienceFlat), vec![7]);
+        assert_eq!(outcome_endpoint(State(state.clone()), Json(req)).await.0, StatusCode::BAD_REQUEST);
+        let req = walk_outcome(id, Some(ErrorKind::AudienceFlat), vec![]);
+        assert_eq!(outcome_endpoint(State(state.clone()), Json(req)).await.0, StatusCode::ACCEPTED);
+    }
 }
 
 #[derive(Deserialize)]
@@ -5315,6 +5393,9 @@ async fn outcome_endpoint(
         if success && (req.error_kind.is_some() || !req.offending_node_ids.is_empty()) {
             return bad("error_kind and offending_node_ids apply to failed walk outcomes");
         }
+        if req.error_kind.is_some_and(|kind| !kind.penalizes()) && !req.offending_node_ids.is_empty() {
+            return bad("offending_node_ids do not apply to non-penalty outcomes");
+        }
         let outcome = if req.outcome.trim().is_empty() {
             if success { "Verified wake outcome".into() } else { "Rejected wake outcome".into() }
         } else { req.outcome };
@@ -5349,6 +5430,41 @@ async fn outcome_endpoint(
             }
         }
         Err(crate::motor::OutcomeError::Storage(_)) => unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
+struct PinRequest {
+    trace_id: uuid::Uuid,
+}
+
+/// Keep the eligibility trace of a published post or video for late platform
+/// outcomes (retention, for example) for 7 days instead of 2 hours.
+async fn outcome_pin_endpoint(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PinRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if req.trace_id.is_nil() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"a non-nil trace_id is required"})));
+    }
+    if !state.motor_gate.eligibility.lock().unwrap_or_else(|e| e.into_inner()).pin(req.trace_id) {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"eligibility trace is missing or expired"})));
+    }
+    (StatusCode::OK, Json(serde_json::json!(PinResponse::new(req.trace_id))))
+}
+
+#[derive(Serialize)]
+struct PinResponse {
+    pinned: bool,
+    trace_id: uuid::Uuid,
+    ttl_seconds: u64,
+}
+
+impl PinResponse {
+    fn new(trace_id: uuid::Uuid) -> Self {
+        Self { pinned: true, trace_id, ttl_seconds: crate::consolidation::PINNED_TRACE_TTL.as_secs() }
     }
 }
 
@@ -5507,6 +5623,7 @@ fn app_router_with_persistence(state: Arc<AppState>, persistence: SelfModelPersi
         .route("/ingest/signal", post(ingest_signal_endpoint))
         .route("/tom/record", post(tom_record_endpoint))
         .route("/outcomes", post(outcome_endpoint))
+        .route("/outcomes/pin", post(outcome_pin_endpoint))
         .route("/diverger/outcome", post(outcome_endpoint))
         // OpenAI-compatible chat (triggers a walk + paid LLM expression)
         .route("/v1/chat/completions", post(openai::chat_completions))
@@ -5602,8 +5719,14 @@ mod contract {
             ("outcome_failure", json!({"trace_id":id,"success":false,"error_kind":"wrong_eta",
                 "offending_node_ids":[7],"outcome":"Incorrect arrival time"})),
             ("outcome_correlation", json!({"correlation_id":id,"outcome":"Arrived","lesson":"Check tides"})),
+            ("outcome_audience_flat", json!({"trace_id":id,"success":false,"error_kind":"audience_flat",
+                "outcome":"Engagement below the trailing median"})),
         ] {
             golden(name, &serde_json::from_value::<OutcomeRequest>(body).unwrap());
         }
+        golden("outcome_pin", &json!({
+            "request": serde_json::from_value::<PinRequest>(json!({"trace_id":id})).unwrap(),
+            "response": PinResponse::new(id),
+        }));
     }
 }

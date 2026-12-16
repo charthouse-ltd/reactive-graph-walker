@@ -192,7 +192,7 @@ impl Admission {
     fn acquire(&self, path: &str) -> Result<Vec<OwnedSemaphorePermit>, ()> {
         let class = match path {
             "/walk" | "/v1/chat/completions" | "/benchmark" | "/dream" => Some(&self.walks),
-            "/ingest/signal" | "/tools/execute" | "/stats" | "/recall" | "/tom/record" | "/outcomes" | "/diverger/outcome" => Some(&self.work),
+            "/ingest/signal" | "/tools/execute" | "/stats" | "/recall" | "/tom/record" | "/outcomes" | "/outcomes/pin" | "/diverger/outcome" => Some(&self.work),
             "/prune" | "/music/generate" | "/music/render" | "/expression/render" | "/speak" => Some(&self.maintenance),
             p if p.starts_with("/motor/proposals/") && p.ends_with("/approve") => Some(&self.work),
             _ => None,

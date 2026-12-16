@@ -1,0 +1,9 @@
+{
+  "correlation_id": null,
+  "trace_id": "12345678-1234-4234-8234-123456789abc",
+  "outcome": "Engagement below the trailing median",
+  "success": false,
+  "lesson": null,
+  "error_kind": "audience_flat",
+  "offending_node_ids": []
+}

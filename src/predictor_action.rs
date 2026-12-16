@@ -2,8 +2,11 @@
 //! the ledger. A correction invalidates the entire train/holdout snapshot.
 use super::*;
 
-const MIN_RESOLVED: usize = 64;
-const ACTIONS: [&str; 5] = ["journal", "search", "blog", "rest", "explore"];
+pub(super) const MIN_RESOLVED: usize = 64;
+/// Every motor action the head can condition on: the diverger's scout
+/// actions, and the social actions of backend-driven walks (`POST /walk`).
+/// An action outside this list is never a sample.
+pub(super) const ACTIONS: [&str; 7] = ["journal", "search", "blog", "rest", "explore", "express", "reply"];
 
 struct Sample {
     decision: f64,

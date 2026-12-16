@@ -1186,7 +1186,7 @@ impl MotorGate {
             return Ok(true);
         }
         let now = crate::core::now();
-        let feedback = trace.feedback(callback.success, callback.outcome, callback.error_kind, &callback.offending, now);
+        let feedback = trace.feedback(callback.success, callback.outcome.clone(), callback.error_kind, &callback.offending, now);
         let (pool, model) = (pool.clone(), model.clone());
         // A request timeout or disconnect can drop the join handle. Retain the
         // writer until both the receipt and its in-memory update are complete.
@@ -1197,6 +1197,11 @@ impl MotorGate {
             if inserted {
                 let mut model = model.lock().await;
                 trace.apply(feedback, &mut model, crate::core::now());
+                drop(model);
+                // Latent predictor: the first durably stored outcome of this
+                // walk resolves its snapshot (`POST /walk`). A replayed
+                // receipt is not inserted again, so it never counts twice.
+                crate::predictor::on_walk_outcome(&callback);
             }
             Ok(true)
         }).await.map_err(|error| OutcomeError::Storage(error.into()))?

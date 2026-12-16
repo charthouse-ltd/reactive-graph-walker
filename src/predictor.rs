@@ -1614,6 +1614,9 @@ pub struct Counters {
     pub outcomes_not_sent: u64,
     /// Stale callbacks dropped because a newer one for the same snapshot won.
     pub outcomes_superseded: u64,
+    /// Later outcomes for a walk trace that already resolved: the first one
+    /// is the only one a backend-driven walk ever learns from.
+    pub walk_outcomes_ignored: u64,
     /// Reconciled outcomes dropped because a live callback arrived after the
     /// authoritative record had been read: the live one is the newer truth.
     pub reconciliations_superseded: u64,
@@ -2411,6 +2414,30 @@ impl Engine {
         Ok(revision)
     }
 
+    /// Issue revision 1, and only revision 1: `None` for an unknown or
+    /// unexecuted snapshot, and for one that has been resolved (or is being
+    /// resolved) already. Check and issue happen under one lock.
+    fn issue_first(&self, correlation_id: uuid::Uuid) -> Option<i64> {
+        if self.mode == JepaMode::Off {
+            return None;
+        }
+        let mut st = self.lock();
+        let Some(t) = st.entries.get(&correlation_id) else {
+            st.counters.outcomes_unmatched += 1;
+            return None;
+        };
+        if !is_executed(t.status) {
+            st.counters.outcomes_not_sent += 1;
+            return None;
+        }
+        if t.outcome_revision > 0 || st.issued.contains_key(&correlation_id) {
+            st.counters.walk_outcomes_ignored += 1;
+            return None;
+        }
+        st.issued.insert(correlation_id, 1);
+        Some(1)
+    }
+
     /// True while `revision` is still the latest one issued for this snapshot.
     fn is_current(&self, correlation_id: uuid::Uuid, revision: i64) -> bool {
         self.lock().issued.get(&correlation_id).copied() == Some(revision)
@@ -2553,6 +2580,51 @@ impl Engine {
     /// revision rule: it supersedes every older callback still being embedded.
     pub fn resolve_outcome(self: &Arc<Self>, correlation_id: uuid::Uuid, outcome: VerifiedOutcome) {
         let Ok(revision) = self.issue(correlation_id, None) else { return };
+        self.apply_outcome(correlation_id, revision, outcome);
+    }
+
+    /// A backend-driven walk (`POST /walk`) handed its recommended action to
+    /// the caller under `trace_id`: snapshot the decision and enter it as
+    /// executed, so the walk's outcome can resolve it. The snapshot lives in
+    /// the same bounded windows as every motor decision ([`LEDGER_CAP`]).
+    /// `None` when off, unfitted, or when the walk visited no known node.
+    pub fn record_walk_dispatch(
+        &self,
+        trace_id: uuid::Uuid,
+        action: &str,
+        domain: &str,
+        path: &[i32],
+        affect: Option<[f32; 3]>,
+    ) -> Option<Transition> {
+        let pending = self.capture(trace_id, action, domain, path, affect, None)?;
+        Some(self.finish(pending, Delivery::Sent))
+    }
+
+    /// Resolve the first verified outcome of a walk trace. Returns at once.
+    ///
+    /// Unlike motor callbacks, a walk outcome is never corrected: a repeated
+    /// outcome for the same trace changes nothing, as in the durable receipt
+    /// (`db::persist_wake_feedback`). A trace without a snapshot (unknown,
+    /// evicted, or never captured) is never fabricated. `error_kind` (for
+    /// example `audience_flat`) is kept with the outcome as its lesson, so it
+    /// is part of both the observation and the fingerprint. Returns whether
+    /// the outcome was taken.
+    pub fn record_walk_resolved(
+        self: &Arc<Self>,
+        trace_id: uuid::Uuid,
+        outcome: &str,
+        error_kind: Option<&str>,
+        success: bool,
+    ) -> bool {
+        let Some(revision) = self.issue_first(trace_id) else { return false };
+        let lesson = error_kind.map(|kind| format!("error_kind: {kind}"));
+        self.apply_outcome(trace_id, revision, VerifiedOutcome::new(outcome, lesson.as_deref(), Some(success)));
+        true
+    }
+
+    /// Apply an outcome that was issued `revision`: embedded off the caller's
+    /// path when a runtime is available, otherwise recorded without one.
+    fn apply_outcome(self: &Arc<Self>, correlation_id: uuid::Uuid, revision: i64, outcome: VerifiedOutcome) {
         let VerifiedOutcome { text, success, fingerprint } = outcome;
         let runtime = tokio::runtime::Handle::try_current().ok().filter(|_| !text.trim().is_empty());
         let Some(runtime) = runtime else {
@@ -2964,6 +3036,23 @@ pub fn on_outcome(callback: &crate::motor::MotorOutcome) {
     if let Some(e) = engine() {
         let outcome = VerifiedOutcome::new(&callback.outcome, callback.lesson.as_deref(), callback.success);
         e.resolve_outcome(callback.correlation_id, outcome);
+    }
+}
+
+/// `POST /walk`: a persistent walk returned `action` to the backend under its
+/// eligibility trace. Called only for traces that can take feedback.
+pub fn on_walk_dispatch(trace_id: uuid::Uuid, action: &str, domain: &str, path: &[i32], affect: [f32; 3]) {
+    if let Some(e) = engine() {
+        e.record_walk_dispatch(trace_id, action, domain, path, Some(affect));
+    }
+}
+
+/// `POST /outcomes`: the first outcome of a walk trace was durably stored.
+/// Returns immediately; a repeated outcome changes nothing.
+pub(crate) fn on_walk_outcome(callback: &crate::consolidation::WalkCallback) {
+    if let Some(e) = engine() {
+        let kind = callback.error_kind.map(crate::consolidation::ErrorKind::as_str);
+        e.record_walk_resolved(callback.id, &callback.outcome, kind, callback.success);
     }
 }
 

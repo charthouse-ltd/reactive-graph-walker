@@ -2495,3 +2495,137 @@ fn pr8_motor_requires_verified_temporal_skill_and_plan() {
     assert_eq!(late.diagnostics()["motor"]["action_mlp"]["train"], 0);
     assert_eq!(late.diagnostics()["motor"]["action_mlp"]["skilled"], false);
 }
+
+// ── Backend-driven walks: `POST /walk` → `POST /outcomes` ──
+
+/// An engine that embeds every outcome as a fixed known node.
+fn walk_engine(mode: JepaMode) -> (Arc<Engine>, Model) {
+    let (model, nodes) = structured();
+    let engine = Arc::new(Engine::new(mode, "walks"));
+    engine.publish(model.clone());
+    let observation = nodes[1].embedding.clone();
+    engine.set_embedder(Arc::new(move |_text: &str| Some(observation.clone())));
+    (engine, model)
+}
+
+fn action_mlp(engine: &Engine) -> serde_json::Value {
+    engine.diagnostics()["motor"]["action_mlp"].clone()
+}
+
+fn executed(engine: &Engine) -> u64 {
+    engine.diagnostics()["motor"]["evidence_window"]["executed"].as_u64().unwrap()
+}
+
+/// What `POST /walk` and the first `POST /outcomes` do for one trace.
+async fn walk_and_resolve(engine: &Arc<Engine>, k: usize, action: &str, error_kind: Option<&str>) -> Uuid {
+    let trace = Uuid::new_v4();
+    let sent = engine.record_walk_dispatch(trace, action, "alpha", &[a(k)], Some([0.1, 0.5, 0.9])).expect("captured");
+    assert_eq!(sent.status, TransitionStatus::Sent);
+    assert!(engine.record_walk_resolved(trace, "engagement 0.4", error_kind, error_kind.is_none()));
+    until(|| engine.transition(trace).unwrap().status == TransitionStatus::Ready).await;
+    trace
+}
+
+#[test]
+fn walk_actions_are_in_the_action_vocabulary() {
+    for name in ["journal", "search", "blog", "rest", "explore", "express", "reply"] {
+        assert!(action::ACTIONS.contains(&name), "{name}");
+    }
+    assert_eq!(action::ACTIONS.len(), 7);
+    assert_eq!(action::MIN_RESOLVED, 64);
+}
+
+#[tokio::test]
+async fn walk_outcomes_enter_the_executed_window_and_feed_the_action_head() {
+    let (engine, _) = walk_engine(JepaMode::Observe);
+    for (k, action) in ["explore", "express", "reply", "blog"].into_iter().enumerate() {
+        let (window, n) = (executed(&engine), action_mlp(&engine)["n"].as_u64().unwrap());
+        let trace = walk_and_resolve(&engine, k, action, None).await;
+        let t = engine.transition(trace).unwrap();
+        assert_eq!((t.action.as_str(), t.success, t.outcome_revision), (action, Some(true), 1));
+        assert!(t.outcome_fingerprint.as_deref().is_some_and(|f| !f.is_empty()));
+        assert_eq!(executed(&engine), window + 1, "{action}");
+        assert_eq!(action_mlp(&engine)["n"].as_u64().unwrap(), n + 1, "{action}");
+    }
+    // An action outside the vocabulary is recorded but never a head sample.
+    let n = action_mlp(&engine)["n"].clone();
+    walk_and_resolve(&engine, 4, "nothing", None).await;
+    assert_eq!(executed(&engine), 5);
+    assert_eq!(action_mlp(&engine)["n"], n);
+}
+
+#[tokio::test]
+async fn a_walk_trace_resolves_once_and_unknown_traces_fabricate_nothing() {
+    let (engine, _) = walk_engine(JepaMode::Observe);
+    let trace = walk_and_resolve(&engine, 0, "reply", None).await;
+    let before = (engine.transition(trace).unwrap(), action_mlp(&engine), executed(&engine));
+    // A duplicate, and a contradicting one: neither replaces the first.
+    assert!(!engine.record_walk_resolved(trace, "engagement 0.4", None, true));
+    assert!(!engine.record_walk_resolved(trace, "flat", Some("audience_flat"), false));
+    let after = engine.transition(trace).unwrap();
+    assert_eq!((after.outcome_revision, after.success), (1, Some(true)));
+    assert_eq!(after.outcome_fingerprint, before.0.outcome_fingerprint);
+    assert_eq!((action_mlp(&engine), executed(&engine)), (before.1, before.2));
+    let counters = engine.counters();
+    assert_eq!((counters.outcomes_resolved, counters.outcomes_repeated, counters.walk_outcomes_ignored), (1, 0, 2));
+
+    // A duplicate while the first is still being embedded is refused too.
+    let (_, nodes) = structured();
+    let (embedder, gate, entered) = gated_embedder(vec![("original", nodes[1].embedding.clone())]);
+    engine.set_embedder(embedder);
+    let racing = Uuid::new_v4();
+    engine.record_walk_dispatch(racing, "express", "alpha", &[a(1)], None).unwrap();
+    assert!(engine.record_walk_resolved(racing, "original", None, true));
+    eventually("embedding entered", || entered.load(Ordering::SeqCst) == 1).await;
+    assert!(!engine.record_walk_resolved(racing, "second", None, false));
+    drop(gate);
+    until(|| engine.transition(racing).unwrap().status == TransitionStatus::Ready).await;
+    assert_eq!(engine.transition(racing).unwrap().success, Some(true));
+
+    // Unknown or expired traces, and walks that were never captured.
+    let entries = engine.diagnostics()["transitions"]["ledger"].clone();
+    assert!(!engine.record_walk_resolved(Uuid::new_v4(), "orphan", None, true));
+    assert_eq!(engine.diagnostics()["transitions"]["ledger"], entries);
+    assert!(engine.record_walk_dispatch(Uuid::new_v4(), "explore", "alpha", &[-1], None).is_none());
+    let off = Arc::new(Engine::new(JepaMode::Off, "walks"));
+    assert!(off.record_walk_dispatch(Uuid::new_v4(), "explore", "alpha", &[a(0)], None).is_none());
+    assert!(!off.record_walk_resolved(trace, "x", None, true));
+}
+
+#[tokio::test]
+async fn audience_flat_is_a_failed_sample_without_any_penalty() {
+    use crate::consolidation::{ErrorKind, TraceRing};
+    let (engine, _) = walk_engine(JepaMode::Observe);
+    let trace = walk_and_resolve(&engine, 0, "express", Some(ErrorKind::AudienceFlat.as_str())).await;
+    let t = engine.transition(trace).unwrap();
+    assert_eq!((t.success, t.status), (Some(false), TransitionStatus::Ready));
+    assert_eq!(t.outcome_fingerprint, Some(outcome_fingerprint("engagement 0.4", Some("error_kind: audience_flat"), Some(false))));
+    assert_eq!(action_mlp(&engine)["n"], 1);
+    // The same outcome on the critic side changes no edge, bias, affect or lesson.
+    let mut ring = TraceRing::default();
+    let session = crate::branching::Session {
+        pool_generation: 0, trails: Vec::new(), collective: crate::graph::WalkerCollective::new() };
+    ring.register(trace, &session, &[], &HashSet::new(), &HashSet::new());
+    let feedback = ring.get(trace).unwrap().feedback(false, "flat".into(), Some(ErrorKind::AudienceFlat), &[], 100.0);
+    assert!(!feedback.penalize && feedback.edge_ids.is_empty() && feedback.lesson.is_none());
+    let mut model = crate::core::SelfModel::new();
+    model.mode = crate::core::CognitiveMode::Autonomous;
+    let before = serde_json::to_value(&model).unwrap();
+    ring.get(trace).unwrap().apply(feedback, &mut model, 100.0);
+    assert_eq!(serde_json::to_value(&model).unwrap(), before);
+}
+
+#[tokio::test]
+async fn walk_evidence_below_min_resolved_keeps_the_motor_closed() {
+    let (engine, _) = walk_engine(JepaMode::Plan);
+    let actions = ["explore", "express", "reply", "blog"];
+    for i in 0..63 {
+        walk_and_resolve(&engine, i % CHAINS, actions[i % actions.len()], None).await;
+    }
+    let status = action_mlp(&engine);
+    assert_eq!(status["n"], 63);
+    assert_eq!((status["skilled"].clone(), status["train"].clone(), status["holdout"].clone()),
+        (serde_json::json!(false), serde_json::json!(0), serde_json::json!(0)), "{status}");
+    assert_eq!(engine.diagnostics()["motor"]["effective_mode"], "observe");
+    assert_eq!(engine.rank_motor(&["explore", "reply"], &[a(0)], "gamma"), None);
+}
