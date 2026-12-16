@@ -1542,6 +1542,24 @@ async fn predictor_plan_endpoint(
     predictor_preview(&state.pool, crate::predictor::engine(), req).await
 }
 
+fn predictor_status(mut status: serde_json::Value) -> Json<serde_json::Value> {
+    if status["mode"] == "off" { status["effective_mode"] = "off".into(); }
+    Json(status)
+}
+
+fn plan_response(
+    mode: crate::predictor::JepaMode, skilled: bool,
+    trajectories: Vec<crate::predictor::PlannedTrajectory>, reason: Option<&str>, latency_us: u128,
+) -> Json<serde_json::Value> {
+    let effective = mode.effective(skilled);
+    Json(serde_json::json!({
+            "mode": mode, "effective_mode": effective, "skilled": skilled,
+            "trajectories": trajectories, "reason": reason, "latency_us": latency_us,
+            "nearest_scope": "visible_start_goal_neighborhood",
+            "weights": crate::predictor::PLAN_WEIGHTS
+        }))
+}
+
 async fn predictor_preview(
     pool: &PgPool, engine: Option<Arc<crate::predictor::Engine>>, req: PredictorPlanRequest,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -1552,12 +1570,7 @@ async fn predictor_preview(
     let skilled = model.as_ref().is_some_and(|m| m.skill().skilled);
     let effective = mode.effective(skilled);
     let response = |trajectories: Vec<crate::predictor::PlannedTrajectory>, reason: Option<&str>| {
-        Json(serde_json::json!({
-            "mode": mode, "effective_mode": effective, "skilled": skilled,
-            "trajectories": trajectories, "reason": reason, "latency_us": now.elapsed().as_micros(),
-            "nearest_scope": "visible_start_goal_neighborhood",
-            "weights": crate::predictor::PLAN_WEIGHTS
-        }))
+        plan_response(mode, skilled, trajectories, reason, now.elapsed().as_micros())
     };
     if effective != JepaMode::Plan {
         return Ok(response(vec![], Some(if mode == JepaMode::Plan { "structural_model_unskilled" } else { "planning_disabled" })));
@@ -5260,6 +5273,7 @@ mod outcome_tests {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 struct OutcomeRequest {
     correlation_id: Option<uuid::Uuid>,
     trace_id: Option<uuid::Uuid>,
@@ -5446,9 +5460,7 @@ fn app_router_with_persistence(state: Arc<AppState>, persistence: SelfModelPersi
         .route("/metrics", get(metrics_endpoint))
         .route("/predictor/plan", post(predictor_plan_endpoint))
         .route("/predictor/status", get(|| async {
-            let mut status = crate::predictor::diagnostics();
-            if status["mode"] == "off" { status["effective_mode"] = "off".into(); }
-            Json(status)
+            predictor_status(crate::predictor::diagnostics())
         }))
         .route("/diverger", get(diverger_stats))
         .route("/learning", get(learning_stats))
@@ -5512,4 +5524,86 @@ fn app_router_with_persistence(state: Arc<AppState>, persistence: SelfModelPersi
         .layer(CorsLayer::new())
         .layer(middleware::from_fn(json_errors))
 
+}
+
+#[cfg(test)]
+mod contract {
+    use super::*;
+    use crate::predictor::{Energy, JepaMode, PlannedHop, PlannedTrajectory};
+    use serde_json::json;
+
+    fn golden(name: &str, value: &impl Serialize) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/contract");
+        let path = dir.join(format!("{name}.json"));
+        let mut bytes = serde_json::to_vec_pretty(value).unwrap();
+        bytes.push(b'\n');
+        if std::env::var("UPDATE_CONTRACT").as_deref() == Ok("1") {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "contract drift: {name}");
+    }
+
+    #[test]
+    fn golden_wire_payloads() {
+        let id = uuid::Uuid::from_u128(0x12345678_1234_4234_8234_123456789abc);
+        let mut w = crate::walker::empty_output();
+        w.recommended_action = "explore".into();
+        w.primary_domain = "travel".into();
+        w.domain_distribution.insert("travel".into(), 4);
+        w.agreement_score = 0.5;
+        w.domain_agreement_score = 0.75;
+        w.novelty_score = 0.25;
+        w.emotional_resonance = 0.125;
+        w.search_query = Some("Lisbon ferries".into());
+        w.expression_seeds = vec![json!({"id":7,"content":"Ferry landing"})];
+        w.novel_connections = 3;
+        w.consensus_nodes = vec![7, 9];
+        w.divergent_nodes = vec![11];
+        w.blind_spots = vec![13];
+        w.walker_count = 4;
+        w.total_hops = 20;
+        w.walk_ms = 12.5;
+        w.total_ms = 18.75;
+        w.hops_per_sec = 1600.0;
+        w.walker_context = "Lisbon ferry landing".into();
+        w.walk_id = id.simple().to_string();
+        w.walked = true;
+        w.seed_mode = "query".into();
+        w.ranked_nodes = vec![(7, 0.5)];
+        w.context_chains = vec![vec![7, 9]];
+        w.telemetry = crate::graph::WalkTelemetry {
+            path_overlap: 0.25, hub_visit_share: Some(0.5), branching_factor: 1.5,
+            duplicate_claims: 2, cache_miss_stops: 1,
+        };
+        w.derived_mood = "curious".into();
+        w.mood_valence = 0.25;
+        w.mood_arousal = 0.5;
+        w.rpe_momentum = -0.125;
+        w.affect_valence = 0.375;
+        w.affect_arousal = 0.625;
+        w.affect_energy = 0.875;
+        golden("walk", &WalkResponse { output: w, eligibility_trace_id: id });
+
+        let path = PlannedTrajectory {
+            hops: vec![PlannedHop {
+                relation: "supports".into(), node_id: 9, snippet: "Landing".into(),
+                uncertainty: 0.25, contradiction: true,
+            }],
+            energy: Energy {
+                goal_alignment: 0.75, mean_uncertainty: 0.25, novelty_bonus: 0.125,
+                contradiction_penalty: 0.25, total: 0.5,
+            },
+        };
+        golden("plan", &plan_response(JepaMode::Plan, true, vec![path], None, 42).0);
+        golden("predictor_status_off", &predictor_status(crate::predictor::diagnostics()).0);
+        for (name, body) in [
+            ("outcome_success", json!({"trace_id":id,"success":true,"outcome":"Published"})),
+            ("outcome_failure", json!({"trace_id":id,"success":false,"error_kind":"wrong_eta",
+                "offending_node_ids":[7],"outcome":"Incorrect arrival time"})),
+            ("outcome_correlation", json!({"correlation_id":id,"outcome":"Arrived","lesson":"Check tides"})),
+        ] {
+            golden(name, &serde_json::from_value::<OutcomeRequest>(body).unwrap());
+        }
+    }
 }

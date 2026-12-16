@@ -1,13 +1,13 @@
 # RFC: PR 8 — Active Multi-Step JEPA Planning & Action-Conditioned Reasoning
 
-**Branch:** `feat/rgw-jepa-pr8-planning` (worktree `/Users/from_hell/Github/rgw-jepa-pr8`, branched from PR 1–7 `842e996`)
+**Branch:** `feat/rgw-jepa-pr8-planning` (branched from PR 1–7 `842e996`)
 **Local Test Stack:**
-- Postgres 17 + `pgvector 0.8.7` mirror: `postgres://postgres@127.0.0.1:55433/julian_local` (`10,068` vectors, `20,399` edges, `1` world model; NVMe data dir `/Volumes/1tbNvme/rgw-local-dev/pgdata`)
-- Local RGW daemon: `http://127.0.0.1:11436` (key `local-dev-rgw-key`, `RGW_MOTOR_MODE=shadow`)
+- PostgreSQL 17 + `pgvector 0.8.7` test database (`~10,000` vectors, `~20,000` edges, `1` world model)
+- Local RGW daemon (`RGW_JEPA_MODE=plan`, `RGW_MOTOR_MODE=shadow`)
 
 ## Motivation
 
-PR 7 (`ed60c63`) proved that a pure-Rust, zero-new-crate `768 -> 128 -> 768` `FullSpaceResidualMlp` clears the strict Occam skill gate on Julian's live 10k-node graph (`skilled = true`, `MRR = 0.1144` vs `0.0817` raw-768 persistence, `+40.1%` lift, `paired_z = +3.03`, `effective_rank = 4.14`, `24 µs` 1-step inference, `1.21 ms` 3-step beam-3 rollout).
+PR 7 (`ed60c63`) proved that a pure-Rust, zero-new-crate `768 -> 128 -> 768` `FullSpaceResidualMlp` clears the strict Occam skill gate on a live 10k-node memory graph (`skilled = true`, `MRR = 0.1144` vs `0.0817` raw-768 persistence, `+40.1%` lift, `paired_z = +3.03`, `effective_rank = 4.14`, `24 µs` 1-step inference, `1.21 ms` 3-step beam-3 rollout).
 
 However, in PR 1–7, `RGW_JEPA_MODE` only supports `off` and `observe`. JEPA logs predictions and surprise without steering decisions, and training is limited to static graph edges (`analogous_to`, `happened_before`, `verified_bridge`). PR 8 turns JEPA from an observer into a bounded, verifiable **active planner and causal learner** — still pure Rust, zero new crates, zero LLM calls, and strictly gated behind explicit opt-in flags.
 
@@ -36,5 +36,5 @@ However, in PR 1–7, `RGW_JEPA_MODE` only supports `off` and `observe`. JEPA lo
 
 ## Verification & Release Gates (`$0.00` CI)
 1. `cargo test --locked --lib --test predictor_wiring` passes `100%` with `0` new crates (`Cargo.toml` / `Cargo.lock` untouched).
-2. Real-graph benchmark (`jepa_real_graph_bench --snapshot julian_real_graph_snapshot.json`) maintains or beats PR 7 (`MRR >= 0.1143`, `paired_z >= 3.0`, `effective_rank >= 4.0`, `3-step beam-3 p95 < 2.5 ms`).
+2. Real-graph benchmark (`jepa_real_graph_bench --snapshot <snapshot.json>`) maintains or beats PR 7 (`MRR >= 0.1143`, `paired_z >= 3.0`, `effective_rank >= 4.0`, `3-step beam-3 p95 < 2.5 ms`).
 3. Live local integration test against `127.0.0.1:55433/julian_local` and `http://127.0.0.1:11436/predictor/plan` proves deterministic, bounded multi-step trajectories with zero side effects and fail-closed fallback when `skilled == false`.

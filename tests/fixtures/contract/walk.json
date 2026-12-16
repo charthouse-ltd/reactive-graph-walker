@@ -1,0 +1,65 @@
+{
+  "recommended_action": "explore",
+  "primary_domain": "travel",
+  "domain_distribution": {
+    "travel": 4
+  },
+  "agreement_score": 0.5,
+  "domain_agreement_score": 0.75,
+  "novelty_score": 0.25,
+  "emotional_resonance": 0.125,
+  "search_query": "Lisbon ferries",
+  "expression_seeds": [
+    {
+      "content": "Ferry landing",
+      "id": 7
+    }
+  ],
+  "novel_connections": 3,
+  "consensus_nodes": [
+    7,
+    9
+  ],
+  "divergent_nodes": [
+    11
+  ],
+  "blind_spots": [
+    13
+  ],
+  "walker_count": 4,
+  "total_hops": 20,
+  "walk_ms": 12.5,
+  "total_ms": 18.75,
+  "hops_per_sec": 1600.0,
+  "walker_context": "Lisbon ferry landing",
+  "walk_id": "12345678123442348234123456789abc",
+  "walked": true,
+  "seed_mode": "query",
+  "ranked_nodes": [
+    [
+      7,
+      0.5
+    ]
+  ],
+  "context_chains": [
+    [
+      7,
+      9
+    ]
+  ],
+  "telemetry": {
+    "path_overlap": 0.25,
+    "hub_visit_share": 0.5,
+    "branching_factor": 1.5,
+    "duplicate_claims": 2,
+    "cache_miss_stops": 1
+  },
+  "derived_mood": "curious",
+  "mood_valence": 0.25,
+  "mood_arousal": 0.5,
+  "rpe_momentum": -0.125,
+  "affect_valence": 0.375,
+  "affect_arousal": 0.625,
+  "affect_energy": 0.875,
+  "eligibility_trace_id": "12345678-1234-4234-8234-123456789abc"
+}

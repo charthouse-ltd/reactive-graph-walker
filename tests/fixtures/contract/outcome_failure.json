@@ -1,0 +1,11 @@
+{
+  "correlation_id": null,
+  "trace_id": "12345678-1234-4234-8234-123456789abc",
+  "outcome": "Incorrect arrival time",
+  "success": false,
+  "lesson": null,
+  "error_kind": "wrong_eta",
+  "offending_node_ids": [
+    7
+  ]
+}

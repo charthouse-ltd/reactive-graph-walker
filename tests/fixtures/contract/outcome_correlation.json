@@ -1,0 +1,9 @@
+{
+  "correlation_id": "12345678-1234-4234-8234-123456789abc",
+  "trace_id": null,
+  "outcome": "Arrived",
+  "success": null,
+  "lesson": "Check tides",
+  "error_kind": null,
+  "offending_node_ids": []
+}
