@@ -13,7 +13,7 @@
 //! Run:
 //!   export RGW_BASE_URL=http://localhost:11435      # or your prod URL
 //!   export RGW_API_KEY=...                            # X-RGW-Key for protected routes
-//!   export DEEPSEEK_API_KEY=sk-...                    # the blind judge
+//!   export DEEPSEEK_API_KEY=your-key                    # the blind judge
 //!   export RGW_JUDGE_MODEL=deepseek-chat              # optional (default shown)
 //!   cargo run --release --example ab_eval -- ab_scenarios.json
 //!
@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
         .timeout(Duration::from_secs(120))
         .build()?;
 
-    let cost_before = fetch_cost(&client, &base_url).await;
+    let cost_before = fetch_cost(&client, &base_url, &token).await;
 
     // axis -> [full_wins, bypass_wins, ties]
     let mut tally: std::collections::HashMap<&str, [u32; 3]> = [
@@ -122,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
         rows.push(row);
     }
 
-    let cost_after = fetch_cost(&client, &base_url).await;
+    let cost_after = fetch_cost(&client, &base_url, &token).await;
     let n = rows.len().max(1) as f64;
 
     let summary = serde_json::json!({
@@ -225,8 +225,12 @@ async fn judge(
 }
 
 /// Read lifetime est_cost_usd from /metrics (0.0 if unavailable).
-async fn fetch_cost(client: &reqwest::Client, base_url: &str) -> f64 {
-    match client.get(format!("{base_url}/metrics")).send().await {
+async fn fetch_cost(client: &reqwest::Client, base_url: &str, token: &str) -> f64 {
+    let mut request = client.get(format!("{base_url}/metrics"));
+    if !token.is_empty() {
+        request = request.header("X-RGW-Key", token);
+    }
+    match request.send().await {
         Ok(r) => r.json::<Value>().await.ok().and_then(|v| v["est_cost_usd"].as_f64()).unwrap_or(0.0),
         Err(_) => 0.0,
     }

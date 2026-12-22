@@ -30,15 +30,29 @@ struct NodeEnergy {
     fatigue: f32,      // rises on fire, decays with rest; raises this node's threshold
 }
 
-/// Refuse new IDs at capacity; existing nodes can still receive energy.
+/// Make room for a new ID by dropping decayed entries, then the weakest one.
 fn bounded_energy(nodes: &mut HashMap<i32, NodeEnergy>, id: i32, now: f64,
-    initial: f32, max_nodes: usize) -> Option<&mut NodeEnergy> {
-    if id <= 0 || (!nodes.contains_key(&id) && nodes.len() >= max_nodes) {
+    initial: f32, max_nodes: usize, decay_rate: f32) -> Option<&mut NodeEnergy> {
+    if id <= 0 || max_nodes == 0 || !initial.is_finite() {
         crate::metrics::ADMISSION_ENERGY_REJECTED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    if !nodes.contains_key(&id) && nodes.len() >= max_nodes {
+        let decayed = |node: &NodeEnergy| {
+            node.energy - decay_rate * (now - node.last_update).max(0.0) as f32
+        };
+        nodes.retain(|_, node| decayed(node) > 0.001);
+        if nodes.len() >= max_nodes
+            && let Some(weakest) = nodes.iter().min_by(|a, b| {
+                decayed(a.1).total_cmp(&decayed(b.1)).then_with(|| a.0.cmp(b.0))
+            }).map(|(&id, _)| id)
+        {
+            nodes.remove(&weakest);
+            crate::metrics::ADMISSION_ENERGY_REJECTED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     Some(nodes.entry(id).or_insert(NodeEnergy {
-        energy: initial, last_fired: 0.0, last_update: now, fatigue: 0.0,
+        energy: initial.clamp(0.0, 10.0), last_fired: 0.0, last_update: now, fatigue: 0.0,
     }))
 }
 
@@ -134,6 +148,7 @@ pub struct Diverger {
 
     /// Execution backend URL (for motor commands)
     motor_url: String,
+    motor_gate: Arc<crate::motor::MotorGate>,
 
     /// Threshold/decay the reactor runs with, for `energy_view()`.
     config: DivergerConfig,
@@ -297,6 +312,12 @@ impl Diverger {
 
     pub fn with_energy_limit(pool: PgPool, self_model: std::sync::Arc<tokio::sync::Mutex<crate::core::SelfModel>>,
         motor_url: &str, max_energy_nodes: usize) -> Self {
+        Self::with_motor_gate(pool, self_model, motor_url, max_energy_nodes, crate::motor::shared_gate())
+    }
+
+    pub(crate) fn with_motor_gate(pool: PgPool,
+        self_model: Arc<tokio::sync::Mutex<crate::core::SelfModel>>,
+        motor_url: &str, max_energy_nodes: usize, motor_gate: Arc<crate::motor::MotorGate>) -> Self {
         // Bounded: a burst of edge changes must apply backpressure (drop + count),
         // not grow the heap without limit while the reactor awaits the DB.
         let (edge_tx, edge_rx) = mpsc::channel(EDGE_QUEUE_CAPACITY);
@@ -314,6 +335,7 @@ impl Diverger {
             cascades_total: Arc::new(AtomicU64::new(0)),
             edges_changed: Arc::new(AtomicU64::new(0)),
             motor_url: motor_url.to_string(),
+            motor_gate,
             config: config.clone(),
             vetoed_seeds: Arc::default(),
         };
@@ -353,7 +375,8 @@ impl Diverger {
         let edges_changed = self.edges_changed.clone();
         let motor_url_outer = self.motor_url.clone();
         let vetoed_seeds = self.vetoed_seeds.clone();
-        let feedback_tx_outer = self.edge_tx.clone();
+        let feedback_tx_outer = self.edge_tx.downgrade();
+        let motor_gate_outer = self.motor_gate.clone();
         let max_cascade_depth = config.max_cascade_depth;
 
         alive.store(true, Ordering::SeqCst);
@@ -434,13 +457,20 @@ impl Diverger {
                             "[diverger] edge stimulus #{} ({}) depth={} budget={:.2}",
                             change.edge_id, change.edge_type, stim.depth, stim.budget
                         );
-                        (
-                            vec![change.source_id, change.target_id],
-                            change.delta.abs() * config.propagation_strength,
-                        )
+                        if !change.delta.is_finite() {
+                            continue;
+                        }
+                        let mut ids = vec![change.source_id];
+                        if change.target_id > 0 && change.target_id != change.source_id {
+                            ids.push(change.target_id);
+                        }
+                        (ids, change.delta.clamp(-1.0, 1.0).abs() * config.propagation_strength)
                     }
                     StimulusKind::Tension(p) => (vec![p.target_node], p.energy),
                 };
+                if !energy_delta.is_finite() {
+                    continue;
+                }
                 let enforce_brakes = crate::tension::mode().enforces_brakes();
 
                 let mut nodes_to_fire: Vec<i32> = Vec::new();
@@ -458,7 +488,7 @@ impl Diverger {
                         .as_secs_f64();
 
                     for &nid in &node_ids {
-                        let Some(node) = bounded_energy(&mut nodes_lock, nid, now, 0.0, config.max_energy_nodes)
+                        let Some(node) = bounded_energy(&mut nodes_lock, nid, now, 0.0, config.max_energy_nodes, config.energy_decay_rate)
                             else { continue; };
 
                         // Apply energy decay since this node was last updated.
@@ -471,7 +501,7 @@ impl Diverger {
                         node.last_update = now;
 
                         // Add new energy from the stimulus
-                        node.energy += energy_delta;
+                        node.energy = (node.energy + energy_delta).clamp(0.0, 10.0);
 
                         // Threshold crossing. Fatigue raises the bar only when the
                         // tension mode enforces brakes; otherwise it is computed and
@@ -506,9 +536,9 @@ impl Diverger {
                             .as_secs_f64();
                         let mut nodes_lock = nodes.write().await;
                         for id in pulse_nodes {
-                            let Some(node) = bounded_energy(&mut nodes_lock, id, now, 0.0, config.max_energy_nodes)
+                            let Some(node) = bounded_energy(&mut nodes_lock, id, now, 0.0, config.max_energy_nodes, config.energy_decay_rate)
                                 else { continue; };
-                            node.energy += 0.08;
+                            node.energy = (node.energy + 0.08).min(10.0);
                             node.last_update = now;
                         }
                     }
@@ -563,7 +593,6 @@ impl Diverger {
                     };
 
                     let pool = pool.clone();
-                    let emo = emo.clone();
                     let walks_count = walks_fired.clone();
                     let cascade_count = cascades_total.clone();
                     let steps = config.walk_steps;
@@ -574,6 +603,7 @@ impl Diverger {
 
                     let sm_walk = self_model.clone();
                     let motor_url = motor_url_outer.clone();
+                    let motor_gate = motor_gate_outer.clone();
                     let audience_id_for_walk = active_audience_id.clone();
                         let kd = knowledge_domains.clone();
                         let stim_meta = stim.clone();
@@ -597,9 +627,11 @@ impl Diverger {
                         let cache_walk = cache.clone();
                         let sm_blocking = sm_walk.clone();
                         let walk_out = tokio::task::spawn_blocking(move || {
-                            let base = sm_blocking.blocking_lock().clone();
+                            let mut base = sm_blocking.blocking_lock().clone();
+                            base.relax_affect(crate::core::now());
+                            let refractory = base.refractory_nodes(crate::core::now());
                             if base.mode != crate::core::CognitiveMode::Autonomous
-                                || base.refractory_nodes(crate::core::now()).contains(&node_id)
+                                || refractory.contains(&node_id)
                                 || vetoed.lock().unwrap_or_else(|error| error.into_inner())
                                     .get(&node_id).is_some_and(|expiry| *expiry > std::time::Instant::now())
                             {
@@ -609,11 +641,11 @@ impl Diverger {
                             let collective = std::sync::Arc::new(std::sync::Mutex::new(
                                 crate::graph::WalkerCollective::new()
                             ));
-                            let result = crate::walker::walk_single(
+                            let result = crate::walker::walk_single_scoped(
                                 &cache_walk, node_id,
                                 WalkerBias::all()[node_id as usize % WalkerBias::all().len()],
-                                &emo, steps, &mut walked, &collective, None, &kd,
-                                None, None,
+                                steps, &mut walked, &collective, None, &kd,
+                                None, None, &refractory,
                             );
                             Some((result, base, walked))
                         })
@@ -624,7 +656,11 @@ impl Diverger {
                             // self-model (mood, noticings, attention, counters).
                             {
                                 let mut shared = sm_walk.lock().await;
+                                if shared.mode != crate::core::CognitiveMode::Autonomous {
+                                    return;
+                                }
                                 crate::walker::integrate_background_walk(&mut shared, &base, &walked);
+                                crate::walker::record_walk_end(&mut shared, std::iter::once(&result));
                             }
 
                             // Tension release after this spontaneous walk (spec §5.1):
@@ -673,7 +709,7 @@ impl Diverger {
                                                 depth,
                                                 budget,
                                             };
-                                            if feedback_tx.try_send(hop).is_err()
+                                            if feedback_tx.upgrade().is_none_or(|sender| sender.try_send(hop).is_err())
                                                 && let Some(e) = engine()
                                             {
                                                 // Hop lost: the chain ends here. Count the real cause,
@@ -710,60 +746,64 @@ impl Diverger {
                                 }
                             }
 
-                            let hops = result.path.len();
+                            let hops = result.hops();
                             let surprises = result.surprises;
-                            let domains = result.domains_visited.clone();
+                            let dead_ends = result.dead_ends;
+                            let domains = &result.domains_visited;
+                            let domain = domains.first().cloned().or_else(|| cache.get_domain(node_id))
+                                .unwrap_or_default();
+                            let novelty = surprises as f32 / hops.max(1) as f32;
                             crate::metrics::record_cascade_depth(hops as u32);
 
-                            tracing::debug!(
-                                "[diverger] Spontaneous walk from node {}: {} hops, {} surprises, domains: {:?}",
-                                node_id, hops, surprises, domains,
-                            );
-
-                            // ── MOTOR CORTEX: if walk produced actionable result, send a command ──
-                            // Only act on walks with enough substance (3+ hops, has domains)
-                            if hops >= 3 && !domains.is_empty() {
-                                let dead_ends = result.dead_ends;
-                                let action = if dead_ends >= 2 && !domains.is_empty() {
-                                    "search"  // Hit dead ends = knowledge gap → search
-                                } else if surprises >= 2 {
-                                    "explore"  // Cross-domain discovery
-                                } else if hops >= 4 && surprises == 0 {
-                                    "journal"  // Deep traversal, no surprise = reflection
-                                } else {
-                                    "nothing"
+                            let action = if dead_ends >= 1 && (hops == 0 || novelty < 0.1) {
+                                "search"
+                            } else if hops >= 3 && surprises >= 2 {
+                                "explore"
+                            } else if hops >= 4 && surprises == 0 {
+                                "journal"
+                            } else {
+                                "nothing"
+                            };
+                            if action != "nothing" && !domain.is_empty() {
+                                let mut output = crate::walker::empty_output();
+                                output.recommended_action = action.into();
+                                output.primary_domain = domain.clone();
+                                output.total_hops = hops;
+                                output.walker_count = 1;
+                                output.novelty_score = novelty;
+                                // A single scout supplies one vote for each observation it made.
+                                output.agreement_score = 1.0;
+                                output.domain_agreement_score = result.domain_counts.get(&domain)
+                                    .map_or(f32::from(hops == 0), |count| *count as f32 / hops.max(1) as f32);
+                                let validation = {
+                                    let mut shared = sm_walk.lock().await;
+                                    if shared.mode != crate::core::CognitiveMode::Autonomous {
+                                        return;
+                                    }
+                                    crate::metacog::metacognitive_loop(&output, &mut shared, 3)
                                 };
-
-                                let search_query = if action == "search" {
-                                    Some(format!("{} latest", domains.first().cloned().unwrap_or_default()))
-                                } else {
-                                    None
-                                };
-
-                                if action != "nothing" && !motor_url.is_empty() {
+                                if let Some(validated) = validation
+                                    && !motor_url.is_empty()
+                                    && sm_walk.lock().await.mode == crate::core::CognitiveMode::Autonomous
+                                {
+                                    let search_query = (validated.action == "search").then(|| format!("{domain} latest"));
                                     let cmd = crate::motor::MotorCommand {
-        correlation_id: uuid::Uuid::new_v4(),
-                                        action: action.to_string(),
-                                        domain: domains.first().cloned().unwrap_or_default(),
+                                        correlation_id: uuid::Uuid::new_v4(),
+                                        action: validated.action,
+                                        domain,
                                         walker_context: format!(
-                                            "Spontaneous thought: {} hops through {:?}, {} surprises, {} dead ends",
-                                            hops, domains, surprises, dead_ends
+                                            "Spontaneous thought: {hops} hops through {domains:?}, {surprises} surprises, {dead_ends} dead ends",
                                         ),
                                         expression_seeds: Vec::new(),
-                                        confidence: if surprises > 0 { 0.4 } else { 0.6 },
-                                        novelty: surprises as f32 / hops.max(1) as f32,
+                                        confidence: validated.confidence,
+                                        novelty,
                                         search_query,
                                         params: None,
-                                        audience_id: audience_id_for_walk.clone(),
+                                        audience_id: audience_id_for_walk,
                                     };
-                                    crate::motor::gate().dispatch("diverger", &motor_url, cmd).await;
+                                    motor_gate.dispatch("diverger", &motor_url, cmd).await;
                                 }
                             }
-                        }
-
-                        // Persist edge strengthening accumulated during the walk.
-                        if let Err(e) = cache.flush().await {
-                            tracing::warn!("[diverger] edge flush failed (deltas re-queued): {}", e);
                         }
 
                         drop(permit);  // Release semaphore
@@ -779,8 +819,8 @@ impl Diverger {
     /// Notify the Diverger that an edge was changed.
     /// This is the ONLY input the Diverger needs.
     /// Call this from: walker traversal, unconscious tax, memory storage, outcome learning.
-    pub fn notify_edge_change(&self, change: EdgeChange) {
-        self.notify_stimulus(Stimulus::external_edge(change));
+    pub fn notify_edge_change(&self, change: EdgeChange) -> bool {
+        self.notify_stimulus(Stimulus::external_edge(change))
     }
 
     /// Clone of the inbox sender, for the tension engine to emit pulses into.
@@ -798,14 +838,16 @@ impl Diverger {
         }
     }
 
-    /// Queue any stimulus (edge change, tension pulse, or feedback hop).
-    pub fn notify_stimulus(&self, s: Stimulus) {
-        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.edge_tx.try_send(s) {
+    /// Return whether the inbox accepted the stimulus.
+    pub fn notify_stimulus(&self, s: Stimulus) -> bool {
+        if self.edge_tx.try_send(s).is_err() {
             let n = self.edges_dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n.is_multiple_of(1000) {
-                tracing::warn!("[diverger] edge queue full ({} capacity); dropped {} changes so far", EDGE_QUEUE_CAPACITY, n);
+                tracing::warn!("[diverger] inbox full or closed; dropped {} changes so far", n);
             }
+            return false;
         }
+        true
     }
 
     /// Get current statistics
@@ -841,7 +883,7 @@ impl Diverger {
             .as_secs_f64();
         let mut nodes = self.nodes.write().await;
         for id in node_ids {
-            bounded_energy(&mut nodes, id, now, initial_energy, self.config.max_energy_nodes);
+            bounded_energy(&mut nodes, id, now, initial_energy, self.config.max_energy_nodes, self.config.energy_decay_rate);
         }
         tracing::info!("[diverger] Seeded {} nodes with {:.2} energy", nodes.len(), initial_energy);
     }
@@ -850,17 +892,15 @@ impl Diverger {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn energy_map_rejects_new_ids_at_capacity_but_updates_existing_nodes() {
+    fn energy_map_evicts_decayed_or_weakest_nodes_at_capacity() {
         let mut nodes = std::collections::HashMap::new();
-        for id in -1..20 {
-            if let Some(node) = super::bounded_energy(&mut nodes, id, 1.0, 0.2, 2) { node.energy += 0.1; }
-        }
-        assert_eq!(nodes.len(), 2);
-        assert!(nodes.contains_key(&1) && nodes.contains_key(&2));
-        let node = super::bounded_energy(&mut nodes, 1, 2.0, 0.0, 2).unwrap();
-        node.energy += 0.5;
-        assert!((nodes[&1].energy - 0.8).abs() < 1e-6);
-        assert!(super::bounded_energy(&mut nodes, 99, 3.0, 0.0, 2).is_none());
+        super::bounded_energy(&mut nodes, 1, 1.0, 0.8, 2, 0.01).unwrap();
+        super::bounded_energy(&mut nodes, 2, 1.0, 0.2, 2, 0.01).unwrap();
+        super::bounded_energy(&mut nodes, 3, 10.0, 0.6, 2, 0.01).unwrap();
+        assert!(!nodes.contains_key(&2));
+        super::bounded_energy(&mut nodes, 4, 100.0, 12.0, 2, 0.01).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[&4].energy, 10.0);
     }
 
     #[tokio::test]

@@ -108,6 +108,9 @@ impl EdgeCache {
     }
 
     pub(crate) async fn load_lazy(&self, id: i32) -> Result<bool, sqlx::Error> {
+        if self.is_loaded(id) {
+            return Ok(true);
+        }
         let mut remaining = self.lazy_remaining.lock().await;
         if self.is_loaded(id) {
             return Ok(true);
@@ -176,19 +179,22 @@ impl EdgeCache {
     /// Add a newly created edge to the cache immediately
     /// (so subsequent walks see it).
     pub fn cache_new_edge(&self, edge: &MemoryEdge) {
-        // Add to source node's edge list
-        self.edges
-            .entry(edge.source_id)
-            .and_modify(|edges| edges.push(edge.clone()))
-            .or_insert_with(|| vec![edge.clone()]);
+        for id in [edge.source_id, edge.target_id] {
+            if self.is_loaded(id) {
+                let mut edges = self.edges.entry(id).or_default();
+                if let Some(existing) = edges.iter_mut().find(|existing| existing.id == edge.id) {
+                    *existing = edge.clone();
+                } else {
+                    edges.push(edge.clone());
+                }
+            }
+        }
+    }
 
-        // Also add to target node (edges are bidirectional for walkers)
-        let mut reversed = edge.clone();
-        std::mem::swap(&mut reversed.source_id, &mut reversed.target_id);
-        self.edges
-            .entry(edge.target_id)
-            .and_modify(|edges| edges.push(reversed.clone()))
-            .or_insert_with(|| vec![reversed]);
+    #[cfg(test)]
+    pub(crate) fn cache_test_node(&self, node: crate::db::GraphNode) {
+        self.loaded_nodes.insert(node.id, true);
+        self.nodes.insert(node.id, node);
     }
 
     /// Flush pending edge writes to the database.

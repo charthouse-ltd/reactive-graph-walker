@@ -1,5 +1,20 @@
 //! Database connection and queries for the unified graph model.
 
+pub fn format_vector(embedding: &[f32]) -> String {
+    use std::fmt::Write;
+
+    let mut result = String::with_capacity(embedding.len() * 12 + 2);
+    result.push('[');
+    for (index, value) in embedding.iter().enumerate() {
+        if index > 0 {
+            result.push(',');
+        }
+        let _ = write!(result, "{value}");
+    }
+    result.push(']');
+    result
+}
+
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 
 /// Graph statistics
@@ -73,6 +88,7 @@ pub async fn graph_stats(pool: &PgPool) -> Result<GraphStats, sqlx::Error> {
 
 pub(crate) struct GraphScope {
     pub excluded: Vec<String>,
+    pub exclude_trade_prefix: bool,
     pub personas: Option<Vec<String>>,
     pub excluded_personas: Vec<String>,
 }
@@ -82,6 +98,7 @@ impl GraphScope {
         let mut excluded = crate::walker::narrative_excluded_source_types();
         excluded.push("mistake_lesson".into());
         Self {
+            exclude_trade_prefix: excluded.iter().any(|source| source == "trade"),
             excluded,
             personas: std::env::var("RGW_ALLOWED_PERSONAS").ok().as_deref().and_then(persona_list),
             excluded_personas: std::env::var("RGW_EXCLUDED_PERSONAS").ok().as_deref()
@@ -89,13 +106,27 @@ impl GraphScope {
         }
     }
 
-    pub fn predicate(alias: &str, first: usize) -> String {
+    pub fn predicate(&self, alias: &str, first: usize) -> String {
         let second = first + 1;
         let third = first + 2;
         let persona = format!("COALESCE(lower(trim({alias}.persona)), '')");
+        let trade_filter = if self.exclude_trade_prefix {
+            format!(" AND COALESCE(lower(trim({alias}.source_type)), '') NOT LIKE 'trade%'")
+        } else {
+            String::new()
+        };
         format!("COALESCE(lower(trim({alias}.source_type)), '') <> ALL(${first}::text[]) \
                  AND (${second}::text[] IS NULL OR {persona} = '' OR {persona} = ANY(${second})) \
-                 AND {persona} <> ALL(${third}::text[])")
+                 AND {persona} <> ALL(${third}::text[]){trade_filter}")
+    }
+
+    pub fn for_documents(excluded: &[String]) -> Self {
+        let mut scope = Self::from_env();
+        scope.excluded = excluded.iter().map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty()).collect();
+        scope.exclude_trade_prefix = scope.excluded.iter().any(|source| source == "trade");
+        scope.excluded.push("mistake_lesson".into());
+        scope
     }
 }
 
@@ -107,9 +138,9 @@ fn persona_list(value: &str) -> Option<Vec<String>> {
 
 const EPISODIC_SOURCES: &[&str] = &[
     "travel", "autonomous", "manual", "tweet", "thread", "experience", "activity",
-    "record", "episode", "lived_episode",
+    "episode", "lived_episode",
 ];
-const REFERENCE_SOURCES: &[&str] = &["library", "reference", "ingestion", "article", "library_book"];
+const REFERENCE_SOURCES: &[&str] = &["library", "reference", "ingestion", "article", "library_book", "record"];
 const ASSOCIATIVE_SOURCES: &[&str] = &["dream_insight", "analogous_to", "analogy", "dream_residue"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,6 +152,8 @@ pub(crate) enum SourceClass {
     Other,
 }
 
+/// When narrative exclusions opt these sources in, records render as library reading
+/// notes and manual entries render as episodes.
 pub(crate) fn classify_source(source: &str) -> SourceClass {
     let source = source.trim().to_ascii_lowercase();
     match source.as_str() {
@@ -139,9 +172,21 @@ pub(crate) struct GraphNode {
     pub source_type: String,
     pub occurred_at: String,
     pub access_count: i32,
+    pub valence: f32,
+    pub arousal: f32,
 }
 
 impl GraphNode {
+    pub fn affect_weight(&self, now: chrono::DateTime<chrono::Utc>) -> f32 {
+        match classify_source(&self.source_type) {
+            SourceClass::Episodic if self.age_days(now).is_some_and(|age| (0..30).contains(&age)) => 1.0,
+            SourceClass::Episodic => 0.55,
+            SourceClass::Reference => 0.20,
+            SourceClass::Associative | SourceClass::Other => 0.15,
+            SourceClass::Mistake => 0.0,
+        }
+    }
+
     pub fn grounded(&self) -> bool {
         matches!(classify_source(&self.source_type), SourceClass::Episodic | SourceClass::Reference)
     }
@@ -160,8 +205,10 @@ fn parse_occurrence(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let value = original.replace('T', " ");
     chrono::DateTime::parse_from_rfc3339(original)
         .or_else(|_| chrono::DateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S%.f%#z"))
+        .or_else(|_| chrono::DateTime::parse_from_str(&value, "%Y-%m-%d %H:%M%#z"))
         .map(|date| date.with_timezone(&chrono::Utc))
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S%.f").map(|date| date.and_utc()))
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M").map(|date| date.and_utc()))
         .or_else(|_| chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d").map(|date| date.and_time(chrono::NaiveTime::MIN).and_utc()))
         .ok()
 }
@@ -172,16 +219,18 @@ pub(crate) fn age_days(value: &str, now: chrono::DateTime<chrono::Utc>) -> Optio
 }
 
 pub(crate) async fn graph_nodes(pool: &PgPool, ids: &[i32], scope: &GraphScope) -> Result<Vec<GraphNode>, sqlx::Error> {
-    let filter = GraphScope::predicate("n", 2);
+    let filter = scope.predicate("n", 2);
     let rows = sqlx::query(&format!(
         "SELECT id, COALESCE(domain, '') AS domain, COALESCE(lower(trim(source_type)), '') AS source_type,
-         published_at, created_at::text AS created_at, COALESCE(access_count, 0) AS access_count
+         published_at, created_at::text AS created_at, COALESCE(access_count, 0) AS access_count,
+         COALESCE(valence, 0.0)::real AS valence, COALESCE(arousal, 0.3)::real AS arousal
          FROM memory_vectors n WHERE id = ANY($1) AND {filter}"
     )).bind(ids).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).fetch_all(pool).await?;
     rows.into_iter().map(|row| Ok(GraphNode {
         id: row.try_get("id")?, domain: row.try_get("domain")?,
         source_type: row.try_get("source_type")?, occurred_at: node_occurrence(&row)?,
         access_count: row.try_get("access_count")?,
+        valence: row.try_get("valence")?, arousal: row.try_get("arousal")?,
     })).collect()
 }
 
@@ -194,18 +243,34 @@ fn node_occurrence(row: &sqlx::postgres::PgRow) -> Result<String, sqlx::Error> {
 pub(crate) async fn edge_neighborhoods(
     pool: &PgPool, ids: &[i32], scope: &GraphScope,
 ) -> Result<std::collections::HashMap<i32, Vec<MemoryEdge>>, sqlx::Error> {
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
     let rows = sqlx::query(&format!(
         "SELECT node, e.* FROM unnest($1::int[]) AS nodes(node)
          CROSS JOIN LATERAL (
-           SELECT e.id, source_id, target_id, edge_type, COALESCE(weight, 0.5)::real AS weight,
-                  COALESCE(emotional_charge, 0.0)::real AS emotional_charge,
-                  COALESCE(traversal_count, 0) AS traversal_count
-           FROM memory_edges e JOIN memory_vectors s ON s.id = e.source_id
-           JOIN memory_vectors t ON t.id = e.target_id
-           WHERE (source_id = node OR target_id = node) AND {source} AND {target}
-           ORDER BY weight DESC, e.id LIMIT 20
+           SELECT id, source_id, target_id, edge_type, weight, emotional_charge, traversal_count
+           FROM (
+             SELECT candidates.*, row_number() OVER (
+                 PARTITION BY associative ORDER BY weight DESC, id
+             ) AS slot
+             FROM (
+               SELECT e.id, e.source_id, e.target_id, e.edge_type,
+                      COALESCE(e.weight, 0.5)::real AS weight,
+                      COALESCE(e.emotional_charge, 0.0)::real AS emotional_charge,
+                      COALESCE(e.traversal_count, 0) AS traversal_count,
+                      e.edge_type IN ('analogous_to', 'verified_bridge') AS associative
+               FROM (
+                 SELECT * FROM memory_edges WHERE source_id = node
+                 UNION ALL
+                 SELECT * FROM memory_edges WHERE target_id = node AND source_id <> node
+               ) e JOIN memory_vectors s ON s.id = e.source_id
+               JOIN memory_vectors t ON t.id = e.target_id
+               WHERE {source} AND {target}
+             ) candidates
+           ) ranked
+           WHERE NOT associative OR slot <= 4
+           ORDER BY (slot <= CASE WHEN associative THEN 4 ELSE 16 END) DESC, weight DESC, id
+           LIMIT 20
          ) e ORDER BY node, e.weight DESC, e.id"
     )).bind(ids).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).fetch_all(pool).await?;
     let mut neighborhoods: std::collections::HashMap<i32, Vec<MemoryEdge>> = Default::default();
@@ -228,7 +293,7 @@ pub async fn edges_from(pool: &PgPool, node_id: i32) -> Result<Vec<MemoryEdge>, 
 
 pub(crate) async fn node_texts(pool: &PgPool, ids: &[i32]) -> Result<std::collections::HashMap<i32, crate::walker::NodeText>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 3);
+    let filter = scope.predicate("n", 3);
     let rows = sqlx::query(&format!(
         "SELECT id, COALESCE(title, '') AS title, COALESCE(left(document, $2), '') AS excerpt,
          COALESCE(domain, '') AS domain, COALESCE(location, '') AS location,
@@ -247,7 +312,7 @@ pub(crate) async fn node_texts(pool: &PgPool, ids: &[i32]) -> Result<std::collec
 /// Get a node by ID (lightweight — no embedding)
 pub async fn get_node(pool: &PgPool, id: i32) -> Result<Option<MemoryNode>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 2);
+    let filter = scope.predicate("n", 2);
     let row = sqlx::query(
         &format!("SELECT id, COALESCE(domain, '') as domain, \
          COALESCE(valence, 0.0)::real as valence, COALESCE(arousal, 0.5)::real as arousal, \
@@ -275,7 +340,7 @@ pub async fn get_node(pool: &PgPool, id: i32) -> Result<Option<MemoryNode>, sqlx
 /// Get seed nodes — high importance, recently accessed
 pub async fn seed_nodes(pool: &PgPool, limit: i32) -> Result<Vec<i32>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 2);
+    let filter = scope.predicate("n", 2);
     let rows = sqlx::query_scalar::<_, i32>(
         &format!("SELECT id FROM memory_vectors n \
          WHERE importance >= 4.0 AND {filter} \
@@ -298,7 +363,7 @@ pub async fn strengthen_edge(pool: &PgPool, edge_id: i32, delta: f32) -> Result<
         "UPDATE memory_edges SET \
          weight = LEAST(1.0, weight + $1), \
          traversal_count = traversal_count + 1, \
-         last_traversed = NOW() \
+         last_traversed = timezone('UTC', now()) \
          WHERE id = $2"
     )
     .bind(delta)
@@ -321,7 +386,7 @@ pub async fn strengthen_edges_each(pool: &PgPool, deltas: &[(i32, f32)]) -> Resu
         "UPDATE memory_edges AS e SET \
          weight = LEAST(1.0, e.weight + v.delta), \
          traversal_count = e.traversal_count + 1, \
-         last_traversed = NOW() \
+         last_traversed = timezone('UTC', now()) \
          FROM unnest($1::int4[], $2::real[]) AS v(id, delta) \
          WHERE e.id = v.id"
     )
@@ -336,7 +401,7 @@ pub async fn strengthen_edges_each(pool: &PgPool, deltas: &[(i32, f32)]) -> Resu
 /// prediction in that domain is aimed at. Deterministic tie-break on id.
 pub async fn top_nodes_in_domain(pool: &PgPool, domain: &str, k: i64) -> Result<Vec<i32>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 3);
+    let filter = scope.predicate("n", 3);
     sqlx::query_scalar(
         &format!("SELECT id FROM memory_vectors n WHERE domain = $1 AND {filter} ORDER BY importance DESC, id ASC LIMIT $2"),
     )
@@ -353,8 +418,8 @@ pub async fn top_nodes_in_domain(pool: &PgPool, domain: &str, k: i64) -> Result<
 /// Selects only `id`, so it works on both the backends' schema and RGW's own.
 pub async fn nearest_node_ids(pool: &PgPool, embedding: &[f32], limit: i64, max_distance: f32) -> Result<Vec<i32>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 4);
-    let emb_str = format!("[{}]", embedding.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(","));
+    let filter = scope.predicate("n", 4);
+    let emb_str = format_vector(embedding);
     sqlx::query_scalar(
         &format!("SELECT id FROM memory_vectors n \
          WHERE embedding IS NOT NULL AND embedding <=> $1::vector < $2 AND {filter} \
@@ -376,8 +441,8 @@ pub async fn nearest_node_ids(pool: &PgPool, embedding: &[f32], limit: i64, max_
 /// schema alike. Errors (for example on a dimension mismatch) are returned, not hidden.
 pub async fn similar_node_ids(pool: &PgPool, embedding: &[f32], limit: i64) -> Result<Vec<(i32, f32)>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 3);
-    let emb_str = format!("[{}]", embedding.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(","));
+    let filter = scope.predicate("n", 3);
+    let emb_str = format_vector(embedding);
     let rows = sqlx::query(
         &format!("SELECT id, (1.0 - (embedding <=> $1::vector))::real AS similarity \
          FROM memory_vectors n \
@@ -401,8 +466,8 @@ pub async fn node_degrees(pool: &PgPool, ids: &[i32]) -> Result<std::collections
         return Ok(std::collections::HashMap::new());
     }
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
     let rows = sqlx::query(&format!(
         "SELECT n.id, count(visible.id) AS degree
          FROM unnest($1::int4[]) AS n(id)
@@ -432,8 +497,8 @@ pub async fn node_degrees(pool: &PgPool, ids: &[i32]) -> Result<std::collections
 /// Degree at percentile `pct` (0..1) over all nodes that have an edge; 0 for an empty graph.
 pub async fn degree_at_percentile(pool: &PgPool, pct: f64) -> Result<i64, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
     sqlx::query_scalar(&format!(
         "SELECT COALESCE(percentile_disc($1) WITHIN GROUP (ORDER BY d), 0)::int8
          FROM (SELECT count(*) AS d FROM memory_edges e
@@ -466,20 +531,38 @@ pub async fn create_edge(
     if !(weight.is_finite() && emotional_charge.is_finite()) {
         return Err(sqlx::Error::Protocol("edge scores must be finite".into()));
     }
-    let row = sqlx::query(
-        "INSERT INTO memory_edges (source_id, target_id, edge_type, weight, emotional_charge, \
-         traversal_count, last_traversed, created_at) \
-         VALUES ($1, $2, $3, $4, $5, 0, NOW(), NOW()) \
-         ON CONFLICT (source_id, target_id, edge_type) \
-         DO UPDATE SET weight = GREATEST(0.01, LEAST(1.0, memory_edges.weight + $4 * 0.5)), \
-                       last_traversed = NOW() \
+    if source_id <= 0 || target_id <= 0 || source_id == target_id {
+        return Err(sqlx::Error::Protocol("self-loop or invalid node id".into()));
+    }
+    let edge_type = edge_type.trim();
+    if edge_type.is_empty() || edge_type.len() > 30 || matches!(
+        edge_type.to_ascii_lowercase().as_str(),
+        "verified_bridge" | "happened_before" | "co_occurred" | "mistake_lesson"
+    ) {
+        return Err(sqlx::Error::Protocol("invalid or reserved edge type".into()));
+    }
+    let scope = GraphScope::from_env();
+    let source = scope.predicate("s", 6);
+    let target = scope.predicate("t", 6);
+    let row = sqlx::query(&format!(
+        "INSERT INTO memory_edges (source_id, target_id, edge_type, weight, emotional_charge,
+         traversal_count, last_traversed, created_at)
+         SELECT s.id, t.id, $3, $4, $5, 0, timezone('UTC', now()), timezone('UTC', now())
+         FROM memory_vectors s, memory_vectors t
+         WHERE s.id = $1 AND t.id = $2 AND {source} AND {target}
+         ON CONFLICT (source_id, target_id, edge_type)
+         DO UPDATE SET weight = GREATEST(0.01, LEAST(1.0, memory_edges.weight + $4 * 0.5)),
+                       last_traversed = timezone('UTC', now())
          RETURNING id"
-    )
+    ))
     .bind(source_id)
     .bind(target_id)
     .bind(edge_type)
     .bind(weight.clamp(0.01, 1.0))
     .bind(emotional_charge.clamp(-1.0, 1.0))
+    .bind(&scope.excluded)
+    .bind(&scope.personas)
+    .bind(&scope.excluded_personas)
     .fetch_one(pool)
     .await?;
 
@@ -491,21 +574,21 @@ pub async fn create_edge(
 /// This prevents the graph from becoming a dense hairball.
 pub async fn prune_edges(pool: &PgPool, decay_per_day: f32, min_weight: f32) -> Result<(i64, i64), sqlx::Error> {
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 3);
-    let target = GraphScope::predicate("t", 3);
+    let source = scope.predicate("s", 3);
+    let target = scope.predicate("t", 3);
     let endpoints = format!("e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}
         AND e.edge_type NOT IN ('happened_before', 'co_occurred', 'verified_bridge')");
     let mut tx = pool.begin().await?;
     let decayed = sqlx::query(&format!(
         "UPDATE memory_edges e SET weight = GREATEST($1, e.weight - $2)
          FROM memory_vectors s, memory_vectors t
-         WHERE {endpoints} AND e.last_traversed < NOW() - INTERVAL '1 day' AND e.weight > $1"
+         WHERE {endpoints} AND e.last_traversed < timezone('UTC', now()) - INTERVAL '1 day' AND e.weight > $1"
     )).bind(min_weight).bind(decay_per_day)
         .bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
         .execute(&mut *tx).await?.rows_affected() as i64;
 
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
     let deleted = sqlx::query(&format!(
         "DELETE FROM memory_edges e USING memory_vectors s, memory_vectors t
          WHERE e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}
@@ -544,7 +627,7 @@ pub async fn update_node_embedding(
     );
 
     sqlx::query(
-        "UPDATE memory_vectors SET embedding = $1::vector, updated_at = NOW() WHERE id = $2"
+        "UPDATE memory_vectors SET embedding = $1::vector, updated_at = timezone('UTC', now()) WHERE id = $2"
     )
     .bind(&emb_str)
     .bind(node_id)
@@ -564,10 +647,11 @@ pub async fn find_similar_nodes(
     limit: i32,
     threshold: f32,  // max cosine distance (0 = identical, 2 = opposite)
 ) -> Result<Vec<(i32, f32, String)>, sqlx::Error> {
-    find_similar_documents(pool, embedding, limit, threshold, &[]).await
+    find_similar_documents(pool, embedding, limit, threshold, &crate::walker::narrative_excluded_source_types()).await
 }
 
-/// Retrieve graph-scoped documents, with optional additional source exclusions.
+/// Retrieve persona-scoped documents with the caller’s source exclusions.
+/// Mistake lessons are always excluded.
 pub async fn find_similar_documents(
     pool: &PgPool,
     embedding: &[f32],
@@ -575,14 +659,9 @@ pub async fn find_similar_documents(
     threshold: f32,
     excluded: &[String],
 ) -> Result<Vec<(i32, f32, String)>, sqlx::Error> {
-    let mut scope = GraphScope::from_env();
-    scope.excluded = excluded
-        .iter()
-        .map(|value| value.trim().to_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
-    let filter = GraphScope::predicate("n", 4);
-    let emb_str = format!("[{}]", embedding.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
+    let scope = GraphScope::for_documents(excluded);
+    let filter = scope.predicate("n", 4);
+    let emb_str = format_vector(embedding);
     let rows = sqlx::query(&format!(
         "SELECT id, (1.0 - (embedding <=> $1::vector))::real AS similarity,
                 COALESCE(document, '') AS content
@@ -607,7 +686,7 @@ pub async fn bump_node(
          importance = LEAST(10.0, GREATEST(0.0, importance + $1)), \
          valence = LEAST(1.0, GREATEST(-1.0, valence + $2)), \
          access_count = access_count + 1, \
-         updated_at = NOW() \
+         updated_at = timezone('UTC', now()) \
          WHERE id = $3"
     )
     .bind(importance_delta)
@@ -619,24 +698,9 @@ pub async fn bump_node(
     Ok(())
 }
 
-/// Synaptic node pruning: remove nodes with importance below threshold,
-/// or nodes that haven't been accessed in a long time.
-pub async fn prune_nodes(pool: &PgPool, min_importance: f32, days_untouched: i32) -> Result<i64, sqlx::Error> {
-    let deleted = sqlx::query(
-        "DELETE FROM memory_vectors \
-         WHERE (importance < $1 AND access_count < 3) \
-            OR (updated_at < NOW() - ($2 || ' days')::INTERVAL AND importance < 2.0)"
-    )
-    .bind(min_importance)
-    .bind(days_untouched)
-    .execute(pool)
-    .await?
-    .rows_affected() as i64;
-
-    if deleted > 0 {
-        tracing::info!("[db] Pruned {} low-importance/stale nodes", deleted);
-    }
-    Ok(deleted)
+/// Node content and retention are owned by the host.
+pub async fn prune_nodes(_pool: &PgPool, _min_importance: f32, _days_untouched: i32) -> Result<i64, sqlx::Error> {
+    Err(sqlx::Error::Protocol("memory node pruning is disabled; the host owns node content".into()))
 }
 
 /// Save self-model state to database (persistence across restarts)
@@ -659,7 +723,7 @@ pub(crate) async fn save_self_model_with_floor(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED").execute(&mut *tx).await?;
     let inserted = sqlx::query(
         "INSERT INTO runtime_settings (key, value, description, category, updated_at)
-         VALUES ($1, $2, 'RGW self-model snapshot', 'rgw', statement_timestamp())
+         VALUES ($1, $2, 'RGW self-model snapshot', 'rgw', timezone('UTC', statement_timestamp()))
          ON CONFLICT (key) DO NOTHING"
     ).bind(&key).bind(&json_str).execute(&mut *tx).await?;
     if inserted.rows_affected() == 1 {
@@ -679,7 +743,7 @@ pub(crate) async fn save_self_model_with_floor(
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at"
     ).bind(&key).bind(&previous_key).execute(&mut *tx).await?;
     sqlx::query(
-        "UPDATE runtime_settings SET value = $1, updated_at = statement_timestamp() WHERE key = $2"
+        "UPDATE runtime_settings SET value = $1, updated_at = timezone('UTC', statement_timestamp()) WHERE key = $2"
     ).bind(&json_str).bind(&key).execute(&mut *tx).await?;
     tx.commit().await
 }
@@ -718,9 +782,9 @@ async fn self_model_snapshot(pool: &PgPool) -> Result<Option<(String, String)>, 
 /// Get detailed graph stats for API
 pub async fn detailed_stats(pool: &PgPool) -> Result<serde_json::Value, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let node = GraphScope::predicate("n", 1);
-    let source = GraphScope::predicate("s", 1);
-    let target = GraphScope::predicate("t", 1);
+    let node = scope.predicate("n", 1);
+    let source = scope.predicate("s", 1);
+    let target = scope.predicate("t", 1);
     let nodes: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM memory_vectors n WHERE {node}"
     )).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).fetch_one(pool).await?;
@@ -798,8 +862,13 @@ pub async fn all_knowledge_domains(pool: &PgPool) -> Result<std::collections::Ha
 }
 
 async fn compute_knowledge_domains(pool: &PgPool) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('knowledge_vectors') IS NOT NULL")
+        .fetch_one(pool).await?;
+    if !exists {
+        return Ok(Default::default());
+    }
     let scope = GraphScope::from_env();
-    let filter = GraphScope::predicate("n", 1);
+    let filter = scope.predicate("n", 1);
     let domains: Vec<(String,)> = sqlx::query_as(&format!(
         "SELECT DISTINCT domain FROM memory_vectors n WHERE domain IS NOT NULL AND domain != '' AND {filter}"
     ))
@@ -815,7 +884,7 @@ async fn compute_knowledge_domains(pool: &PgPool) -> Result<std::collections::Ha
             Ok(e) => e,
             Err(_) => continue,
         };
-        let emb_str = format!("[{}]", emb.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(","));
+        let emb_str = format_vector(&emb);
         let hit: Option<(i32,)> = sqlx::query_as(
             "SELECT 1 FROM knowledge_vectors \
              WHERE embedding IS NOT NULL AND embedding <=> $1::vector < $2 LIMIT 1"
@@ -876,15 +945,21 @@ const OCCURRED_AT_ISO: &str =
 /// Returns `None` when no location is on record before `to`, so the caller can
 /// fall back rather than confabulate.
 pub async fn location_as_of(pool: &PgPool, to: &str) -> Result<Option<LocationAsOf>, sqlx::Error> {
+    let excluded = crate::walker::narrative_excluded_source_types();
+    let exclude_trade = excluded.iter().any(|source| source == "trade");
     let sql = format!(
         "SELECT location, lat, lng, {OCCURRED_AT_ISO} AS occurred_at \
          FROM rgw_episodes \
          WHERE kind = 'location' AND occurred_at <= ($1::timestamptz AT TIME ZONE 'UTC') \
+           AND COALESCE(lower(trim(source_type)), '') <> ALL($2::text[])
+           AND (NOT $3 OR COALESCE(lower(trim(source_type)), '') NOT LIKE 'trade%')
          ORDER BY occurred_at DESC \
          LIMIT 1"
     );
     let row = sqlx::query(&sql)
         .bind(to)
+        .bind(&excluded)
+        .bind(exclude_trade)
         .fetch_optional(pool)
         .await?;
 
@@ -914,12 +989,16 @@ pub async fn recall_window(
     place: Option<&str>,
     limit: i32,
 ) -> Result<Vec<Episode>, sqlx::Error> {
+    let excluded = crate::walker::narrative_excluded_source_types();
+    let exclude_trade = excluded.iter().any(|source| source == "trade");
     let sql = format!(
         "SELECT {OCCURRED_AT_ISO} AS occurred_at, kind, location, headline, detail \
          FROM rgw_episodes \
          WHERE occurred_at >= ($1::timestamptz AT TIME ZONE 'UTC') AND occurred_at <= ($2::timestamptz AT TIME ZONE 'UTC') \
            AND kind NOT IN ('{MOTOR_OUTCOME_KIND}', 'action_outcome', 'mistake_lesson', 'walk_outcome') \
            AND ($3::text IS NULL OR location ILIKE $3 ESCAPE E'\\\\') \
+           AND COALESCE(lower(trim(source_type)), '') <> ALL($5::text[])
+           AND (NOT $6 OR COALESCE(lower(trim(source_type)), '') NOT LIKE 'trade%')
          ORDER BY occurred_at ASC \
          LIMIT $4"
     );
@@ -932,6 +1011,8 @@ pub async fn recall_window(
         .bind(to)
         .bind(pattern)
         .bind(limit.clamp(1, 200))
+        .bind(&excluded)
+        .bind(exclude_trade)
         .fetch_all(pool)
         .await?;
 
@@ -1190,7 +1271,7 @@ pub async fn restore_self_model(pool: &PgPool) -> Result<RestoredSelfModel, sqlx
 }
 
 /// Version of the database contract consumed by RGW.
-pub const RGW_SCHEMA_CONTRACT: &str = "julian-rgw-1";
+pub const RGW_SCHEMA_CONTRACT: &str = "rgw-1";
 
 pub async fn schema_ready(pool: &PgPool) -> Result<(), sqlx::Error> {
     // Zero-row selects check resolution, permissions and required columns without reading data.
@@ -1199,6 +1280,7 @@ pub async fn schema_ready(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT key, value, description, category, updated_at FROM runtime_settings LIMIT 0").execute(pool).await?;
     sqlx::query("SELECT id, occurred_at, kind, location, lat, lng, headline, detail, source_type, source_ref FROM rgw_episodes LIMIT 0").execute(pool).await?;
     episodes_outcome_schema_ready(pool).await?;
+    require_unique_index(pool, "memory_edges", &["edge_type", "source_id", "target_id"]).await?;
     let valid: bool = sqlx::query_scalar(
         "SELECT (SELECT atttypid = 'text'::regtype FROM pg_attribute WHERE attrelid = 'runtime_settings'::regclass AND attname = 'value' AND NOT attisdropped)
          AND (SELECT t.typname = 'vector' AND a.atttypmod = 768 FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = 'memory_vectors'::regclass AND a.attname = 'embedding' AND NOT a.attisdropped)")
@@ -1212,23 +1294,29 @@ pub async fn schema_ready(pool: &PgPool) -> Result<(), sqlx::Error> {
 async fn episodes_outcome_schema_ready(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT source_type, source_ref FROM rgw_episodes LIMIT 0")
         .execute(pool).await?;
+    require_unique_index(pool, "rgw_episodes", &["source_ref", "source_type"]).await
+}
+
+async fn require_unique_index(pool: &PgPool, table: &str, columns: &[&str]) -> Result<(), sqlx::Error> {
     let valid: bool = sqlx::query_scalar(
         "SELECT EXISTS (
             SELECT 1 FROM pg_catalog.pg_index i
-            WHERE i.indrelid = 'rgw_episodes'::regclass
+            WHERE i.indrelid = to_regclass($1)
               AND i.indisunique AND i.indisvalid AND i.indimmediate
               AND i.indpred IS NULL AND i.indexprs IS NULL
-              AND i.indnkeyatts = 2
+              AND i.indnkeyatts = cardinality($2::text[])
               AND (SELECT array_agg(a.attname::text ORDER BY a.attname::text)
                    FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
                    JOIN pg_catalog.pg_attribute a
                      ON a.attrelid = i.indrelid AND a.attnum = k.attnum
                    WHERE k.ord <= i.indnkeyatts AND NOT a.attisdropped)
-                  = ARRAY['source_ref', 'source_type']::text[]
+                  = $2::text[]
         )")
-        .fetch_one(pool).await?;
+        .bind(table).bind(columns).fetch_one(pool).await?;
     if !valid {
-        return Err(sqlx::Error::Protocol("rgw_episodes requires a valid non-partial unique index on (source_type, source_ref)".into()));
+        return Err(sqlx::Error::Protocol(format!(
+            "{table} requires a valid non-partial unique index on ({})", columns.join(", ")
+        )));
     }
     Ok(())
 }
@@ -1255,7 +1343,7 @@ pub(crate) async fn save_motor_outcome(
     record: &crate::motor::OutcomeRecord,
 ) -> anyhow::Result<()> {
     sqlx::query("INSERT INTO rgw_episodes (occurred_at, kind, headline, detail, source_type, source_ref)
-        VALUES (NOW() AT TIME ZONE 'UTC', 'motor_outcome', $1, $2, 'motor_outcome', $3)
+        VALUES (timezone('UTC', now()), 'motor_outcome', $1, $2, 'motor_outcome', $3)
         ON CONFLICT (source_type, source_ref) DO UPDATE SET
             occurred_at = EXCLUDED.occurred_at, headline = EXCLUDED.headline, detail = EXCLUDED.detail")
         .bind(&record.callback.outcome).bind(serde_json::to_string(record)?)
@@ -1290,13 +1378,21 @@ pub(crate) async fn recent_motor_outcomes(pool: &PgPool) -> anyhow::Result<Vec<S
     .await?)
 }
 
+async fn begin_graph_write(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('lock_timeout', '1s', true), set_config('statement_timeout', '5s', true)")
+        .execute(&mut *tx).await?;
+    Ok(tx)
+}
+
 pub(crate) async fn reinforce_wake_consensus(pool: &PgPool, ids: &[i32]) -> Result<(), sqlx::Error> {
     if ids.is_empty() {
         return Ok(());
     }
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 2);
-    let target = GraphScope::predicate("t", 2);
+    let source = scope.predicate("s", 2);
+    let target = scope.predicate("t", 2);
+    let mut tx = begin_graph_write(pool).await?;
     sqlx::query(&format!(
         "UPDATE memory_edges e SET weight = GREATEST(e.weight,
             LEAST(CASE WHEN e.edge_type = 'analogous_to' THEN 0.45 ELSE 1.0 END, e.weight + 0.015)),
@@ -1307,24 +1403,24 @@ pub(crate) async fn reinforce_wake_consensus(pool: &PgPool, ids: &[i32]) -> Resu
            AND e.edge_type <> 'contradicts'
            AND (lower(trim(s.source_type)) = ANY($5) OR lower(trim(t.source_type)) = ANY($5))",
     )).bind(ids).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
-        .bind([EPISODIC_SOURCES, REFERENCE_SOURCES].concat()).execute(pool).await?;
-    Ok(())
+        .bind([EPISODIC_SOURCES, REFERENCE_SOURCES].concat()).execute(&mut *tx).await?;
+    tx.commit().await
 }
 
 pub(crate) async fn sleep_homeostasis(pool: &PgPool) -> Result<(), sqlx::Error> {
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 1);
-    let target = GraphScope::predicate("t", 1);
-    let mut tx = pool.begin().await?;
+    let source = scope.predicate("s", 1);
+    let target = scope.predicate("t", 1);
+    let mut tx = begin_graph_write(pool).await?;
     let endpoints = format!("e.source_id = s.id AND e.target_id = t.id AND {source} AND {target}");
     let associative = "e.edge_type IN ('similar','reminds_of','dream_insight','analogous_to')
                        AND COALESCE(e.last_traversed, e.created_at) < timezone('UTC', now()) - interval '7 days'";
     sqlx::query(&format!(
         "UPDATE memory_edges e SET weight = CASE
-           WHEN e.edge_type IN ('happened_before','co_occurred','verified_bridge') THEN 0.25
+           WHEN e.edge_type IN ('happened_before','co_occurred') THEN 0.25
            ELSE e.weight * 0.985 END
          FROM memory_vectors s, memory_vectors t WHERE {endpoints}
-         AND ((e.edge_type IN ('happened_before','co_occurred','verified_bridge') AND e.weight < 0.25)
+         AND ((e.edge_type IN ('happened_before','co_occurred') AND e.weight < 0.25)
               OR ({associative}))"
     )).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).execute(&mut *tx).await?;
     sqlx::query(&format!(
@@ -1336,19 +1432,20 @@ pub(crate) async fn sleep_homeostasis(pool: &PgPool) -> Result<(), sqlx::Error> 
 
 pub(crate) async fn dream_verification(pool: &PgPool, a: i32, b: i32) -> Result<Option<f32>, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 3);
-    let target = GraphScope::predicate("t", 3);
-    let occurrence = |alias: &str| format!(
-        "CASE WHEN trim({alias}.published_at) ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}($|[T ])'
-                AND pg_input_is_valid(trim({alias}.published_at), 'timestamp with time zone')
-              THEN CASE WHEN trim({alias}.published_at) ~ '[T ].*(Z|[+-][0-9]{{2}}(:?[0-9]{{2}})?)$'
-                        THEN trim({alias}.published_at)::timestamptz
-                        ELSE trim({alias}.published_at)::timestamp AT TIME ZONE 'UTC' END
-              ELSE {alias}.created_at AT TIME ZONE 'UTC' END"
-    );
-    let (a_time, b_time) = (occurrence("s"), occurrence("t"));
-    sqlx::query_scalar(&format!(
-        "SELECT (1 - (s.embedding <=> t.embedding))::real
+    let source = scope.predicate("s", 3);
+    let target = scope.predicate("t", 3);
+    // Validate the calendar date in Rust before using it. A well-formed
+    // timestamp can still name an impossible day such as February 30.
+    const ISO_DATE: &str = r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([T ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]+)?)?(Z|[+-]([01][0-9]|2[0-3])(:?[0-5][0-9])?)?)?$";
+    let row = sqlx::query(&format!(
+        "SELECT (1 - (s.embedding <=> t.embedding))::real AS cosine,
+                CASE WHEN trim(s.published_at) ~ $6 THEN s.published_at END AS a_published,
+                CASE WHEN trim(t.published_at) ~ $6 THEN t.published_at END AS b_published,
+                s.created_at::text AS a_created, t.created_at::text AS b_created,
+                EXISTS (SELECT 1 FROM memory_edges WHERE source_id = $1 AND target_id = $2
+                        AND edge_type = 'happened_before') AS a_first,
+                EXISTS (SELECT 1 FROM memory_edges WHERE source_id = $2 AND target_id = $1
+                        AND edge_type = 'happened_before') AS b_first
          FROM memory_vectors s, memory_vectors t
          WHERE s.id = $1 AND t.id = $2 AND {source} AND {target}
            AND s.embedding IS NOT NULL AND t.embedding IS NOT NULL
@@ -1357,12 +1454,23 @@ pub(crate) async fn dream_verification(pool: &PgPool, a: i32, b: i32) -> Result<
                SELECT 1 FROM memory_edges e
                WHERE ((e.source_id = s.id AND e.target_id = t.id)
                    OR (e.source_id = t.id AND e.target_id = s.id))
-               AND (e.edge_type = 'contradicts'
-                   OR (e.edge_type = 'happened_before'
-                       AND CASE WHEN e.source_id = s.id THEN ({a_time}) > ({b_time})
-                                ELSE ({b_time}) > ({a_time}) END))
+               AND e.edge_type IN ('contradicts', 'analogous_to', 'verified_bridge')
            )"
-    )).bind(a).bind(b).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).fetch_optional(pool).await
+    )).bind(a).bind(b).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
+        .bind(ISO_DATE).fetch_optional(pool).await?;
+    let Some(row) = row else { return Ok(None) };
+    let occurrence = |published, created| -> Result<_, sqlx::Error> {
+        let published: Option<&str> = row.try_get(published)?;
+        let created: Option<&str> = row.try_get(created)?;
+        Ok(published.and_then(parse_occurrence).or_else(|| created.and_then(parse_occurrence)))
+    };
+    if let (Some(a_time), Some(b_time)) = (occurrence("a_published", "a_created")?, occurrence("b_published", "b_created")?)
+        && ((row.try_get::<bool, _>("a_first")? && a_time > b_time)
+            || (row.try_get::<bool, _>("b_first")? && b_time > a_time))
+    {
+        return Ok(None);
+    }
+    row.try_get("cosine")
 }
 
 pub(crate) async fn persist_dream_bridges(pool: &PgPool, pairs: &[(i32, i32)], limit: usize) -> Result<usize, sqlx::Error> {
@@ -1370,9 +1478,9 @@ pub(crate) async fn persist_dream_bridges(pool: &PgPool, pairs: &[(i32, i32)], l
         return Ok(0);
     }
     let scope = GraphScope::from_env();
-    let source = GraphScope::predicate("s", 3);
-    let target = GraphScope::predicate("t", 3);
-    let mut tx = pool.begin().await?;
+    let source = scope.predicate("s", 3);
+    let target = scope.predicate("t", 3);
+    let mut tx = begin_graph_write(pool).await?;
     let mut inserted = 0;
     for &(a, b) in pairs {
         if inserted == limit {
@@ -1394,17 +1502,29 @@ pub(crate) async fn persist_dream_bridges(pool: &PgPool, pairs: &[(i32, i32)], l
 }
 
 pub(crate) async fn wake_feedback_exists(pool: &PgPool, id: uuid::Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM rgw_episodes
-         WHERE source_type = 'walk_outcome' AND source_ref = $1 AND detail::jsonb->>'persona' = $2)",
-    ).bind(id.to_string()).bind(crate::core::persona_id()).fetch_one(pool).await
+    let scoped = motor_outcome_ref(id);
+    let legacy = id.to_string();
+    let rows = tokio::time::timeout(std::time::Duration::from_secs(2), sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT source_ref, detail FROM rgw_episodes
+         WHERE source_type = 'walk_outcome' AND source_ref IN ($1, $2)",
+    ).bind(&scoped).bind(&legacy).fetch_all(pool)).await
+        .map_err(|_| sqlx::Error::PoolTimedOut)??;
+    let persona = crate::core::persona_id();
+    Ok(rows.into_iter().any(|(reference, detail)| {
+        (scoped != legacy && reference == scoped) || detail
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+            .is_some_and(|value| value["persona"].as_str() == Some(&persona))
+    }))
 }
 
 pub(crate) async fn persist_wake_feedback(
     pool: &PgPool, id: uuid::Uuid, feedback: &crate::consolidation::WakeFeedback,
 ) -> Result<bool, sqlx::Error> {
     let scope = GraphScope::from_env();
-    let mut tx = pool.begin().await?;
+    if wake_feedback_exists(pool, id).await? {
+        return Ok(false);
+    }
+    let mut tx = begin_graph_write(pool).await?;
     let inserted = sqlx::query(
         "INSERT INTO rgw_episodes (occurred_at,kind,headline,detail,source_type,source_ref)
          VALUES (timezone('UTC', now()),$1,$2,$3,'walk_outcome',$4)
@@ -1412,17 +1532,19 @@ pub(crate) async fn persist_wake_feedback(
     ).bind(if feedback.success { "walk_outcome" } else { "mistake_lesson" })
         .bind(&feedback.outcome)
         .bind(serde_json::to_string(feedback).map_err(|error| sqlx::Error::Encode(Box::new(error)))?)
-        .bind(id.to_string()).execute(&mut *tx).await?.rows_affected() != 0;
+        .bind(motor_outcome_ref(id)).execute(&mut *tx).await?.rows_affected() != 0;
     if !inserted {
         tx.rollback().await?;
         return Ok(false);
     }
-    let source = GraphScope::predicate("s", 3);
-    let target = GraphScope::predicate("t", 3);
+    let source = scope.predicate("s", 3);
+    let target = scope.predicate("t", 3);
     sqlx::query(&format!(
         "UPDATE memory_edges e SET weight = CASE WHEN $2 THEN
             GREATEST(e.weight, LEAST(CASE WHEN e.edge_type = 'analogous_to' THEN 0.45 ELSE 1.0 END, e.weight + 0.05))
-            ELSE LEAST(e.weight, GREATEST(0.05, e.weight - 0.06)) END,
+            ELSE LEAST(e.weight, GREATEST(
+                CASE WHEN e.edge_type IN ('happened_before', 'co_occurred') THEN 0.25 ELSE 0.05 END,
+                e.weight - 0.06)) END,
             last_traversed = CASE WHEN $2 THEN timezone('UTC', now()) ELSE e.last_traversed END
          FROM memory_vectors s, memory_vectors t
          WHERE e.id = ANY($1) AND e.edge_type <> 'contradicts'
@@ -1430,7 +1552,7 @@ pub(crate) async fn persist_wake_feedback(
     )).bind(&feedback.edge_ids).bind(feedback.success).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas)
         .execute(&mut *tx).await?;
     for &(a, b) in &feedback.bridges {
-        sqlx::query(&format!(
+        let promoted = sqlx::query(&format!(
             "INSERT INTO memory_edges (source_id,target_id,edge_type,weight,emotional_charge,traversal_count,last_traversed,created_at)
              SELECT s.id,t.id,'verified_bridge',0.35,0,0,timezone('UTC', now()),timezone('UTC', now())
              FROM memory_vectors s, memory_vectors t
@@ -1440,33 +1562,34 @@ pub(crate) async fn persist_wake_feedback(
                 AND ((source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1)))
              ON CONFLICT DO NOTHING"
         )).bind(a).bind(b).bind(&scope.excluded).bind(&scope.personas).bind(&scope.excluded_personas).execute(&mut *tx).await?;
+        if promoted.rows_affected() != 0 {
+            sqlx::query(
+                "DELETE FROM memory_edges WHERE edge_type = 'analogous_to'
+                 AND ((source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1))"
+            ).bind(a).bind(b).execute(&mut *tx).await?;
+        }
     }
     tx.commit().await?;
     Ok(true)
 }
 
 pub async fn active_mistake_lessons(pool: &PgPool) -> Result<Vec<crate::core::MistakeLesson>, sqlx::Error> {
-    #[derive(serde::Deserialize)]
-    struct LessonRecord {
-        persona: String,
-        lesson: Option<crate::core::MistakeLesson>,
-    }
-    let records: Vec<(i32, Option<String>)> = sqlx::query_as(
-        "SELECT id, detail FROM rgw_episodes
-         WHERE source_type = 'walk_outcome' AND kind = 'mistake_lesson'
-           AND occurred_at > timezone('UTC', now()) - interval '72 hours'
-         ORDER BY occurred_at DESC, id DESC"
-    ).fetch_all(pool).await?;
-    let persona = crate::core::persona_id();
+    let records: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT id, (payload->'lesson')::text
+         FROM (
+             SELECT id, occurred_at,
+                 CASE WHEN pg_input_is_valid(detail, 'jsonb') THEN detail::jsonb END AS payload
+             FROM rgw_episodes
+             WHERE source_type = 'walk_outcome' AND kind = 'mistake_lesson'
+               AND occurred_at > timezone('UTC', now()) - interval '72 hours'
+         ) AS recent
+         WHERE payload->>'persona' = $1 AND jsonb_typeof(payload->'lesson') = 'object'
+         ORDER BY occurred_at DESC, id DESC LIMIT 256"
+    ).bind(crate::core::persona_id()).fetch_all(pool).await?;
     let mut lessons = Vec::new();
     for (id, value) in records {
-        match serde_json::from_str::<LessonRecord>(value.as_deref().unwrap_or_default()) {
-            Ok(LessonRecord { persona: owner, lesson: Some(lesson) }) => {
-                if owner == persona && lessons.len() < 256 {
-                    lessons.push(lesson);
-                }
-            }
-            Ok(_) => tracing::warn!(id, "skipping empty mistake lesson"),
+        match serde_json::from_str(&value) {
+            Ok(lesson) => lessons.push(lesson),
             Err(error) => tracing::warn!(id, %error, "skipping malformed mistake lesson"),
         }
     }
@@ -1487,13 +1610,28 @@ mod audit_db_tests {
     }
 
     #[test]
+    fn trade_exclusion_matches_the_prefix_only_when_enabled() {
+        let mut scope = GraphScope {
+            excluded: Vec::new(), exclude_trade_prefix: false, personas: None, excluded_personas: Vec::new(),
+        };
+        assert!(!scope.predicate("n", 2).contains("NOT LIKE"));
+        scope.excluded.push("trade".into());
+        scope.exclude_trade_prefix = true;
+        assert!(scope.predicate("n", 2).contains("lower(trim(n.source_type)), '') NOT LIKE 'trade%'"));
+        assert!(classify_source("record") == SourceClass::Reference);
+        assert!(classify_source("manual") == SourceClass::Episodic);
+        let excluded = crate::walker::DEFAULT_NARRATIVE_EXCLUDED_SOURCE_TYPES;
+        assert!(excluded.contains(&"record") && excluded.contains(&"manual"));
+    }
+
+    #[test]
     fn canonical_source_classes_drive_grounding() {
         for (sources, grounded) in [(EPISODIC_SOURCES, true), (REFERENCE_SOURCES, true),
                                     (ASSOCIATIVE_SOURCES, false), (&["mistake_lesson", "fixture"][..], false)] {
             for source in sources {
                 let node = GraphNode {
                     id: 1, domain: "travel".into(), source_type: format!(" {source} ").to_ascii_uppercase(),
-                    occurred_at: String::new(), access_count: 0,
+                    occurred_at: String::new(), access_count: 0, valence: 0.0, arousal: 0.3,
                 };
                 assert_eq!(node.grounded(), grounded, "{source}");
             }

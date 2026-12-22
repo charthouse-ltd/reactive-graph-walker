@@ -5,37 +5,7 @@
 //! Parallel walkers with emotional biasing. Convergence = confidence.
 //! Divergence = novelty. The walk changes the graph. The graph IS the mind.
 
-// The binary recompiles library modules and intentionally uses only part of their public API.
-#![allow(dead_code)]
-
-mod core;
-mod embed;
-mod db;
-mod edge_cache;
-mod branching;
-mod finite_json;
-mod consolidation;
-mod graph;
-mod walker;
-mod diverger;
-mod llm;
-mod metrics;
-mod budget;
-mod provider;
-mod openai;
-mod motor;
-mod dream;
-mod metacog;
-mod episodic;
-mod friction;
-mod music;
-mod tools;
-mod speech;
-mod api;
-mod admission;
-mod tension;
-mod seeding;
-
+use rgw::*;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
@@ -67,7 +37,7 @@ struct Args {
     expression_model: String,
 
     /// Backend URL for motor commands
-    #[arg(long, alias = "julian-url", env = "RGW_MOTOR_URL")]
+    #[arg(long, env = "RGW_MOTOR_URL")]
     motor_url: Option<String>,
 }
 
@@ -126,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Fail closed before starting writers if restoration is uncertain.
-    let persona = core::persona_id();
+    let persona = persona_id();
     anyhow::ensure!(persona.chars().count() <= 80 && !persona.contains(':'),
         "RGW_PERSONA_ID must be at most 80 characters and cannot contain a colon");
     let mut self_model = db::restore_self_model(&pool).await?;
@@ -143,9 +113,8 @@ async fn main() -> anyhow::Result<()> {
     // Start HTTP server
     let addr = format!("{}:{}", args.host, args.port);
     tracing::info!("Listening on {}", addr);
-    tracing::info!("Expression: {} via {}", args.expression_model, args.ollama_url);
+    tracing::info!("Expression model: {}", args.expression_model);
     let motor_url = args.motor_url.filter(|value| !value.trim().is_empty())
-        .or_else(|| std::env::var("JULIAN_URL").ok().filter(|value| !value.trim().is_empty()))
         .unwrap_or_else(|| "http://localhost:8000".into());
     api::serve(pool, self_model, &addr, &args.ollama_url, &args.expression_model, &motor_url).await?;
 

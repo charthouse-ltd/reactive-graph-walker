@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use crate::{
-    core::{self, SelfModel, Signal},
+    core::{self, CognitiveMode, SelfModel, Signal},
     db::MemoryEdge,
     edge_cache::EdgeCache,
-    graph::{BridgeBeacon, EmotionalState, WalkerBias, WalkerCollective, WalkerResult},
+    graph::{BridgeBeacon, WalkerBias, WalkerCollective, WalkerResult},
     seeding::SeedPlan,
 };
 
@@ -60,11 +60,13 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn grounded_consensus_edges(&self) -> Vec<i32> {
+    pub fn grounded_consensus_edges(&self, refractory: &HashSet<i32>) -> Vec<i32> {
         let mut support: BTreeMap<i32, HashSet<usize>> = BTreeMap::new();
         for trail in &self.trails {
             for hop in &trail.hops {
                 if hop.grounded
+                    && !refractory.contains(&hop.from)
+                    && !refractory.contains(&hop.to)
                     && !self.collective.vetoed_edges.contains(&hop.edge_id)
                     && !self.collective.vetoed_nodes.contains(&hop.from)
                     && !self.collective.vetoed_nodes.contains(&hop.to)
@@ -128,6 +130,7 @@ impl Scout {
                 bias,
                 path: vec![node],
                 domains_visited: Vec::new(),
+                domain_counts: Default::default(),
                 edge_types_used: Vec::new(),
                 total_weight: 0.0,
                 surprises: 0,
@@ -138,6 +141,23 @@ impl Scout {
                 step_stats: Default::default(),
             },
         }
+    }
+
+    fn restart(
+        &mut self,
+        plan: &crate::seeding::SeedPlan,
+        cache: &EdgeCache,
+        collective: &mut WalkerCollective,
+        refractory: &HashSet<i32>,
+    ) -> bool {
+        let Some(node) = crate::walker::restart_at_seed(&mut self.result, plan, &mut self.rng, refractory) else {
+            return false;
+        };
+        let domain = cache.get_domain(node).unwrap_or_default();
+        collective.transition(&self.domain, &domain);
+        collective.arrive(node, self.root_lineage_id);
+        self.domain = domain;
+        true
     }
 
     fn finish(self, collective: &mut WalkerCollective) -> Trail {
@@ -194,8 +214,12 @@ pub(crate) async fn traverse(
     let mut collective = WalkerCollective::new();
     let mut queue = VecDeque::new();
     let mut finished = BTreeMap::new();
+    let refractory_nodes = base.refractory_nodes(core::now());
     for (id, &start) in roots.iter().take(max_walkers).enumerate() {
         let node = start.0;
+        if refractory_nodes.contains(&node) {
+            continue;
+        }
         let domain = cache.get_domain(node).unwrap_or_default();
         collective.transition("", &domain);
         collective.arrive(node, id);
@@ -208,17 +232,12 @@ pub(crate) async fn traverse(
             base,
         ));
     }
-    let root_count = queue.len();
+    let root_count = roots.len().min(max_walkers);
     let mut next_id = root_count;
     let mut spawned_nodes = HashSet::new();
     let mut budget = max_steps;
     let now = chrono::Utc::now();
-    let refractory_nodes = base.refractory_nodes(core::now());
-    let approach_domains: HashSet<_> = base
-        .working_memory
-        .iter()
-        .map(|slot| slot.domain.clone())
-        .collect();
+
 
     while let Some(mut scout) = queue.pop_front() {
         if scout.remaining == 0 || (budget == 0 && !scout.first_step_reserved) {
@@ -231,39 +250,37 @@ pub(crate) async fn traverse(
             budget -= 1;
         }
         let current = *scout.result.path.last().expect("scout has a start node");
-        let restart = plan
-            .filter(|_| scout.step > 1 && scout.rng.random::<f32>() < crate::seeding::RESTART_PROB);
-        if let Some(plan) = restart {
-            let node = crate::walker::restart_at_seed(&mut scout.result, plan, &mut scout.rng);
-            let domain = cache.get_domain(node).unwrap_or_default();
-            collective.transition(&scout.domain, &domain);
-            collective.arrive(node, scout.id);
-            scout.domain = domain;
-            if scout.remaining == 0 {
-                finished.insert(scout.id, scout.finish(&mut collective));
+        let root_plan = plan.filter(|_| scout.generation == 0 && scout.remaining > 0);
+        if let Some(plan) = root_plan
+            && scout.step > 1
+            && scout.rng.random::<f32>() < crate::seeding::RESTART_PROB
+            && scout.restart(plan, cache, &mut collective, &refractory_nodes)
+        {
+            queue.push_back(scout);
+            continue;
+        }
+        let loaded = !refractory_nodes.contains(&current) && cache.load_lazy(current).await?;
+        let edges = if loaded { cache.try_get(current) } else { Vec::new() };
+        if edges.is_empty() {
+            if loaded {
+                collective.dead_end_nodes.insert(current);
+                scout.result.dead_ends += 1;
+                if phase == Phase::Wake {
+                    crate::walker::record_dead_end(&mut scout.model, current, &scout.domain);
+                }
             } else {
+                scout.result.step_stats.cache_miss_stops += 1;
+            }
+            if root_plan.is_some_and(|plan| scout.restart(plan, cache, &mut collective, &refractory_nodes)) {
                 queue.push_back(scout);
+            } else {
+                finished.insert(scout.id, scout.finish(&mut collective));
             }
             continue;
         }
-        if !cache.load_lazy(current).await? {
-            scout.result.step_stats.cache_miss_stops += 1;
-            finished.insert(scout.id, scout.finish(&mut collective));
-            continue;
-        }
-        let edges = cache.try_get(current);
-        if edges.is_empty() {
-            collective.dead_end_nodes.insert(current);
-            scout.result.dead_ends += 1;
-            finished.insert(scout.id, scout.finish(&mut collective));
-            continue;
-        }
 
-        let emotion = EmotionalState {
-            valence: scout.model.valence,
-            arousal: scout.model.arousal,
-            energy: scout.model.energy,
-        };
+        let emotion = &scout.model.emotional_state();
+        let wm_domains = scout.model.working_memory.iter().map(|slot| slot.domain.clone()).collect();
         let bias = scout.result.bias;
         let learned = scout.profile.and_then(|idx| base.learned_biases.get(idx));
         let mut scores = Vec::with_capacity(edges.len());
@@ -271,12 +288,16 @@ pub(crate) async fn traverse(
         scout.result.step_stats.steps += 1;
         scout.result.step_stats.branching_sum += edges
             .iter()
-            .filter(|edge| edge.weight >= 0.1 * heaviest)
+            .filter(|edge| edge.weight >= (heaviest - 0.1).max(0.0))
             .count() as u32;
 
         let from = cache.node(current);
         for edge in &edges {
             let node = destination(edge, current);
+            if refractory_nodes.contains(&node) {
+                scores.push((edge.edge_type.as_str(), 0.0));
+                continue;
+            }
             let Some(to) = cache.node(node) else {
                 scores.push((edge.edge_type.as_str(), 0.0));
                 continue;
@@ -284,14 +305,12 @@ pub(crate) async fn traverse(
             if phase == Phase::Wake
                 && bias == WalkerBias::Contrarian
                 && (edge.edge_type == "contradicts"
-                    || temporal_conflict(edge, from.as_ref(), &to)
-                    || refractory_nodes.contains(&node))
+                    || temporal_conflict(edge, from.as_ref(), &to))
             {
                 collective.vetoed_edges.insert(edge.id);
-                collective.vetoed_nodes.insert(node);
             }
             let model = &scout.model;
-            let mut score = if matches!(phase, Phase::Rem { .. }) {
+            let mut score = if matches!(phase, Phase::Rem { .. }) || model.mode == CognitiveMode::Compliant {
                 let base_weight = if bias == WalkerBias::Random {
                     1.0
                 } else {
@@ -299,12 +318,18 @@ pub(crate) async fn traverse(
                 };
                 base_weight * collective.multiplier(node, &to.domain)
             } else if let Some(learned) = learned {
+                let context = crate::graph::ScoreContext {
+                    wounds: &model.wounds,
+                    competencies: &model.competencies,
+                    beliefs: &model.beliefs,
+                    wm_domains: &wm_domains,
+                };
                 learned.score_edge(
                     &edge.edge_type,
                     edge.weight,
                     edge.emotional_charge,
                     edge.traversal_count,
-                    &emotion,
+                    emotion,
                     Some(&collective),
                     node,
                     &to.domain,
@@ -313,6 +338,7 @@ pub(crate) async fn traverse(
                     model.active_goal_strength,
                     Some(&model.audience_model),
                     model.active_audience_id.as_deref(),
+                    Some(&context),
                 )
             } else if bias == WalkerBias::Random {
                 scout.rng.random::<f32>() * collective.multiplier(node, &to.domain)
@@ -322,21 +348,21 @@ pub(crate) async fn traverse(
                     edge.weight,
                     edge.emotional_charge,
                     edge.traversal_count,
-                    &emotion,
+                    emotion,
                     Some(&collective),
                     node,
                     &to.domain,
                     &model.beliefs,
                     &model.wounds,
                     &model.competencies,
-                    &approach_domains,
+                    &wm_domains,
                     model.active_goal_domain.as_deref(),
                     model.active_goal_strength,
                     Some(&model.audience_model),
                     model.active_audience_id.as_deref(),
                 )
             };
-            score *= collective.beacon_multiplier(node, scout.id);
+            score *= collective.beacon_multiplier(node, scout.root_lineage_id);
             if collective.vetoed_edges.contains(&edge.id)
                 && !collective.vetoed_nodes.contains(&node)
             {
@@ -360,7 +386,15 @@ pub(crate) async fn traverse(
             (score > 0.0 && draw <= 0.0).then_some(edge)
         }) else {
             scout.result.dead_ends += 1;
-            finished.insert(scout.id, scout.finish(&mut collective));
+            collective.dead_end_nodes.insert(current);
+            if phase == Phase::Wake {
+                crate::walker::record_dead_end(&mut scout.model, current, &scout.domain);
+            }
+            if root_plan.is_some_and(|plan| scout.restart(plan, cache, &mut collective, &refractory_nodes)) {
+                queue.push_back(scout);
+            } else {
+                finished.insert(scout.id, scout.finish(&mut collective));
+            }
             continue;
         };
         let node = destination(edge, current);
@@ -382,8 +416,11 @@ pub(crate) async fn traverse(
         scout.result.edge_types_used.push(edge.edge_type.clone());
         scout.result.total_weight += edge.weight;
         scout.result.surprises += usize::from(cross_domain);
-        if !to.domain.is_empty() && !scout.result.domains_visited.contains(&to.domain) {
-            scout.result.domains_visited.push(to.domain.clone());
+        if !to.domain.is_empty() {
+            *scout.result.domain_counts.entry(to.domain.clone()).or_default() += 1;
+            if !scout.result.domains_visited.contains(&to.domain) {
+                scout.result.domains_visited.push(to.domain.clone());
+            }
         }
         scout.hops.push(Hop {
             edge_id: edge.id,
@@ -407,26 +444,23 @@ pub(crate) async fn traverse(
                     edge_type: edge.edge_type.clone(),
                     salience: edge.weight.max(edge.emotional_charge.abs()),
                     claims: HashSet::new(),
-                    publisher: scout.id,
+                    publisher: scout.root_lineage_id,
                 });
         }
         collective.transition(&scout.domain, &to.domain);
-        collective.arrive(node, scout.id);
+        collective.arrive(node, scout.root_lineage_id);
         scout.domain = to.domain.clone();
-        if phase == Phase::Wake && !scout.domain.is_empty() {
-            core::process(
-                Signal::new(
-                    if cross_domain {
-                        "surprise"
-                    } else {
-                        "walk_step"
-                    },
-                    &format!("{} → {} via {}", current, node, edge.edge_type),
-                )
-                .with_domain(&scout.domain)
-                .with_intensity(if cross_domain { 0.6 } else { 0.2 }),
-                &mut scout.model,
-            );
+        if phase == Phase::Wake && (!scout.domain.is_empty() || scout.model.mode == CognitiveMode::Autonomous) {
+            let mut signal = Signal::new(
+                if cross_domain { "surprise" } else { "walk_step" },
+                &format!("{} → {} via {}", current, node, edge.edge_type),
+            )
+            .with_domain(&scout.domain)
+            .with_intensity(if cross_domain { 0.6 } else { 0.2 });
+            if scout.model.mode == CognitiveMode::Autonomous {
+                crate::walker::add_reinstatement(&mut signal, &to, edge, depth, now);
+            }
+            core::process(signal, &mut scout.model);
         }
 
         let should_spawn = match phase {
@@ -498,6 +532,46 @@ pub(crate) async fn traverse(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn all_walkers_skip_refractory_nodes_and_contrarian_vetoes_only_the_edge() {
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/test").unwrap();
+        pool.close().await;
+        let cache = EdgeCache::new(pool);
+        for id in 1..=3 {
+            cache.cache_test_node(crate::db::GraphNode {
+                id, domain: "archive".into(), source_type: "manual".into(), occurred_at: String::new(),
+                access_count: 0, valence: 0.0, arousal: 0.25,
+            });
+        }
+        for (id, target_id, edge_type) in [(1, 2, "related"), (2, 3, "contradicts"), (3, 3, "related")] {
+            cache.cache_new_edge(&crate::db::MemoryEdge {
+                id, source_id: 1, target_id, edge_type: edge_type.into(),
+                weight: 1.0, emotional_charge: 0.0, traversal_count: 0,
+            });
+        }
+        let mut model = SelfModel::new();
+        model.mistake_lessons.push(crate::core::MistakeLesson {
+            node_ids: vec![2], domains: Vec::new(), error_kind: "operator_reject".into(),
+            expires_at: core::now() + 72.0 * 3600.0,
+        });
+        let roots = [(1, WalkerBias::Contrarian, None), (1, WalkerBias::Curiosity, None)];
+        for phase in [Phase::Wake, Phase::Rem { noise: 0.0 }] {
+            let session = traverse(&cache, &roots, 1, &model, phase, 42, None).await.unwrap();
+            assert!(session.trails.iter().all(|trail| trail.result.path == [1, 3]));
+            assert_eq!(session.trails.len(), 2);
+            if phase == Phase::Wake {
+                assert_eq!(session.collective.vetoed_edges, HashSet::from([2]));
+                assert!(session.collective.vetoed_nodes.is_empty());
+            }
+        }
+        let result = crate::walker::walk_single(
+            &cache, 1, WalkerBias::Curiosity, &crate::graph::EmotionalState::default(), 1,
+            &mut model, &std::sync::Arc::new(std::sync::Mutex::new(WalkerCollective::new())),
+            None, &HashSet::new(), None, Some(42),
+        );
+        assert_eq!(result.path, [1, 3]);
+    }
+
     #[test]
     fn outcome_feedback_penalizes_eligible_hops_and_preserves_fitness_statistics() {
         use crate::consolidation::{ErrorKind, TraceRing};
@@ -527,8 +601,11 @@ mod tests {
         };
         let mut ring = TraceRing::default();
         let id = uuid::Uuid::from_u128(2);
-        ring.register(id, Some(&session), &[]);
+        ring.register(id, &session, &[], &HashSet::new(), &HashSet::from([3, 4]));
         let trace = ring.get(id).unwrap();
+        let suppressed_id = uuid::Uuid::from_u128(3);
+        ring.register(suppressed_id, &session, &[], &HashSet::from([2]), &HashSet::from([3, 4]));
+        assert_eq!(ring.get(suppressed_id).unwrap().feedback(true, String::new(), None, &[], 100.0).edge_ids, vec![3]);
         let failure = |nodes: &[i32]| trace.feedback(false, String::new(), Some(ErrorKind::OperatorReject), nodes, 100.0);
         assert_eq!(trace.feedback(true, String::new(), None, &[], 100.0).edge_ids, vec![1, 2, 3]);
         let explicit = failure(&[1]);
@@ -541,7 +618,13 @@ mod tests {
         model.learned_biases[0].scorecard.fitness_mean = 0.4;
         trace.apply(cautious, &mut model, 100.0);
         assert!((model.learned_biases[0].scorecard.fitness - 0.44).abs() < 1e-6);
-        assert_eq!(model.learned_biases[0].scorecard.fitness_mean, 0.4);
+        let scorecard = &mut model.learned_biases[0].scorecard;
+        assert_eq!(scorecard.fitness_mean, 0.4);
+        assert_eq!(scorecard.mistake_penalty, 0.06);
+        scorecard.record(0.0, 0.0, 0.0, 0.0, 0.0, &model.selection_weights);
+        assert!((scorecard.mistake_penalty - 0.048).abs() < 1e-6);
+        assert!((scorecard.fitness + 0.048).abs() < 1e-6);
+        assert!((scorecard.fitness_mean + 0.048).abs() < 1e-6);
     }
 
     #[test]
@@ -575,10 +658,12 @@ mod tests {
             collective: WalkerCollective::new(),
             trails: vec![trail(0, 0), trail(2, 0)],
         };
-        assert!(session.grounded_consensus_edges().is_empty());
+        assert!(session.grounded_consensus_edges(&HashSet::new()).is_empty());
         session.trails.push(trail(1, 1));
-        assert_eq!(session.grounded_consensus_edges(), vec![7]);
+        assert_eq!(session.grounded_consensus_edges(&HashSet::new()), vec![7]);
+        assert!(session.grounded_consensus_edges(&HashSet::from([1])).is_empty());
+        assert!(session.grounded_consensus_edges(&HashSet::from([2])).is_empty());
         session.collective.vetoed_nodes.insert(2);
-        assert!(session.grounded_consensus_edges().is_empty());
+        assert!(session.grounded_consensus_edges(&HashSet::new()).is_empty());
     }
 }

@@ -97,8 +97,10 @@ pub fn emotion_to_prompt(sm: &SelfModel) -> String {
 
 /// Generate music via MusicGen (calls Python subprocess).
 /// MusicGen runs on Mac GPU via audiocraft library.
-/// Returns path to generated WAV file.
-pub async fn generate_musicgen(prompt: &str, duration_secs: u32) -> Result<String, String> {
+/// Return the generated WAV as a bounded byte buffer.
+pub async fn generate_musicgen(prompt: &str, duration_secs: u32) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+
     let output_dir = crate::speech::audio_temp_dir()?;
     let output = output_dir.path().join("music");
     let output_path = output.with_extension("wav");
@@ -137,12 +139,20 @@ audio_write(sys.argv[2], wav[0].cpu(), model.sample_rate, strategy='loudness')
     // SECURITY: the untrusted prompt is passed as a process argument (sys.argv[1]),
     // not interpolated into the Python source. Escaping quotes is bypassable.
     let mut command = tokio::process::Command::new(&python);
-    command.arg("-c").arg(&python_code).arg(prompt).arg(&output);
+    command.arg("-c").arg(&python_code).arg(prompt).arg(&output).kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
     let result = crate::speech::audio_output(command, std::time::Duration::from_secs(300)).await?;
 
     if result.status.success() && output_path.is_file() {
-        let _ = output_dir.keep();
-        Ok(output_path.to_string_lossy().into_owned())
+        const MAX_WAV_BYTES: u64 = 10 * 1024 * 1024;
+        let file = tokio::fs::File::open(output_path).await.map_err(|e| e.to_string())?;
+        let mut wav = Vec::new();
+        file.take(MAX_WAV_BYTES + 1).read_to_end(&mut wav).await.map_err(|e| e.to_string())?;
+        if wav.len() as u64 > MAX_WAV_BYTES {
+            return Err("Generated WAV exceeds 10 MiB".into());
+        }
+        Ok(wav)
     } else {
         let stderr = String::from_utf8_lossy(&result.stderr);
         Err(format!("MusicGen failed: {}", crate::core::safe_truncate(&stderr, 200)))
@@ -168,7 +178,7 @@ pub fn emotion_to_music(sm: &SelfModel) -> MusicParams {
     let e = sm.energy;    // 0 to 1
 
     // Tempo: arousal maps to BPM (60-160)
-    let tempo = 60 + (a * 100.0) as u16;
+    let tempo = 60_u16.saturating_add((a * 100.0) as u16);
 
     // Key: valence determines major (positive) vs minor (negative)
     let (key, root) = if v > 0.2 {
@@ -194,7 +204,7 @@ pub fn emotion_to_music(sm: &SelfModel) -> MusicParams {
     let note_density = 0.2 + e * 0.6; // 0.2 to 0.8
 
     // Velocity: energy + arousal combined
-    let velocity = (60.0 + (e + a) * 35.0) as u8;
+    let velocity = ((60.0 + (e + a) * 35.0) as u8).clamp(1, 127);
 
     // Mood label
     let mood = if v > 0.3 && a < 0.4 { "serene" }
@@ -219,7 +229,7 @@ pub fn emotion_to_music(sm: &SelfModel) -> MusicParams {
 /// Generate a MIDI file from music parameters.
 /// Returns raw MIDI bytes.
 pub fn generate_midi(params: &MusicParams) -> Vec<u8> {
-    let mut midi = MidiWriter::new(params.tempo_bpm);
+    let mut midi = MidiWriter::new(params.tempo_bpm.max(1));
 
     let mut rng = rand::rng();
     use rand::Rng;

@@ -28,3 +28,5 @@ pub mod admission;
 pub mod tension;
 pub mod seeding;
 pub mod evalkit;
+
+pub use core::persona_id;

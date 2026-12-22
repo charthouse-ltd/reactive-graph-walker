@@ -14,6 +14,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::openai::{Message, messages_with_system};
+
 /// The DeepSeek LLM engine — a real HTTP client.
 pub struct LlmEngine {
     api_key: String,
@@ -22,18 +24,11 @@ pub struct LlmEngine {
     client: reqwest::Client,
 }
 
-/// DeepSeek chat message
-#[derive(Debug, Serialize)]
-struct ChatMessage {
-    role: String,
-    content: String,
-}
-
 /// DeepSeek request body (OpenAI-compatible)
 #[derive(Debug, Serialize)]
 struct DeepSeekRequest {
     model: String,
-    messages: Vec<ChatMessage>,
+    messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     temperature: f32,
@@ -56,7 +51,8 @@ struct DeepSeekChoice {
 
 #[derive(Debug, Deserialize)]
 struct DeepSeekMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 /// The `usage` object DeepSeek returns (OpenAI-compatible shape).
@@ -90,7 +86,7 @@ impl LlmEngine {
             api_key: api_key.to_string(),
             model: model.to_string(),
             base_url: "https://api.deepseek.com".to_string(),
-            client: reqwest::Client::new(),
+            client: crate::provider::http_client().clone(),
         };
 
         tracing::info!("[llm] DeepSeek engine ready: model={}", model);
@@ -147,11 +143,19 @@ impl LlmEngine {
         max_tokens: Option<u32>,
         temperature: f32,
     ) -> anyhow::Result<(String, ChatUsage)> {
-        let messages = vec![
-            ChatMessage { role: "system".into(), content: system.to_string() },
-            ChatMessage { role: "user".into(), content: user.to_string() },
-        ];
+        let messages = [Message { role: "user".into(), content: user.to_owned() }];
+        self.chat_messages_with_model(model, system, &messages, max_tokens, temperature).await
+    }
 
+    pub(crate) async fn chat_messages_with_model(
+        &self,
+        model: &str,
+        system: &str,
+        history: &[Message],
+        max_tokens: Option<u32>,
+        temperature: f32,
+    ) -> anyhow::Result<(String, ChatUsage)> {
+        let messages = messages_with_system(system, history);
         let body = DeepSeekRequest {
             model: model.to_string(),
             messages,
@@ -162,8 +166,8 @@ impl LlmEngine {
 
         let url = format!("{}/v1/chat/completions", self.base_url);
 
-        tracing::info!("[llm] POST {} model={} max_tokens={:?} temp={:.2} ({} chars user)",
-            url, model, max_tokens, temperature, user.len());
+        tracing::info!("[llm] POST {} model={} max_tokens={:?} temp={:.2} ({} turns)",
+            url.split('?').next().unwrap_or_default(), model, max_tokens, temperature, history.len());
 
         let resp = self
             .client
@@ -174,32 +178,29 @@ impl LlmEngine {
             .timeout(std::time::Duration::from_secs(60))
             .send()
             .await
-            .inspect_err(|_| crate::metrics::record_failure())?;
+            .inspect_err(|_| crate::metrics::record_failure())
+            .map_err(reqwest::Error::without_url)?;
 
         tracing::info!("[llm] DeepSeek response: HTTP {} ({} bytes)",
             resp.status().as_u16(), resp.content_length().unwrap_or(0));
 
-        if !resp.status().is_success() {
+        let status = resp.status();
+        let bytes = crate::provider::read_response_body(resp).await
+            .inspect_err(|_| crate::metrics::record_failure())?;
+        if !status.is_success() {
             crate::metrics::record_failure();
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let preview: String = text.chars().take(300).collect();
-            anyhow::bail!("DeepSeek {} — {}", status, preview);
+            anyhow::bail!("DeepSeek returned HTTP {status}");
         }
 
-        let data: DeepSeekResponse = resp.json().await.inspect_err(|_| crate::metrics::record_failure())?;
+        let data: DeepSeekResponse = serde_json::from_slice(&bytes)
+            .inspect_err(|_| crate::metrics::record_failure())?;
         let reported = data.usage.unwrap_or_default();
         let content = data
             .choices
             .into_iter()
             .next()
-            .map(|c| c.message.content)
+            .and_then(|c| c.message.content)
             .unwrap_or_default();
-
-        if content.is_empty() {
-            crate::metrics::record_failure();
-            anyhow::bail!("DeepSeek returned empty response");
-        }
 
         // Prefer the API's real token counts; fall back to a char/4 estimate
         // so cost accounting is never blind even if `usage` is absent.
@@ -207,7 +208,7 @@ impl LlmEngine {
             prompt_tokens: if reported.prompt_tokens > 0 {
                 reported.prompt_tokens
             } else {
-                (crate::budget::approx_tokens(system) + crate::budget::approx_tokens(user)) as u32
+                body.messages.iter().map(|message| crate::budget::approx_tokens(&message.content) as u32).sum()
             },
             completion_tokens: if reported.completion_tokens > 0 {
                 reported.completion_tokens
@@ -217,6 +218,11 @@ impl LlmEngine {
         };
 
         crate::metrics::record_call(model, usage.prompt_tokens as u64, usage.completion_tokens as u64);
+
+        if content.trim().is_empty() {
+            crate::metrics::record_failure();
+            anyhow::bail!("DeepSeek returned empty response");
+        }
 
         Ok((content, usage))
     }

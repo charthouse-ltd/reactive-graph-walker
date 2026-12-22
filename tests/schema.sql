@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS rgw_episodes (
     CONSTRAINT uq_rgw_episodes_source UNIQUE(source_type, source_ref)
 );
 CREATE INDEX IF NOT EXISTS ix_edges_source_weight ON memory_edges(source_id, weight);
+CREATE INDEX IF NOT EXISTS ix_edges_target_weight ON memory_edges(target_id, weight DESC);
 CREATE INDEX IF NOT EXISTS ix_edges_type_weight ON memory_edges(edge_type, weight);
 CREATE INDEX IF NOT EXISTS ix_rgw_episodes_occurred_at ON rgw_episodes(occurred_at);
 CREATE INDEX IF NOT EXISTS ix_rgw_episodes_location ON rgw_episodes(location);
